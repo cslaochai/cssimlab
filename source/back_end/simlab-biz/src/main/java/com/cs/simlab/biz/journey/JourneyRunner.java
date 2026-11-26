@@ -1,0 +1,830 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.Persona;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.cs.simlab.common.metric.MetricsRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * 一条门诊动线：建档 → 挂号 → 缴挂号费 → 签到 → 分诊 → 叫号接诊 → 病历+处方 → 结诊
+ * → 缴诊疗费 → 药房发药 →（可选）检验/检查出报告。
+ *
+ * <p>顺序是硬的：签到接口先查挂号单账单，未支付直接拒。所以「先缴费再签到」不是我们的选择，
+ * 是 HIS 的规则。任何一步失败即中断，返回断点与原因，交给调用方按站统计。
+ */
+public final class JourneyRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(JourneyRunner.class);
+
+    private final BizSimProperties props;
+    private final JsonHttp http;
+    private final MasterDataService master;
+    private final RolePool pool;
+    private final MetricsRegistry metrics;
+
+    public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
+                         RolePool pool, MetricsRegistry metrics) {
+        this.props = props;
+        this.http = http;
+        this.master = master;
+        this.pool = pool;
+        this.metrics = metrics;
+    }
+
+    /** 一步的执行记录，端到端调试时直接打在响应里。 */
+    public record StepTrace(String step, boolean ok, int code, String message, long ms) {
+    }
+
+    public record Trace(boolean success, String failedStep, String failedReason,
+                        VisitSession session, List<StepTrace> steps) {
+    }
+
+    private final List<StepTrace> steps = new ArrayList<>();
+
+    public Trace run(Persona persona, boolean withLab, boolean withInspection) {
+        steps.clear();
+        VisitSession s = new VisitSession();
+        s.patientName = persona.name();
+        s.gender = persona.gender();
+        s.idCard = persona.idCard();
+        s.phone = persona.phone();
+
+        SlotInfo slot = master.nextSlot();
+        if (slot == null) {
+            return fail(s, "号源", "当天没有可用号源（排班补号失败，检查 journey.dept-id / doctor-id / room-id）");
+        }
+        s.deptId = slot.deptId();
+        s.deptName = slot.deptName();
+        s.doctorId = slot.doctorId();
+        s.doctorName = slot.doctorName();
+
+        RoleSession cashier = pool.one("cashier");
+        RoleSession triage = pool.one("triage");
+        RoleSession doctor = pool.doctorNamed(slot.deptId(), slot.doctorName());
+        if (doctor == null) {
+            doctor = pool.one("doctor");
+        }
+        RoleSession pharmacist = pool.one("pharmacist");
+        RoleSession clinical = pool.one("clinical");
+        RoleSession lab = pool.one("lab");
+        RoleSession inspection = pool.one("inspection");
+
+        // ① 建档
+        ObjectNode p = http.mapper().createObjectNode();
+        p.put("patientName", s.patientName);
+        p.put("gender", s.gender);
+        p.put("idCard", s.idCard);
+        p.put("birthDate", persona.birthDate().toString());
+        p.put("phone", s.phone);
+        p.put("address", persona.address());
+        p.put("nation", persona.nation());
+        p.put("maritalStatus", persona.maritalStatus());
+        p.put("bloodType", persona.bloodType());
+        p.put("occupation", persona.occupation());
+        p.put("cardType", 1);
+        CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
+        if (!ok(created)) {
+            return fail(s, "建档", created.message());
+        }
+        s.patientId = created.data().path("id").asLong();
+        s.patientNo = created.data().path("patientNo").asText("");
+        s.stage = "建档";
+
+        // ② 挂号（同时生成队列号与挂号账单）；号段约满就换一个号段重试
+        CallResult regist = null;
+        java.util.Set<Long> triedSlots = new java.util.HashSet<>();
+        for (int attempt = 0; attempt < 5; attempt++) {
+            if (attempt == 4) {
+                // 号段全约满：按加号补能再试一次，压测长跑不能停在「号被打光」上
+                master.growCapacity(pool.one("scheduler"), pool.one("outpatient"));
+                triedSlots.clear();
+            }
+            SlotInfo use = attempt == 0 ? slot : master.nextSlot(triedSlots);
+            if (use == null) {
+                break;
+            }
+            triedSlots.add(use.slotId());
+            slot = use;
+            ObjectNode a = http.mapper().createObjectNode();
+            a.put("patientId", s.patientId);
+            a.put("scheduleId", use.scheduleId());
+            if (use.slotId() > 0) {
+                a.put("slotId", use.slotId());
+            }
+            if (!use.slotTime().isBlank()) {
+                a.put("slotTime", use.slotTime());
+            }
+            a.put("visitType", 1);
+            a.put("registSource", 1);
+            regist = call("挂号", "/appoint/appointUpsert", triage, a);
+            if (ok(regist)) {
+                break;
+            }
+            if (!regist.message().contains("约满")) {
+                break;
+            }
+        }
+        if (regist == null || !ok(regist)) {
+            return fail(s, "挂号", regist == null ? "没有可用号源" : regist.message());
+        }
+        s.deptId = slot.deptId();
+        s.deptName = slot.deptName();
+        s.doctorId = slot.doctorId();
+        s.doctorName = slot.doctorName();
+        s.registId = regist.data().path("id").asLong();
+        s.billId = regist.data().path("billId").asLong(0);
+        s.queueId = regist.data().path("queueId").asLong(0);
+        s.stage = "挂号";
+
+        // ③ 缴挂号费（不缴则签到被拒）
+        if (!payEncounter(cashier, s.registId, s.billId, 1)) {
+            return fail(s, "缴挂号费", lastPayReason);
+        }
+        s.stage = "缴挂号费";
+
+        // ④ 签到 + ⑤ 分诊
+        if (triage == null) {
+            return fail(s, "分诊", "缺分诊护士账号");
+        }
+        ObjectNode c = http.mapper().createObjectNode();
+        c.put("registId", s.registId);
+        CallResult checkIn = call("签到", "/queue/checkInByRegist", triage, c);
+        if (!ok(checkIn)) {
+            return fail(s, "签到", checkIn.message());
+        }
+        s.stage = "签到";
+        if (s.queueId == 0) {
+            s.queueId = resolveQueueId(triage, s.registId, s.deptId, s.doctorId);
+        }
+        if (s.queueId == 0) {
+            return fail(s, "分诊", "签到后查不到排队号");
+        }
+
+        ObjectNode t = http.mapper().createObjectNode();
+        t.put("queueId", s.queueId);
+        t.put("temperature", 36.5);
+        t.put("pulse", 78);
+        t.put("respiration", 18);
+        t.put("systolicBp", 120);
+        t.put("diastolicBp", 78);
+        t.put("spo2", 98);
+        t.put("height", 168);
+        t.put("weight", 62);
+        t.put("painScore", 0);
+        t.put("chiefComplaint", "反复头晕 3 天");
+        CallResult tri = call("分诊", "/queue/triage/save", triage, t);
+        if (!ok(tri)) {
+            return fail(s, "分诊", tri.message());
+        }
+        s.stage = "分诊";
+
+        // ⑥ 叫号接诊
+        if (doctor == null) {
+            return fail(s, "接诊", "缺医生账号");
+        }
+        ObjectNode callBody = http.mapper().createObjectNode();
+        callBody.put("queueId", s.queueId);
+        CallResult called = call("接诊", "/queue/callNext", doctor, callBody);
+        if (!ok(called)) {
+            return fail(s, "接诊", called.message());
+        }
+        s.stage = "接诊";
+
+        // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
+        MasterDataService.Drug drug = master.drug(pool.one("admin"));
+        // 开方会校验药房库存，库存见底时药房先补一批（现实里是药库调拨到药房，这里直接落药房入库）
+        String stockErr = ensureDrugStock(pharmacist, drug);
+        if (stockErr != null) {
+            return fail(s, "备药", stockErr);
+        }
+        ObjectNode rec = recordBody(s, slot, drug, withLab, withInspection);
+        CallResult submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
+        if (!ok(submitted)) {
+            return fail(s, "结诊", submitted.message());
+        }
+        s.recordId = parseLong(submitted.data().asText(""), 0);
+        s.stage = "结诊";
+
+        // ⑧ 缴诊疗费
+        if (!payEncounter(cashier, s.registId, 0, 2)) {
+            // 0 元单（只开了不收钱的处置）不算失败
+            if (!lastPayReason.startsWith("NO_FEE")) {
+                return fail(s, "缴诊疗费", lastPayReason);
+            }
+        }
+        s.stage = "缴费";
+
+        // ⑨ 药房：药师审方 → 整单发药（处方查询用医生岗位，收费/药房岗位没有该患者的数据范围）
+        boolean signed = false;
+        if (pharmacist != null && drug != null) {
+            s.prescriptionId = findPrescription(doctor, s);
+            if (s.prescriptionId <= 0) {
+                return fail(s, "发药", "缴费后查不到处方");
+            }
+            ObjectNode audit = http.mapper().createObjectNode();
+            audit.put("prescriptionId", s.prescriptionId);
+            audit.put("auditResult", 1);
+            audit.put("auditOpinion", "用法用量适宜");
+            audit.put("pin", props.getJourney().getSignPin());
+            CallResult audited = call("审方", "/prescription/audit", doctor, audit);
+            if (!ok(audited)) {
+                // 审方要带医生电子签名：签名证书没过 CA 签发（cert_status=0）时必然失败，
+                // 而发药明细正是审方通过时才生成的；同理检验/检查的费用也只在有签结诊时才记。
+                // 本机签名证书不可用时跳过这两段，不把整条动线判死。
+                log.warn("审方未通过（签名证书未签发），跳过发药：{}", audited.message());
+                steps.add(new StepTrace("发药", false, 0, "跳过：签名证书未签发", 0));
+                s.stage = "发药跳过";
+            } else {
+                signed = true;
+                ObjectNode d = http.mapper().createObjectNode();
+                d.put("prescriptionId", s.prescriptionId);
+                CallResult disp = call("发药", "/charge/dispensing/dispenseByPrescription", pharmacist, d);
+                if (!ok(disp)) {
+                    return fail(s, "发药", disp.message());
+                }
+                s.stage = "发药";
+                s.dispensed = true;
+            }
+        }
+
+        // ⑩ 检验出报告
+        if (withLab && lab != null) {
+            String labErr = signed ? runLaboratory(lab, s)
+                    : skipStep(s, "检验", "跳过：无签结诊不记检验费，申请单不会转检验记录");
+            if (labErr != null) {
+                return fail(s, "检验", labErr);
+            }
+            s.stage = "检验";
+        }
+
+        // ⑪ 检查执行与审核
+        if (withInspection && inspection != null) {
+            String insErr = signed ? runInspection(inspection, pool.one("radiodoc"), pool.one("radioaudit"), s)
+                    : skipStep(s, "检查", "跳过：无签结诊不记检查费，申请单不会转执行单");
+            if (insErr != null) {
+                return fail(s, "检查", insErr);
+            }
+            s.stage = "检查";
+        }
+
+        return new Trace(true, "", "", s, List.copyOf(steps));
+    }
+
+    /**
+     * 签到接口只返回 void，排队号要自己查回来：分诊台当天队列按科室捞，用就诊号对上。
+     */
+    private long resolveQueueId(RoleSession triage, long registId, long deptId, long doctorId) {
+        // 分诊台按科室捞当天队列：并发下当天几百条，按医生收窄再翻页，直到对上就诊号
+        for (int attempt = 0; attempt < 3; attempt++) {
+            for (int page = 1; page <= 5; page++) {
+                String path = "/queue/listPage?deptId=" + deptId + "&visitDate=" + LocalDate.now()
+                        + "&pageNum=" + page + "&pageSize=200&registTypes=1,2,3,4&doctorId=" + doctorId;
+                CallResult r = http.get(path, triage.token());
+                if (!ok(r)) {
+                    log.warn("查排队号失败：{}", r.message());
+                    return 0;
+                }
+                JsonNode records = r.data().path("records");
+                if (records.isEmpty()) {
+                    break;
+                }
+                for (JsonNode n : records) {
+                    if (n.path("registId").asLong() == registId) {
+                        return n.path("id").asLong();
+                    }
+                }
+            }
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    // ── 病历体 ─────────────────────────────────────────────
+    private ObjectNode recordBody(VisitSession s, SlotInfo slot, MasterDataService.Drug drug,
+                                  boolean withLab, boolean withInspection) {
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("patientId", s.patientId);
+        b.put("patientNo", s.patientNo);
+        b.put("patientName", s.patientName);
+        b.put("registId", s.registId);
+        b.put("queueId", s.queueId);
+        b.put("deptId", s.deptId);
+        b.put("deptName", s.deptName);
+        b.put("doctorId", s.doctorId);
+        b.put("doctorName", s.doctorName);
+        // 结诊九项硬性必填：主诉/现病史/过敏史/既往史/个人史/家族史/体温/收缩压/诊断
+        b.put("chiefComplaint", "反复头晕 3 天，加重 1 天");
+        b.put("presentIllness", "患者 3 天前无明显诱因出现头晕，晨起明显，无恶心呕吐，无黑蒙，未予诊治。1 天前症状加重，今来院就诊。");
+        b.put("allergyHistory", "否认药物及食物过敏史");
+        b.put("pastHistory", "否认高血压、糖尿病、冠心病史");
+        b.put("personalHistory", "否认吸烟饮酒史，作息规律");
+        b.put("familyHistory", "否认家族遗传病史");
+        b.put("marriageHistory", "已婚，育有子女，配偶及子女体健");
+        b.put("temperature", "36.5");
+        b.put("pulse", "78");
+        b.put("respiration", "18");
+        b.put("systolicPressure", "120");
+        b.put("diastolicPressure", "78");
+        b.put("generalCondition", "神志清，精神可，查体合作");
+        b.put("skinMucosa", "未见黄染及出血点");
+        b.put("headNeck", "双瞳等大等圆，对光反射灵敏");
+        b.put("chestLung", "双肺呼吸音清，未闻及干湿啰音");
+        b.put("heart", "心率 78 次/分，律齐，各瓣膜听诊区未闻及杂音");
+        b.put("abdomen", "腹平软，无压痛及反跳痛");
+        b.put("spineLimbs", "脊柱四肢无畸形，活动自如");
+        b.put("diagnosis", "头晕待查");
+        b.put("diagnosisCode", "R42");
+        b.put("diagnosisName", "头晕");
+        b.put("treatmentPlan", "完善检验检查，对症支持治疗，门诊随访");
+        b.put("operationType", 2);
+        b.put("pin", props.getJourney().getSignPin());
+
+        if (drug != null) {
+            ArrayNode rxs = b.putArray("prescriptions");
+            ObjectNode rx = rxs.addObject();
+            rx.put("prescriptionType", 1);
+            ArrayNode details = rx.putArray("details");
+            ObjectNode dt = details.addObject();
+            dt.put("drugId", drug.id());
+            dt.put("drugName", drug.name());
+            dt.put("specification", drug.specification());
+            dt.put("unit", drug.unit());
+            dt.put("singleDosage", "1 片");
+            dt.put("frequency", "一日三次");
+            dt.put("route", "口服");
+            dt.put("quantity", new BigDecimal("2"));
+            dt.put("duration", 3);
+            dt.put("remark", "饭后服");
+        }
+        if (withLab) {
+            MasterDataService.Item item = master.labItem(pool.one("admin"));
+            if (item != null) {
+                ArrayNode arr = b.putArray("laboratoryApplies");
+                ObjectNode it = arr.addObject();
+                it.put("itemId", item.id());
+                it.put("specimenType", "静脉血");
+                it.put("purpose", "筛查贫血与感染");
+                it.put("clinicalDiagnosis", "头晕待查");
+                it.put("isFasting", 1);
+                it.put("isEmergency", 0);
+            }
+        }
+        if (withInspection) {
+            BizSimProperties.Journey cfg = props.getJourney();
+            if (cfg.getInspectionItemId() != null && cfg.getInspectionItemId() > 0) {
+                ArrayNode arr = b.putArray("inspectionApplies");
+                ObjectNode it = arr.addObject();
+                it.put("itemId", cfg.getInspectionItemId());
+                it.put("bodyPart", "胸部");
+                it.put("purpose", "除外心肺病变");
+                it.put("clinicalDiagnosis", "头晕待查");
+                it.put("isEmergency", 0);
+            }
+        }
+        return b;
+    }
+
+    // ── 收费 ───────────────────────────────────────────────
+
+    private String lastPayReason = "";
+
+    /**
+     * 一次就诊的缴费：有未出账的记账行就先结算出账，再对账单收款。
+     *
+     * <p>billType 只是兜底路径用：挂号时后端可能已经出好账单（billId 随挂号返回），
+     * 这种情况下直接付那张单，不再重复结算。
+     */
+    private boolean payEncounter(RoleSession cashier, long encounterId, long knownBillId, int billType) {
+        if (cashier == null) {
+            lastPayReason = "缺收费员账号";
+            return false;
+        }
+        long billId = 0;
+        BigDecimal payable = BigDecimal.ZERO;
+        // 结诊会自动出账（记账行 2-已锁定、账单 1-待支付），此时已有一张待付账单，直接付它
+        // 结诊会自动出账（记账行 2-已锁定、账单 1-待支付），此时已有一张待付账单，直接付它。
+        // 出账与结诊在同一请求里先后完成，偶有「结诊已返回、账单还没出」的百毫秒级空窗，重查几次再判 0 元单。
+        long unpaid = 0;
+        for (int attempt = 0; attempt < 4 && unpaid <= 0; attempt++) {
+            unpaid = findUnpaidBill(cashier, encounterId);
+            if (unpaid <= 0 && attempt < 3) {
+                try {
+                    Thread.sleep(400);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (unpaid > 0) {
+            CallResult detail = http.get("/charge/settlementBill/getDetailById?id=" + unpaid, cashier.token());
+            if (!ok(detail)) {
+                lastPayReason = "取账单详情失败：" + detail.message();
+                return false;
+            }
+            billId = unpaid;
+            payable = new BigDecimal(detail.data().path("payableAmount").asText("0"));
+        }
+        if (billId <= 0) {
+            CallResult pending = http.get("/charge/settlementBill/listPendingFees?encounterType=1&encounterId=" + encounterId,
+                    cashier.token());
+            if (!ok(pending)) {
+                lastPayReason = "取待结算费用失败：" + pending.message();
+                return false;
+            }
+            JsonNode fees = pending.data().path("fees");
+            if (fees.size() > 0) {
+                ObjectNode st = http.mapper().createObjectNode();
+                st.put("encounterType", 1);
+                st.put("encounterId", encounterId);
+                st.put("billType", billType);
+                st.put("settlementMode", 1);
+                CallResult settled = call("出账", "/charge/settlementBill/settle", cashier, st);
+                if (!ok(settled)) {
+                    lastPayReason = "结算出账失败：" + settled.message();
+                    return false;
+                }
+                billId = settled.data().path("id").asLong();
+                payable = new BigDecimal(settled.data().path("payableAmount").asText("0"));
+            } else if (knownBillId > 0) {
+                CallResult detail = http.get("/charge/settlementBill/getDetailById?id=" + knownBillId, cashier.token());
+                if (!ok(detail)) {
+                    lastPayReason = "取账单详情失败：" + detail.message();
+                    return false;
+                }
+                billId = knownBillId;
+                payable = new BigDecimal(detail.data().path("payableAmount").asText("0"));
+            } else {
+                lastPayReason = "NO_FEE:本次就诊没有待结算费用";
+                return true;
+            }
+        }
+        if (billId <= 0 || payable.signum() <= 0) {
+            lastPayReason = "NO_FEE:账单应缴为 0";
+            return true;
+        }
+        ObjectNode pay = http.mapper().createObjectNode();
+        pay.put("billId", billId);
+        pay.put("sourceType", 1);
+        pay.put("requestId", UUID.randomUUID().toString());
+        ObjectNode item = pay.putArray("items").addObject();
+        item.put("payMethod", 1);
+        item.put("amount", payable);
+        CallResult paid = call("收款", "/charge/settlementBill/pay", cashier, pay);
+        if (!ok(paid)) {
+            lastPayReason = "收款失败：" + paid.message();
+            return false;
+        }
+        return true;
+    }
+
+    /** 按就诊标识查一张还没收齐的账单（1-待支付 / 2-部分支付）。 */
+    private long findUnpaidBill(RoleSession cashier, long encounterId) {
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("encounterType", 1);
+        q.put("encounterId", encounterId);
+        q.put("unpaidOnly", true);
+        q.put("pageNum", 1);
+        q.put("pageSize", 10);
+        CallResult r = call("查未付账单", "/charge/settlementBill/listPage", cashier, q);
+        if (!ok(r)) {
+            log.warn("查未付账单失败：{}", r.message());
+            return 0;
+        }
+        JsonNode records = r.data().path("records");
+        for (JsonNode n : records) {
+            long id = n.path("id").asLong();
+            int st = n.path("billStatus").asInt(0);
+            if (id > 0 && (st == 1 || st == 2)) {
+                return id;
+            }
+        }
+        return 0;
+    }
+
+    private long findPrescription(RoleSession reader, VisitSession s) {
+        CallResult r = http.get("/prescription/getByPatientId?patientId=" + s.patientId + "&registId=" + s.registId,
+                reader.token());
+        if (!ok(r)) {
+            log.warn("查处方失败：{}", r.message());
+            return 0;
+        }
+        for (JsonNode n : r.data()) {
+            // 处方状态 2 = 已缴费待发药（各版本码值不同，按「有待发药明细」由发药接口兜底判断）
+            long id = n.path("id").asLong();
+            int paymentStatus = n.path("paymentStatus").asInt(-1);
+            if (id > 0 && (paymentStatus == 1 || paymentStatus == 2 || paymentStatus == 0)) {
+                return id;
+            }
+        }
+        return r.data().size() > 0 ? r.data().get(0).path("id").asLong() : 0;
+    }
+
+    // ── 医技 ───────────────────────────────────────────────
+
+    private String runLaboratory(RoleSession lab, VisitSession s) {
+        // 缴费推进生成检验记录与缴费同一请求内完成，但落库可见有百毫秒级延迟，空列表重查几次
+        CallResult list = null;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            list = postJson("检验申请", "/medicaltech/laboratory/list", lab,
+                    http.mapper().createObjectNode().put("patientId", s.patientId));
+            if (!ok(list) || list.data().size() > 0) {
+                break;
+            }
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (!ok(list)) {
+            return list.message();
+        }
+        if (list.data().size() == 0) {
+            return "缴费后未生成检验记录（申请单可能未记账）";
+        }
+        JsonNode rec = list.data().get(0);
+        long recordId = rec.path("id").asLong();
+        s.laboratoryRecordId = recordId;
+
+        ObjectNode sample = http.mapper().createObjectNode();
+        sample.put("recordId", recordId);
+        sample.put("sampleBy", lab.realName());
+        CallResult sampled = call("采样", "/medicaltech/specimen/sample", lab, sample);
+        if (!ok(sampled)) {
+            return "采样：" + sampled.message();
+        }
+
+        ObjectNode receive = http.mapper().createObjectNode();
+        receive.put("recordId", recordId);
+        receive.put("receiveBy", lab.realName());
+        CallResult received = call("接收", "/medicaltech/laboratory/receive", lab, receive);
+        if (!ok(received)) {
+            return "接收：" + received.message();
+        }
+
+        ObjectNode result = http.mapper().createObjectNode();
+        result.put("recordId", recordId);
+        result.put("executeBy", lab.realName());
+        result.put("pin", props.getJourney().getSignPin());
+        result.put("diagnosis", "头晕待查");
+        result.put("suggestions", "结合临床，必要时复查");
+        ArrayNode items = result.putArray("results");
+        JsonNode detail = http.get("/medicaltech/laboratory/getDetailById?recordId=" + recordId, lab.token()).data();
+        JsonNode detailItems = detail.path("items");
+        if (detailItems.isArray() && detailItems.size() > 0) {
+            for (JsonNode it : detailItems) {
+                ObjectNode row = items.addObject();
+                row.put("laboratoryItemId", it.path("laboratoryItemId").asLong(it.path("id").asLong()));
+                row.put("laboratoryItemCode", it.path("laboratoryItemCode").asText(""));
+                String itemName = it.path("laboratoryItemName").asText();
+                if (itemName.isBlank()) {
+                    itemName = it.path("itemName").asText("");
+                }
+                row.put("laboratoryItemName", itemName);
+                row.put("resultValue", "阴性");
+                row.put("resultUnit", it.path("unit").asText(""));
+                row.put("referenceRange", it.path("referenceRange").asText("阴性"));
+                row.put("abnormalFlag", 0);
+            }
+        } else {
+            ObjectNode row = items.addObject();
+            row.put("laboratoryItemId", rec.path("laboratoryItemId").asLong());
+            row.put("laboratoryItemName", rec.path("laboratoryItemName").asText("血常规"));
+            row.put("resultValue", "阴性");
+            row.put("abnormalFlag", 0);
+        }
+        CallResult input = call("录结果", "/medicaltech/laboratory/inputResult", lab, result);
+        if (!ok(input)) {
+            return "录结果：" + input.message();
+        }
+
+        ObjectNode audit = http.mapper().createObjectNode();
+        audit.put("recordId", recordId);
+        audit.put("auditBy", lab.realName());
+        audit.put("pin", props.getJourney().getSignPin());
+        CallResult audited = call("审核报告", "/medicaltech/laboratory/audit", lab, audit);
+        if (!ok(audited)) {
+            return "审核：" + audited.message();
+        }
+        return null;
+    }
+
+    private String runInspection(RoleSession inspection, RoleSession radiodoc, RoleSession radioaudit,
+                                 VisitSession s) {
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("patientId", s.patientId);
+        // 检查记录同样由缴费推进生成，空页重查几次再判「没有可执行项目」
+        CallResult list = null;
+        JsonNode rows = null;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            list = call("检查列表", "/medicaltech/inspection/list", inspection, q);
+            if (!ok(list)) {
+                return list.message();
+            }
+            rows = list.data();
+            if (rows.size() > 0) {
+                break;
+            }
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (rows == null || rows.size() == 0) {
+            return "缴费后未生成检查记录（申请单可能未记账）";
+        }
+        long recordId = rows.get(0).path("id").asLong();
+        s.executionId = recordId;
+
+        CallResult checkIn = http.post("/medicaltech/inspection/checkIn?recordId=" + recordId,
+                inspection.token(), "{}");
+        record("检查报到", checkIn);
+        if (!ok(checkIn)) {
+            return "报到：" + checkIn.message();
+        }
+        CallResult started = http.post("/medicaltech/inspection/start?recordId=" + recordId,
+                inspection.token(), "{}");
+        record("开始检查", started);
+        if (!ok(started)) {
+            return "开始：" + started.message();
+        }
+        ObjectNode exec = http.mapper().createObjectNode();
+        exec.put("recordId", recordId);
+        exec.put("executeBy", inspection.realName());
+        exec.put("resultDescription", "双肺野清晰，肺纹理走行自然，未见明显实质性病变；心影大小形态正常");
+        exec.put("resultConclusion", "胸部未见明显异常");
+        exec.put("suggestions", "结合临床，必要时复查");
+        exec.put("pin", props.getJourney().getSignPin());
+        // 放射检查的报告由诊断医师在放射诊断工作站书写，技师只负责「拍片完成」
+        CallResult shot = http.post("/medicaltech/inspection/finishShoot?recordId=" + recordId,
+                inspection.token(), "{}");
+        record("完成检查", shot);
+        if (!ok(shot)) {
+            return "拍片：" + shot.message();
+        }
+        if (radiodoc == null || radioaudit == null) {
+            return "缺放射诊断医师岗位，报告写不了";
+        }
+        ObjectNode rep = http.mapper().createObjectNode();
+        rep.put("recordId", recordId);
+        rep.put("examMethod", "胸部正位 DR");
+        rep.put("reportContent", "双肺野清晰，肺纹理走行自然，未见明显实质性病变。心影大小形态正常，纵隔居中，双侧膈面光滑，肋膈角锐利。");
+        rep.put("conclusion", "胸部未见明显异常");
+        rep.put("suggestions", "结合临床，必要时复查");
+        rep.put("positiveFlag", 0);
+        rep.put("isCritical", 0);
+        rep.put("pin", props.getJourney().getSignPin());
+        CallResult submitted = call("写报告", "/medicaltech/radiology/report/submit", radiodoc, rep);
+        if (!ok(submitted)) {
+            return "写报告：" + submitted.message();
+        }
+        long reportId = submitted.data().path("id").asLong(0);
+        if (reportId <= 0) {
+            reportId = submitted.data().path("reportId").asLong(0);
+        }
+        if (reportId <= 0) {
+            CallResult detail = http.get("/medicaltech/radiology/report/getDetailByRecordId?recordId=" + recordId,
+                    radiodoc.token());
+            if (ok(detail)) {
+                reportId = detail.data().path("id").asLong(0);
+                if (reportId <= 0) {
+                    reportId = detail.data().path("reportId").asLong(0);
+                }
+            }
+        }
+        if (reportId <= 0) {
+            return "写报告：未返回报告ID";
+        }
+        ObjectNode review = http.mapper().createObjectNode();
+        review.put("reportId", reportId);
+        review.put("pin", props.getJourney().getSignPin());
+        CallResult reviewed = call("审核检查", "/medicaltech/radiology/report/audit", radioaudit, review);
+        if (!ok(reviewed)) {
+            return "审核：" + reviewed.message();
+        }
+        CallResult published = http.post("/medicaltech/radiology/report/publish?reportId=" + reportId,
+                radioaudit.token(), "{}");
+        record("发布报告", published);
+        if (!ok(published)) {
+            return "发布：" + published.message();
+        }
+        return null;
+    }
+
+    // ── 工具 ───────────────────────────────────────────────
+
+    /** 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。 */
+    private String ensureDrugStock(RoleSession pharmacist, MasterDataService.Drug drug) {
+        if (pharmacist == null || drug == null) {
+            return null;
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("drugName", drug.name());
+        q.put("stockRoom", 2);
+        q.put("pageNum", 1);
+        q.put("pageSize", 100);
+        CallResult list = call("查库存", "/pharmacy/stockListPage", pharmacist, q);
+        if (!ok(list)) {
+            return list.message();
+        }
+        long stockId = 0;
+        double available = 0;
+        for (JsonNode n : list.data().path("records")) {
+            if (drug.id() > 0 && n.path("drugId").asLong() != drug.id()) {
+                continue;
+            }
+            if (stockId <= 0) {
+                stockId = n.path("id").asLong();
+            }
+            available += n.path("availableQuantity").asDouble(0);
+        }
+        if (stockId > 0 && available >= props.getJourney().getStockMin()) {
+            return null;
+        }
+        if (stockId <= 0) {
+            return "药房没有 " + (drug.name().isBlank() ? "drug-" + drug.id() : drug.name()) + " 的库存批次";
+        }
+        ObjectNode in = http.mapper().createObjectNode();
+        in.put("stockId", stockId);
+        in.put("quantity", props.getJourney().getRestockQuantity());
+        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
+        return ok(inbound) ? null : inbound.message();
+    }
+
+    /** 本机动不了的一步：记一笔「跳过 + 原因」，动线继续往下走。 */
+    private String skipStep(VisitSession s, String step, String reason) {
+        steps.add(new StepTrace(step, false, 0, reason, 0));
+        return null;
+    }
+
+    private CallResult call(String step, String path, RoleSession session, ObjectNode body) {
+        if (session == null) {
+            return new CallResult(0, "缺岗位", null, 0);
+        }
+        CallResult r = http.post(path, session.token(), body.toString());
+        record(step, r);
+        return r;
+    }
+
+    private CallResult postJson(String step, String path, RoleSession session, ObjectNode body) {
+        if (session == null) {
+            return new CallResult(0, "缺岗位", null, 0);
+        }
+        CallResult r = http.post(path, session.token(), body.toString());
+        record(step, r);
+        return r;
+    }
+
+    private void record(String step, CallResult r) {
+        boolean good = ok(r);
+        var stats = metrics.step("journey:" + step);
+        if (r.httpStatus() == 0) {
+            stats.recordHttp(r.elapsedMs());
+        } else if (good) {
+            stats.recordOk(r.elapsedMs());
+        } else {
+            stats.recordBiz(String.valueOf(r.bizCode()), r.elapsedMs());
+        }
+        steps.add(new StepTrace(step, good, r.bizCode(), r.message(), r.elapsedMs()));
+    }
+
+    private boolean ok(CallResult r) {
+        return r.transportOk() && r.bizCode() == 200;
+    }
+
+    private Trace fail(VisitSession s, String step, String reason) {
+        s.abortedAt = step;
+        s.abortedReason = reason;
+        log.debug("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
+        return new Trace(false, step, reason, s, List.copyOf(steps));
+    }
+
+    private static long parseLong(String v, long def) {
+        try {
+            return Long.parseLong(v.trim());
+        } catch (Exception e) {
+            return def;
+        }
+    }
+}

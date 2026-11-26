@@ -1,0 +1,76 @@
+package com.cs.simlab.web;
+
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.engine.BizSimulationEngine;
+import com.cs.simlab.common.profile.SimProfile;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.stereotype.Component;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 开机自动起业务流量。
+ *
+ * <p>默认按 steady 档常驻：进程一起来就按日内曲线调 HIS，不用上页面点“启动”。
+ * HIS 没起来、账号口令没配时启动会失败，这里每 60 秒重试一次，直到成功为止；
+ * 成功后停掉重试。手动在看板上“停止”之后不会被重新拉起。
+ *
+ * <p>关掉自动档：{@code cs-sim.auto-start=false}，退回到手动点启动。
+ */
+@Component
+public class BizAutoStarter implements ApplicationRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(BizAutoStarter.class);
+
+    private final BizSimulationEngine engine;
+    private final BizSimProperties props;
+    private ScheduledExecutorService retry;
+
+    public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props) {
+        this.engine = engine;
+        this.props = props;
+    }
+
+    @Override
+    public void run(ApplicationArguments args) {
+        if (!props.isAutoStart()) {
+            log.info("cs-sim.auto-start=false，业务仿真等看板手动启动");
+            return;
+        }
+        SimProfile profile = new SimProfile(props.getAutoMode(), props.getDefaultTps(),
+                props.getAutoConcurrency(), props.getAutoMinutes());
+        retry = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-autostart"));
+        retry.scheduleWithFixedDelay(() -> attempt(profile), 0, 60, TimeUnit.SECONDS);
+    }
+
+    private void attempt(SimProfile profile) {
+        if (engine.isRunning()) {
+            shutdown();
+            return;
+        }
+        try {
+            engine.start(profile);
+            log.info("业务仿真已自动启动：mode={} tps={} minutes={}", profile.mode(), profile.tps(), profile.minutes());
+            shutdown();
+        } catch (Exception e) {
+            log.warn("业务仿真自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、cs-sim.password 是否配了）", e.getMessage());
+        }
+    }
+
+    private void shutdown() {
+        if (retry != null) {
+            retry.shutdown();
+        }
+    }
+
+    @PreDestroy
+    public void close() {
+        shutdown();
+    }
+}

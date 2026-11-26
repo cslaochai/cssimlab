@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>SimLab · 门诊全链路仿真</title>
+<style>
+  :root { --bg:#0f1419; --panel:#171d24; --line:#2a323c; --txt:#d7dee6; --dim:#7d8896; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --acc:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:1180px; margin:0 auto; padding:24px 20px 40px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:13px; color:var(--dim); font-weight:500; letter-spacing:.5px; margin:0 0 12px; }
+  .sub { color:var(--dim); font-size:12px; margin-bottom:20px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; }
+  label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  input,select { background:#0c1116; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font-size:13px; }
+  input[type=number]{ width:100px; }
+  button { border:0; border-radius:6px; padding:8px 18px; font-size:13px; cursor:pointer; }
+  .primary { background:var(--acc); color:#06121a; font-weight:600; }
+  .ghost { background:#131920; color:var(--txt); border:1px solid var(--line); }
+  .danger { background:#3a1d1d; color:var(--bad); border:1px solid #63302f; }
+  .cards { display:grid; grid-template-columns:repeat(5,1fr); gap:10px; }
+  .card { background:#131920; border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .card .k { font-size:11px; color:var(--dim); }
+  .card .v { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .card .f { font-size:11px; color:var(--dim); }
+  .state { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--dim); font-weight:500; font-size:11px; letter-spacing:.5px; }
+  td.num { font-variant-numeric:tabular-nums; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .foot { color:var(--dim); font-size:11.5px; margin-top:10px; }
+  .adv { margin-top:12px; padding-top:12px; border-top:1px dashed var(--line); }
+  .warnbox { background:#221a0d; border:1px solid #5c4520; color:var(--warn); font-size:12px; border-radius:6px; padding:8px 10px; margin-bottom:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SimLab · 门诊全链路仿真</h1>
+  <div class="sub" id="sub">正在读取状态…</div>
+
+  <div class="panel">
+    <div class="row">
+      <button class="primary" onclick="startPaced()">按门诊节奏运行</button>
+      <button class="danger" onclick="stop()">停止</button>
+      <div class="foot" id="msg" style="margin:0 0 6px auto"></div>
+    </div>
+    <div class="adv">
+      <div class="row">
+        <div><label>并发（默认 1 位患者一位患者来；&gt;1 只用于压测）</label><input id="conc" type="number" min="1" value="1"></div>
+        <div><label>时长（分钟，0=常驻）</label><input id="min" type="number" min="0" value="0"></div>
+        <button class="ghost" onclick="startWith($('conc').value, $('min').value)">按此参数运行</button>
+      </div>
+      <div class="foot">压测档会把间隔压到秒级、按并发连点，只用来验证系统容量，不要当日常造数开。</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>门诊漏斗（每个患者从建档走到出院的通过情况）</h2>
+    <div class="cards">
+      <div class="card"><div class="k">状态</div><div class="v" id="c-run">—</div><div class="f" id="c-up">—</div></div>
+      <div class="card"><div class="k">发起</div><div class="v" id="c-attempt">—</div><div class="f">今天进院人数</div></div>
+      <div class="card"><div class="k">全程完成</div><div class="v ok" id="c-ok">—</div><div class="f" id="c-rate">—</div></div>
+      <div class="card"><div class="k">号源池</div><div class="v" id="c-slots">—</div><div class="f">可挂号的号段</div></div>
+      <div class="card"><div class="k">节奏</div><div class="v" id="c-pace" style="font-size:15px">—</div><div class="f" id="c-biz">—</div></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>分站通过</h2>
+    <table>
+      <thead><tr><th>站点</th><th>人数</th><th>相对发起</th></tr></thead>
+      <tbody id="funnel"><tr><td colspan="3" class="foot">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>在岗岗位</h2>
+    <table>
+      <thead><tr><th>岗位</th><th>登录人</th></tr></thead>
+      <tbody id="roles"><tr><td colspan="2" class="foot">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>最近中断</h2>
+    <table>
+      <thead><tr><th>时间</th><th>断点</th><th>原因</th></tr></thead>
+      <tbody id="fails"><tr><td colspan="3" class="foot">暂无中断</td></tr></tbody>
+    </table>
+    <div class="foot">签名证书未签发时，发药与检验/检查按「跳过 + 原因」记录，不算这条动线失败。</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => n === undefined || n === null ? '—' : n.toLocaleString('zh-CN');
+
+async function refresh() {
+  try {
+    const s = await (await fetch('/api/sim/journey/status')).json();
+    render(s);
+  } catch (e) {
+    $('sub').textContent = '连接仿真服务失败：' + e;
+  }
+}
+
+function render(s) {
+  const f = s.funnel || {};
+  const pace = s.pace || {};
+  $('sub').textContent = `服务在 18083 · 号源 ${fmt(s.slots)} 个 · ${s.running ? '运行中' : '空闲'} · 模式 ${s.mode || '—'}`;
+  $('c-run').innerHTML = `<span class="state" style="background:${s.running ? 'var(--ok)' : 'var(--dim)'}"></span>${s.running ? '运行中' : '空闲'}`;
+  $('c-up').textContent = s.running ? `已运行 ${Math.floor((s.uptimeSec || 0) / 60)} 分钟` : '未启动';
+  $('c-attempt').textContent = fmt(f['发起']);
+  $('c-ok').textContent = fmt(f['全程完成']);
+  const att = f['发起'] || 0;
+  $('c-rate').textContent = att ? `完成率 ${Math.round((f['全程完成'] || 0) * 100 / att)}%` : '—';
+  $('c-slots').textContent = fmt(s.slots);
+  $('c-pace').textContent = pace.minSeconds ? `${Math.round(pace.minSeconds / 60)}~${Math.round(pace.maxSeconds / 60)} 分钟/人` : '—';
+  $('c-biz').textContent = pace.business ? `门诊时段 ${pace.business}` : '';
+
+  const stages = ['发起', '挂号', '签到', '接诊', '结算', '发药', '检验报告', '检查完成', '全程完成'];
+  $('funnel').innerHTML = stages.map(k => {
+    const v = f[k] || 0;
+    const pct = att ? Math.round(v * 100 / att) + '%' : '—';
+    return `<tr><td>${k}</td><td class="num">${fmt(v)}</td><td class="num">${pct}</td></tr>`;
+  }).join('');
+
+  const roles = s.roles || {};
+  const entries = Object.entries(roles);
+  $('roles').innerHTML = entries.length
+    ? entries.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('')
+    : '<tr><td colspan="2" class="foot">岗位未登录，点一次「按门诊节奏运行」会重新登录切岗</td></tr>';
+
+  const fails = s.recentFailures || [];
+  $('fails').innerHTML = fails.length
+    ? fails.map(r => `<tr><td>${r.time}</td><td>${r.step}</td><td class="bad">${r.reason}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="foot">暂无中断</td></tr>';
+}
+
+async function startWith(conc, min) {
+  $('msg').textContent = '启动中（先登录各岗位、刷号源）…';
+  const q = new URLSearchParams({ mode: 'journey', concurrency: conc, minutes: min });
+  const j = await (await fetch('/api/sim/journey/start?' + q, { method: 'POST' })).json();
+  $('msg').textContent = j.message || '';
+  refresh();
+}
+
+async function startPaced() {
+  await startWith('1', '0');
+}
+
+async function stop() {
+  const j = await (await fetch('/api/sim/journey/stop', { method: 'POST' })).json();
+  $('msg').textContent = j.message || '';
+  refresh();
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

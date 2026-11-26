@@ -1,0 +1,22 @@
+# 护理排班审核（科护士长）：整周审核 → 护理部备案
+# postRole 写死 30：审核权只落在片区/大科节点，用护士长账号跑会 403。
+# 账号名下没有 30 岗位时，这条剧本会把 403 如实记进指标，而不是悄悄跳过。
+id: nurse-audit
+name: 护理排班（审核发布+备案）
+weight: 4
+thinkMs: 800
+postRole: "30"
+steps:
+  - id: auditWeek
+    method: POST
+    path: /nursing/schedule/auditWeek
+    body: |
+      {"unitType":${unitType},"wardId":${wardId},"weekStart":"${weekStart}"}
+    requires: [unitType, wardId]
+
+  - id: fileWeek
+    method: POST
+    path: /nursing/schedule/fileWeek
+    body: |
+      {"unitType":${unitType},"wardId":${wardId},"weekStart":"${weekStart}"}
+    requires: [unitType, wardId]

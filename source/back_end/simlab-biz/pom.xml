@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.cs.platform</groupId>
+        <artifactId>simlab-backend</artifactId>
+        <version>1.1.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>simlab-biz</artifactId>
+    <name>仿真实验室 · HIS 业务仿真</name>
+    <description>扮演门诊窗口/医生站/收费台/护士长的真实操作，按日内曲线持续产生业务流水</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.cs.platform</groupId>
+            <artifactId>simlab-common</artifactId>
+        </dependency>
+        <!-- 登录口令必须 SM2 加密：/auth/publicKey 取公钥，密文 C1C3C2、不带 04 前缀 -->
+        <dependency>
+            <groupId>cn.hutool</groupId>
+            <artifactId>hutool-all</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

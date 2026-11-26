@@ -1,0 +1,23 @@
+# 退号
+# 权重极低：真实退号率个位数百分比。单独成剧本而不是在挂号后面无条件加一步，
+# 就是为了让这个比例可调（把 weight 调成 0 即关闭退号流量）。
+id: opd-cancel
+name: 门诊退号（挂号后取消）
+weight: 4
+thinkMs: 2000
+steps:
+  - id: appoint
+    method: POST
+    path: /appoint/appointUpsert
+    body: |
+      {"patientId":${patientId},"scheduleId":${scheduleId},"visitType":1,"registSource":1,"slotId":${slotId},"slotTime":"${slotTime}"}
+    requires: [patientId, scheduleId, slotId, slotTime]
+    save:
+      registId: $.data.id
+
+  - id: cancel
+    method: POST
+    path: /appoint/cancelRegist
+    body: |
+      {"registId":${registId},"reason":"造数-退号"}
+    requires: [registId]

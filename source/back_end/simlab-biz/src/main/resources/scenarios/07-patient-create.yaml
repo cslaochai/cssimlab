@@ -1,0 +1,19 @@
+# 患者建档：造一个「新人」并写进 HIS
+# 这是所有真实数据的起点——真实门诊第一个动作是建卡，后续挂号/收费都挂在这个 patientId 上。
+# 姓名/性别/生日/身份证/手机号由引擎每次随机生成（身份证校验位合法、第 17 位奇偶与性别一致），
+# 不依赖变量池：池子里一条都不用填，这条剧本就能一直造人。
+id: patient-create
+name: 患者建档（窗口建卡）
+weight: 30
+thinkMs: 800
+steps:
+  - id: create
+    method: POST
+    path: /patient/patientUpsert
+    body: |
+      {"patientName":"${pName}","gender":${pGender},"birthDate":"${pBirth}","idCard":"${pId}",
+       "phone":"${pPhone}","nation":"${pNation}","maritalStatus":${pMarital},
+       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2}
+    save:
+      newPatientId: $.data.id
+      newPatientNo: $.data.patientNo

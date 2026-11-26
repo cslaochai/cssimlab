@@ -1,0 +1,43 @@
+package com.cs.simlab.web;
+
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.engine.BizSimulationEngine;
+import com.cs.simlab.common.scenario.Scenario;
+import com.cs.simlab.common.scenario.ScenarioLoader;
+import com.cs.simlab.device.config.DevicePlatformProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+
+/**
+ * 启动壳的装配：配置类登记 + 业务引擎的构造。
+ *
+ * <p>两个 {@code @ConfigurationProperties} 类显式登记在这里，启动类就不用写
+ * {@code @ConfigurationPropertiesScan} 那种按包扫的注解。
+ *
+ * <p>剧本是数据不是 Bean：启动时从 jar 内 scenarios/ 或外部目录加载一次。
+ */
+@Configuration
+@EnableConfigurationProperties({BizSimProperties.class, DevicePlatformProperties.class})
+public class SimLabConfig {
+
+    /** 门诊全链路仿真：跨岗位的一条龙，和剧本引擎共用同一个 HIS 地址。 */
+    @Bean
+    public JourneyService journeyService(BizSimProperties props) {
+        return new JourneyService(props);
+    }
+
+    @Bean
+    public BizSimulationEngine bizSimulationEngine(BizSimProperties props) throws IOException {
+        Path dir = props.getScenarioDir() == null || props.getScenarioDir().isBlank()
+                ? null
+                : Paths.get(props.getScenarioDir());
+        List<Scenario> scenarios = ScenarioLoader.load(dir, "classpath*:scenarios/*.yaml");
+        return new BizSimulationEngine(props, scenarios);
+    }
+}

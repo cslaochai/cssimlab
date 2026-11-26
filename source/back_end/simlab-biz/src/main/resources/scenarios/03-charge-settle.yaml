@@ -1,0 +1,43 @@
+# 门诊收费：待结算 → 出账 → 收款 → 回查账平
+# encounterId 池里放「已挂号但还没出账」的挂号ID（从测试库取）。
+# 最后一步的 check 是这套东西里最有价值的一行：HTTP 全 200 而账单已收 ≠ 应缴，
+# 说明记账/结算/支付三层有一层算错了，光看接口是看不出来的。
+id: charge-settle
+name: 门诊收费（出账+收款+账平）
+weight: 12
+thinkMs: 900
+steps:
+  - id: pending
+    method: GET
+    path: /charge/settlementBill/listPendingFees?encounterType=1&encounterId=${encounterId}
+    requires: [encounterId]
+    save:
+      feeIds: $.data.fees[*].id
+      pendingTotal: $.data.totalAmount
+
+  - id: settle
+    method: POST
+    path: /charge/settlementBill/settle
+    body: |
+      {"encounterType":1,"encounterId":${encounterId},"feeIds":${feeIds},"billType":2,"settlementMode":1,"discountAmount":0}
+    requires: [encounterId, feeIds]
+    save:
+      billId: $.data.id
+      payableAmount: $.data.payableAmount
+
+  - id: pay
+    method: POST
+    path: /charge/settlementBill/pay
+    body: |
+      {"billId":${billId},"sourceType":1,"requestId":"${uuid}","items":[{"payMethod":1,"amount":${payableAmount},"remark":"sim"}]}
+    requires: [billId, payableAmount]
+    save:
+      payTxnId: $.data[0].id
+
+  - id: verify
+    method: GET
+    path: /charge/settlementBill/getDetailById?id=${billId}
+    requires: [billId, payableAmount]
+    save:
+      paidAmount: $.data.paidAmount
+    check: "${payableAmount} == ${paidAmount}"

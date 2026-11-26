@@ -1,0 +1,21 @@
+# 切岗
+# 真实值：顶栏「切换岗位」一次 = 拉岗位列表 + 换 token + 重拉菜单权限。
+# 这条剧本单独存在的意义：不造业务数据，只持续验证「岗位鉴权链」是通的。
+id: auth-switch
+name: 切换岗位（角色×科室→重拉权限）
+weight: 8
+thinkMs: 400
+steps:
+  - id: postList
+    method: GET
+    path: /auth/postList
+  - id: switch
+    method: POST
+    path: /auth/switchPost
+    body: |
+      {"roleCode":"${roleCode}","deptId":${deptId}}
+    save:
+      newRole: $.data.currentRole
+  - id: info
+    method: GET
+    path: /auth/info

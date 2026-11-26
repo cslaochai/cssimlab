@@ -1,0 +1,169 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.biz.auth.AuthClient;
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 岗位会话池：一个别名（cashier/triage/doctor/pharmacist/lab）对应一组已切换好的 token。
+ *
+ * <p>全链路一次就诊要跨五个岗位，靠一个 admin 账号走不完——权限是按岗位发下去的，
+ * 收费员没有医生站的 edit，护士也没有药房的 dispensing。所以这里按配置逐个账号登录、
+ * 在自己名下的岗位清单里挑中对应角色，切好之后整轮复用，不再重复登录。
+ */
+public final class RolePool {
+
+    private static final Logger log = LoggerFactory.getLogger(RolePool.class);
+
+    /** 别名 → 角色码。收费员 10015、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
+    public static final Map<String, String> ROLE_CODES = Map.ofEntries(
+            Map.entry("admin", "10012"),
+            Map.entry("cashier", "10015"),
+            Map.entry("triage", "10020"),
+            Map.entry("doctor", "10013"),
+            Map.entry("doctor2", "10013"),
+            Map.entry("doctor3", "10013"),
+            Map.entry("doctor4", "10013"),
+            Map.entry("respdoc", "10013"),
+            Map.entry("pharmacist", "10016"),
+            Map.entry("clinical", "10024"),
+            Map.entry("itadmin", "10043"),
+            Map.entry("lab", "10022"),
+            Map.entry("inspection", "10023"),
+            Map.entry("scheduler", "10038"),
+            Map.entry("radiodoc", "10030"),
+            Map.entry("radioaudit", "10030"),
+            Map.entry("outpatient", "10035"));
+
+    private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
+    private final Map<String, Integer> cursor = new LinkedHashMap<>();
+
+    public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth) {
+        RolePool pool = new RolePool();
+        List<BizSimProperties.Account> accounts = props.getAccounts();
+        if (accounts.isEmpty()) {
+            // 没配多账号时退回单账号：能跑的步骤照跑，缺权限的步骤会以 403 的形式暴露在看板上
+            accounts = List.of(defaultAdmin(props));
+        }
+        for (BizSimProperties.Account acc : accounts) {
+            String role = acc.getRole() == null ? "admin" : acc.getRole();
+            String roleCode = acc.getRoleCode() == null ? ROLE_CODES.get(role) : acc.getRoleCode();
+            String pwd = acc.getPassword() == null || acc.getPassword().isBlank()
+                    ? props.getPassword() : acc.getPassword();
+            try {
+                RoleSession s = loginAs(http, auth, acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
+                pool.byRole.computeIfAbsent(role, k -> new ArrayList<>()).add(s);
+                log.info("岗位已就绪：{} {}（{}@{}, 员工 {}）", role, s.realName(), s.roleCode(), s.deptId(), s.employeeId());
+            } catch (Exception e) {
+                log.warn("岗位 {}（{}）登录/切岗失败：{}", role, acc.getUsername(), e.getMessage());
+            }
+        }
+        return pool;
+    }
+
+    private static BizSimProperties.Account defaultAdmin(BizSimProperties props) {
+        BizSimProperties.Account a = new BizSimProperties.Account();
+        a.setRole("admin");
+        a.setUsername(props.getUsername());
+        a.setPassword(props.getPassword());
+        return a;
+    }
+
+    private static RoleSession loginAs(JsonHttp http, AuthClient auth, String username, String password,
+                                       String role, String roleCode, Long deptId) {
+        var base = auth.login(username, password);
+        // /auth/info 只返回 userId，没有员工工号；发药/检查这些入参要的员工号由后端按 token 认，
+        // 这里不再强求工号，姓名留着填 sampleBy/receiveBy 这类文本字段。
+        String name = "";
+        CallResult info = http.get("/auth/info", base.token());
+        if (info.bizCode() == 200) {
+            name = info.data().path("realName").asText("");
+        }
+        long targetDept = deptId == null ? -1 : deptId;
+        if (targetDept <= 0) {
+            for (AuthClient.PostRef ref : auth.postList(base.token())) {
+                if (roleCode.equals(ref.roleCode())) {
+                    targetDept = ref.deptId();
+                    break;
+                }
+            }
+        }
+        if (targetDept <= 0) {
+            targetDept = base.deptId() > 0 ? base.deptId() : info.data().path("deptId").asLong(0);
+        }
+        var switched = auth.switchPost(base.token(), roleCode, targetDept);
+        // /auth/info 只到 userId，工号要从员工档案取：证书签发、检验/检查签字都要「员工」这一维
+        long empId = 0;
+        CallResult cur = http.get("/system/employee/current", switched.token());
+        if (cur.bizCode() == 200) {
+            empId = cur.data().path("id").asLong(0);
+            String empName = cur.data().path("empName").asText("");
+            if (!empName.isBlank()) {
+                name = empName;
+            }
+        }
+        return new RoleSession(role, switched.token(), roleCode, targetDept, empId, name);
+    }
+
+    public List<RoleSession> all(String role) {
+        return byRole.getOrDefault(role, List.of());
+    }
+
+    /** 取一个该岗位的会话（多账号时轮转）；没有该岗位返回 null，由调用方记一次「缺岗位」。 */
+    public synchronized RoleSession one(String role) {
+        List<RoleSession> list = byRole.get(role);
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        int i = cursor.merge(role, 1, Integer::sum);
+        return list.get(Math.floorMod(i, list.size()));
+    }
+
+    public boolean has(String role) {
+        return !byRole.getOrDefault(role, List.of()).isEmpty();
+    }
+
+    public Map<String, Object> snapshot() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        byRole.forEach((role, list) -> m.put(role,
+                list.stream().map(s -> s.realName() + "@" + s.deptId() + "(" + s.roleCode() + ")").toList()));
+        return m;
+    }
+
+    /** 医生岗位必须与排班医生同科室，否则叫号/接诊会落到别的科室队列上。 */
+    public RoleSession doctorByDept(long deptId) {
+        for (RoleSession s : doctors()) {
+            if (s.deptId() == deptId) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /** 按姓名找这位排班医生的会话：接诊必须由号主医生本人叫号。 */
+    public RoleSession doctorNamed(long deptId, String doctorName) {
+        List<RoleSession> list = doctors();
+        for (RoleSession s : list) {
+            if (s.deptId() == deptId && !doctorName.isBlank() && doctorName.equals(s.realName())) {
+                return s;
+            }
+        }
+        return doctorByDept(deptId);
+    }
+
+    private List<RoleSession> doctors() {
+        List<RoleSession> list = new ArrayList<>(all("doctor"));
+        list.addAll(all("doctor2"));
+        list.addAll(all("doctor3"));
+        list.addAll(all("doctor4"));
+        return list;
+    }
+}

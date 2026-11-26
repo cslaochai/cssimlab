@@ -1,0 +1,242 @@
+package com.cs.simlab.device.engine;
+
+import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.device.AirDisinfector;
+import com.cs.simlab.device.device.AssetBeacon;
+import com.cs.simlab.device.device.BedSensor;
+import com.cs.simlab.device.device.ColdChainDevice;
+import com.cs.simlab.device.device.DeliveryRobot;
+import com.cs.simlab.device.device.DeviceRuntime;
+import com.cs.simlab.device.device.DialysisMachine;
+import com.cs.simlab.device.device.EnvironmentSensor;
+import com.cs.simlab.device.device.GasTerminal;
+import com.cs.simlab.device.device.InfusionDevice;
+import com.cs.simlab.device.device.PatientMonitor;
+import com.cs.simlab.device.device.SmartCabinet;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * 设备池：按配置创建三类设备，各自独立连接、独立采样周期、独立故障概率。
+ * 每台设备的初始上报时刻随机错开，避免"所有设备同一秒刷屏"这种不真实的表现。
+ */
+@Component
+public class DevicePlatformEngine {
+
+    private static final Logger log = LoggerFactory.getLogger(DevicePlatformEngine.class);
+
+    private static final String[] COLD_AREAS = {"药房", "药库", "预防保健科", "检验科", "血库", "静配中心"};
+    private static final String[] COLD_CABINETS = {"冷藏柜1号", "冷藏柜2号", "阴凉柜1号", "疫苗柜", "标本冷藏柜", "备用药冰箱"};
+    private static final String[] ICU_BEDS = {"ICU-1床", "ICU-2床", "ICU-3床", "ICU-4床", "ICU-5床",
+            "ICU-6床", "ICU-7床", "ICU-8床", "ICU-9床", "ICU-10床"};
+    private static final String[] ASSET_NAMES = {"输液泵", "注射泵", "营养泵", "多参数监护仪",
+            "振动排痰机", "心电图机", "除颤监护仪", "便携式彩超", "转运呼吸机", "纤维支气管镜", "床旁超声", "亚低温治疗仪"};
+    private static final String[] ASSET_AREAS = {"住院楼3F-消化内科病区", "住院楼3F-消化内科病区", "住院楼3F-消化内科病区",
+            "住院楼3F-消化内科病区", "住院楼4F-呼吸内科病区", "住院楼5F-心内科", "急诊楼1F-抢救室",
+            "急诊楼1F-抢救室", "急诊楼1F-抢救室", "住院楼6F-ICU", "住院楼6F-ICU", "住院楼6F-ICU"};
+
+    private static final String[][] ROOMS = {
+            {"手术室1间", "手术室"}, {"手术室2间", "手术室"}, {"ICU-1区", "ICU"},
+            {"产房1间", "产房"}, {"导管室", "手术室"}, {"日间手术室", "手术室"}};
+    private static final String[] GAS_FLOORS = {"3F", "3F", "4F", "5F", "6F", "2F"};
+    private static final String[] CABINET_DEPTS = {"麻醉科", "ICU", "肿瘤科"};
+    private static final String[] CABINET_NAMES = {"毒麻药品柜", "备用药柜", "化疗药柜"};
+
+    private final DevicePlatformProperties props;
+    private final List<DeviceRuntime> devices = new CopyOnWriteArrayList<>();
+    private final AtomicLong startedAt = new AtomicLong();
+
+    private ScheduledExecutorService scheduler;
+
+    /** 开局参数（设定点、初始余量、错峰偏移）的随机流；种子固定时整体可复现。 */
+    private final Random rnd;
+
+    public DevicePlatformEngine(DevicePlatformProperties props) {
+        this.props = props;
+        this.rnd = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
+    }
+
+    @PostConstruct
+    public void start() {
+        if (!"producer".equalsIgnoreCase(props.getRole())) {
+            log.info("role={}，本次不启动设备模拟", props.getRole());
+            return;
+        }
+        // 每台设备一个定时任务、回调里只做轻量发布，线程数按设备量给够
+        scheduler = Executors.newScheduledThreadPool(16, r -> {
+            Thread t = new Thread(r, "cs-platform-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+
+        try {
+            createColdChain();
+            createInfusion();
+            createAsset();
+            createExtra();
+            // 65 台设备串行建连要 20 秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
+            connectAll();
+            scheduleTicks();
+        } catch (Exception e) {
+            log.error("设备模拟器启动失败：{}", e.getMessage(), e);
+        }
+
+        startedAt.set(System.currentTimeMillis());
+        Map<String, Integer> byType = new LinkedHashMap<>();
+        for (DeviceRuntime d : devices) {
+            byType.merge(d.getType(), 1, Integer::sum);
+        }
+        log.info("设备模拟器已启动：{} 台设备 {}，broker={}", devices.size(), byType, props.getBroker());
+    }
+
+    private void createColdChain() throws Exception {
+        for (int i = 0; i < props.getColdchainCount(); i++) {
+            String id = String.format("FRIDGE-%02d", i + 1);
+            String area = COLD_AREAS[i % COLD_AREAS.length];
+            String cabinet = COLD_CABINETS[i % COLD_CABINETS.length];
+            double base = 3.5 + rnd.nextDouble(2.5); // 每台柜子设定点略有差异
+            devices.add(new ColdChainDevice(props, scheduler, id, area, cabinet, base));
+        }
+    }
+
+    private void createInfusion() throws Exception {
+        for (int i = 0; i < props.getInfusionCount(); i++) {
+            String id = String.format("PUMP-%02d", i + 1);
+            String bed = ICU_BEDS[i % ICU_BEDS.length];
+            double rate = new double[]{30, 45, 60, 80}[rnd.nextInt(4)];
+            double remaining = rnd.nextDouble(60, 500);
+            devices.add(new InfusionDevice(props, scheduler, id, bed, rate, remaining));
+        }
+    }
+
+    private void createAsset() throws Exception {
+        for (int i = 0; i < props.getAssetCount(); i++) {
+            String id = String.format("ASSET-%02d", i + 1);
+            String name = ASSET_NAMES[i % ASSET_NAMES.length];
+            String home = ASSET_AREAS[i % ASSET_AREAS.length];
+            devices.add(new AssetBeacon(props, scheduler, id, name, home));
+        }
+    }
+
+    /** 按 yml 里的 extra-devices 创建扩展设备，加场景只需改配置。 */
+    private void createExtra() throws Exception {
+        for (Map.Entry<String, DevicePlatformProperties.DeviceSpec> e : props.getExtraDevices().entrySet()) {
+            String type = e.getKey();
+            DevicePlatformProperties.DeviceSpec spec = e.getValue();
+            if (spec.getCount() <= 0) {
+                continue;
+            }
+            for (int i = 0; i < spec.getCount(); i++) {
+                int n = i + 1;
+                switch (type) {
+                    case "env" -> {
+                        String[] room = ROOMS[i % ROOMS.length];
+                        devices.add(new EnvironmentSensor(props, scheduler, String.format("ENV-%02d", n),
+                                room[0], room[1], spec.getIntervalMs()));
+                    }
+                    case "gas" -> devices.add(new GasTerminal(props, scheduler, String.format("GAS-%02d", n),
+                            "医用气体终端" + n, GAS_FLOORS[i % GAS_FLOORS.length], spec.getIntervalMs()));
+                    case "bed" -> devices.add(new BedSensor(props, scheduler, String.format("BED-%02d", n),
+                            ICU_BEDS[i % ICU_BEDS.length], "住院楼6F-ICU", spec.getIntervalMs()));
+                    case "monitor" -> devices.add(new PatientMonitor(props, scheduler, String.format("MON-%02d", n),
+                            ICU_BEDS[i % ICU_BEDS.length], "住院楼6F-ICU",
+                            String.format("ZY-2026-%04d", 1000 + n), spec.getIntervalMs()));
+                    case "dialysis" -> devices.add(new DialysisMachine(props, scheduler, String.format("HD-%02d", n),
+                            "透析机" + n, spec.getIntervalMs()));
+                    case "cabinet" -> devices.add(new SmartCabinet(props, scheduler, String.format("CAB-%02d", n),
+                            CABINET_DEPTS[i % CABINET_DEPTS.length], CABINET_NAMES[i % CABINET_NAMES.length],
+                            spec.getIntervalMs()));
+                    case "uv" -> {
+                        String[] room = ROOMS[i % ROOMS.length];
+                        devices.add(new AirDisinfector(props, scheduler, String.format("UV-%02d", n),
+                                room[0], spec.getIntervalMs()));
+                    }
+                    case "robot" -> devices.add(new DeliveryRobot(props, scheduler, String.format("RBT-%02d", n),
+                            "中心药房", spec.getIntervalMs()));
+                    default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot）", type);
+                }
+            }
+        }
+    }
+
+    private void connectAll() throws Exception {
+        int threads = Math.min(16, Math.max(4, devices.size() / 4));
+        var pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "cs-platform-connect");
+            t.setDaemon(true);
+            return t;
+        });
+        var futures = new ArrayList<java.util.concurrent.Future<?>>();
+        for (DeviceRuntime d : devices) {
+            futures.add(pool.submit(() -> {
+                try {
+                    d.connect();
+                } catch (Exception e) {
+                    log.warn("{} 建连失败：{}", d.getId(), e.getMessage());
+                }
+            }));
+        }
+        for (var f : futures) {
+            f.get();
+        }
+        pool.shutdown();
+    }
+
+    private void scheduleTicks() {
+        for (DeviceRuntime d : devices) {
+            long interval = d.getIntervalMs();
+            long initialDelay = rnd.nextLong(500, interval);
+            scheduler.scheduleAtFixedRate(d::tick, initialDelay, interval, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    public List<Map<String, Object>> snapshot() {
+        List<Map<String, Object>> list = new ArrayList<>(devices.size());
+        for (DeviceRuntime d : devices) {
+            list.add(d.snapshot());
+        }
+        return list;
+    }
+
+    /** 按类型/状态汇总，页面或接口直接用。 */
+    public Map<String, Object> summary() {
+        Map<String, Integer> byState = new LinkedHashMap<>();
+        Map<String, Integer> byType = new LinkedHashMap<>();
+        for (DeviceRuntime d : devices) {
+            byType.merge(d.getType(), 1, Integer::sum);
+            byState.merge(d.getType() + ":" + d.snapshot().get("state"), 1, Integer::sum);
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("deviceCount", devices.size());
+        m.put("byType", byType);
+        m.put("byState", byState);
+        m.put("runningMillis", startedAt.get() == 0 ? 0 : System.currentTimeMillis() - startedAt.get());
+        return m;
+    }
+
+    @PreDestroy
+    public void stop() {
+        log.info("设备模拟器停止，断开全部连接（遗嘱会把设备置为 OFFLINE）");
+        for (DeviceRuntime d : devices) {
+            d.close();
+        }
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+        }
+    }
+}
+

@@ -1,0 +1,36 @@
+# ============ 构建产物 ============
+# Maven（不带前导斜杠，保证 source/back_end/*/target 都被匹配）
+target/
+build/
+out/
+dist/
+*.class
+*.jar
+*.war
+
+# ============ 日志与运行时文件 ============
+*.log
+logs/
+*.tmp
+*.swp
+*.pid
+
+# ============ IDE / 本地环境配置 ============
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ============ 敏感信息：严禁入库 ============
+.env
+.env.local
+*.local
+secrets*
+*_credentials.json
+credentials.json
+*.pem
+*.p12
+*.jks

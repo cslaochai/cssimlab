@@ -1,0 +1,21 @@
+# 护理排班（护士长）：点格排班 → 整周提交审核
+# 一条「一人一天一条」的 upsert 撞唯一键会覆盖原走向，这是设计如此，不是脏写。
+# 提交审核只对草稿生效，所以重复跑不会把已发布的行拉回待审核。
+id: nurse-schedule
+name: 护理排班（点格+整周提交）
+weight: 8
+thinkMs: 500
+steps:
+  - id: cellUpsert
+    method: POST
+    path: /nursing/schedule/upsert
+    body: |
+      {"unitType":${unitType},"wardId":${wardId},"employeeId":${nurseEmployeeId},"scheduleDate":"${date}","scheduleStatus":1,"shiftId":${shiftId}}
+    requires: [unitType, wardId, nurseEmployeeId, shiftId]
+
+  - id: submitWeek
+    method: POST
+    path: /nursing/schedule/submitWeek
+    body: |
+      {"unitType":${unitType},"wardId":${wardId},"weekStart":"${weekStart}"}
+    requires: [unitType, wardId]

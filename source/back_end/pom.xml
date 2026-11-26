@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <!-- 与 HIS 后端（cslk/source/back_end/pom.xml）保持同一版本线 -->
+        <version>3.2.5</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.cs.platform</groupId>
+    <artifactId>simlab-backend</artifactId>
+    <version>1.1.0</version>
+    <packaging>pom</packaging>
+    <name>仿真实验室 SimLab（后端）</name>
+    <description>仿真实验室（SimLab）后端：设备仿真（MQTT 设备遥测）+ 业务仿真（HIS 登录/切岗/挂号/收费/排班流水），目录结构对齐 HIS 的 source/back_end</description>
+
+    <properties>
+        <java.version>21</java.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- SM2 口令加密（登录必须走国密，明文后端直接拒收） -->
+        <bouncycastle.version>1.78.1</bouncycastle.version>
+        <hutool.version>5.8.26</hutool.version>
+    </properties>
+
+    <!-- 四块拼图，只有一个能启动：
+         simlab-common  仿真内核（随机分布、HTTP、指标、场景 DSL），不碰任何业务
+         simlab-biz     HIS 业务仿真（登录/切岗/挂号/收费/排班），只依赖内核
+         simlab-device  设备仿真业务（设备模型、调度引擎、MQTT 收发、消费端）
+         simlab-web     唯一可执行进程：启动类 + 统一 yml + 造数看板，装配上面两套引擎
+         进程一起来，设备按采样周期上报、业务按日内曲线调 HIS，都不需要单独启动。 -->
+    <modules>
+        <module>simlab-common</module>
+        <module>simlab-biz</module>
+        <module>simlab-device</module>
+        <module>simlab-web</module>
+    </modules>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.cs.platform</groupId>
+                <artifactId>simlab-common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.cs.platform</groupId>
+                <artifactId>simlab-biz</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.cs.platform</groupId>
+                <artifactId>simlab-device</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>cn.hutool</groupId>
+                <artifactId>hutool-all</artifactId>
+                <version>${hutool.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+</project>

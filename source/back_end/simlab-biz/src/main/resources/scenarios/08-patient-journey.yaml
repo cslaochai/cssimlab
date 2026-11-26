@@ -1,0 +1,30 @@
+# 患者全旅程：建档 → 挂号，一个人从头走到尾
+# 与 07 的区别：07 只建卡不挂号（建完就扔），这条是「这个人今天真来看病了」。
+# 需要变量池里有排班（scheduleId / slotId / slotTime）；池子空着整条剧本不跑，
+# 不会拿空 ID 去打接口——那样只会把 400 混进业务失败里。
+id: patient-journey
+name: 患者全旅程（建档→挂号）
+weight: 45
+thinkMs: 1500
+steps:
+  - id: create
+    method: POST
+    path: /patient/patientUpsert
+    body: |
+      {"patientName":"${pName}","gender":${pGender},"birthDate":"${pBirth}","idCard":"${pId}",
+       "phone":"${pPhone}","nation":"${pNation}","maritalStatus":${pMarital},
+       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2}
+    requires: [scheduleId, slotId, slotTime]
+    save:
+      newPatientId: $.data.id
+      newPatientNo: $.data.patientNo
+
+  - id: appoint
+    method: POST
+    path: /appoint/appointUpsert
+    body: |
+      {"patientId":${newPatientId},"scheduleId":${scheduleId},"slotId":${slotId},"slotTime":"${slotTime}","visitType":1,"registSource":1}
+    requires: [newPatientId, scheduleId, slotId, slotTime]
+    save:
+      newRegistId: $.data.id
+      newRegistNo: $.data.registNo

@@ -1,0 +1,298 @@
+package com.cs.simlab.device.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * 模拟器全部可调参数。改 application.yml 即可，不用改代码。
+ */
+@ConfigurationProperties(prefix = "cs-platform")
+public class DevicePlatformProperties {
+
+    /** broker 地址，固定在这台虚拟机上。 */
+    private String broker = "tcp://192.168.88.132:1883";
+
+    /** 主题前缀，HIS 侧按同一份契约订阅。 */
+    private String topicPrefix = "his/iot";
+
+    /** clientId 前缀，避免和设备真机冲突。 */
+    private String clientIdPrefix = "his-simlab";
+
+    /** producer = 造数上报；consumer = 只订阅打印（模拟 HIS 视角）。 */
+    private String role = "producer";
+
+    private int coldchainCount = 6;
+    private int infusionCount = 10;
+    private int assetCount = 12;
+
+    /** 各类设备上报周期（毫秒），真实设备各不相同的采样率。 */
+    private long coldchainIntervalMs = 5_000;
+    private long infusionIntervalMs = 2_000;
+    private long assetIntervalMs = 15_000;
+
+    /** 冷柜超温上限、下限（℃）。 */
+    private double coldchainMaxTemp = 8.0;
+    private double coldchainMinTemp = 2.0;
+
+    /** 输液泵允许的速率范围（ml/h）。 */
+    private double infusionMaxRate = 300.0;
+
+    /**
+     * 随机种子。0 = 每次启动都不一样（默认）；填正数则同一设备序列可复现，
+     * 方便排查"昨天那条告警到底怎么来的"。
+     */
+    private long seed = 0;
+
+    /**
+     * 事件强度倍数。真实医院里压缩机故障、断电是"几天一次"，演示时按 10 倍加速，
+     * 一分钟内能看到告警；想要真实节奏就把这里改成 1。
+     */
+    private double eventScale = 1.0;
+
+    /** 罕见故障（压缩机故障、断电）的加速倍数：真实是几天一次，演示要几分钟一次。 */
+    private double faultScale = 60.0;
+
+    /**
+     * 患者状态异常强度：每台床旁监护仪每小时进入一次病理状态的次数。
+     * 异常体现在指标数值（血压 / 血氧 / 心率 / 体温），不是报文格式，报文始终完整可用。
+     */
+    private double monitorVitalAbnormalPerHour = 0.6;
+
+    /** 床垫患者的体征异常强度：每床每小时进入一次心率/呼吸异常状态的次数。 */
+    private double bedVitalAbnormalPerHour = 0.5;
+
+    /**
+     * 事件强度，按"每小时/每天发生多少次"配，代码里再按采样周期换成每 tick 的概率。
+     * 语义比"每个 tick 多少概率"清楚：改采样频率不会改变告警频率。
+     */
+    private double coldchainDoorPerHour = 12;
+    private double coldchainCompressorFaultPerDay = 0.5;
+    private double infusionOcclusionPerHour = 1.5;
+    private double infusionPowerLossPerDay = 1.0;
+    private double assetMovePerHour = 3;
+
+    /**
+     * 扩展设备：按类型配数量与采样周期，键就是主题里的 deviceType（env / gas / bed /
+     * dialysis / cabinet / monitor / uv / robot）。加新场景不用改代码结构，先在 yml 里加一行。
+     */
+    private Map<String, DeviceSpec> extraDevices = new LinkedHashMap<>();
+
+    public static class DeviceSpec {
+        private int count = 0;
+        private long intervalMs = 10_000;
+
+        public int getCount() {
+            return count;
+        }
+
+        public void setCount(int count) {
+            this.count = count;
+        }
+
+        public long getIntervalMs() {
+            return intervalMs;
+        }
+
+        public void setIntervalMs(long intervalMs) {
+            this.intervalMs = intervalMs;
+        }
+    }
+
+    public Map<String, DeviceSpec> getExtraDevices() {
+        return extraDevices;
+    }
+
+    public void setExtraDevices(Map<String, DeviceSpec> extraDevices) {
+        this.extraDevices = extraDevices;
+    }
+
+    public String getBroker() {
+        return broker;
+    }
+
+    public void setBroker(String broker) {
+        this.broker = broker;
+    }
+
+    public String getTopicPrefix() {
+        return topicPrefix;
+    }
+
+    public void setTopicPrefix(String topicPrefix) {
+        this.topicPrefix = topicPrefix;
+    }
+
+    public String getClientIdPrefix() {
+        return clientIdPrefix;
+    }
+
+    public void setClientIdPrefix(String clientIdPrefix) {
+        this.clientIdPrefix = clientIdPrefix;
+    }
+
+    public String getRole() {
+        return role;
+    }
+
+    public void setRole(String role) {
+        this.role = role;
+    }
+
+    public int getColdchainCount() {
+        return coldchainCount;
+    }
+
+    public void setColdchainCount(int coldchainCount) {
+        this.coldchainCount = coldchainCount;
+    }
+
+    public int getInfusionCount() {
+        return infusionCount;
+    }
+
+    public void setInfusionCount(int infusionCount) {
+        this.infusionCount = infusionCount;
+    }
+
+    public int getAssetCount() {
+        return assetCount;
+    }
+
+    public void setAssetCount(int assetCount) {
+        this.assetCount = assetCount;
+    }
+
+    public long getColdchainIntervalMs() {
+        return coldchainIntervalMs;
+    }
+
+    public void setColdchainIntervalMs(long coldchainIntervalMs) {
+        this.coldchainIntervalMs = coldchainIntervalMs;
+    }
+
+    public long getInfusionIntervalMs() {
+        return infusionIntervalMs;
+    }
+
+    public void setInfusionIntervalMs(long infusionIntervalMs) {
+        this.infusionIntervalMs = infusionIntervalMs;
+    }
+
+    public long getAssetIntervalMs() {
+        return assetIntervalMs;
+    }
+
+    public void setAssetIntervalMs(long assetIntervalMs) {
+        this.assetIntervalMs = assetIntervalMs;
+    }
+
+    public double getColdchainMaxTemp() {
+        return coldchainMaxTemp;
+    }
+
+    public void setColdchainMaxTemp(double coldchainMaxTemp) {
+        this.coldchainMaxTemp = coldchainMaxTemp;
+    }
+
+    public double getColdchainMinTemp() {
+        return coldchainMinTemp;
+    }
+
+    public void setColdchainMinTemp(double coldchainMinTemp) {
+        this.coldchainMinTemp = coldchainMinTemp;
+    }
+
+    public double getInfusionMaxRate() {
+        return infusionMaxRate;
+    }
+
+    public void setInfusionMaxRate(double infusionMaxRate) {
+        this.infusionMaxRate = infusionMaxRate;
+    }
+
+    public long getSeed() {
+        return seed;
+    }
+
+    public void setSeed(long seed) {
+        this.seed = seed;
+    }
+
+    public double getEventScale() {
+        return eventScale;
+    }
+
+    public void setEventScale(double eventScale) {
+        this.eventScale = eventScale;
+    }
+
+    public double getFaultScale() {
+        return faultScale;
+    }
+
+    public void setFaultScale(double faultScale) {
+        this.faultScale = faultScale;
+    }
+
+    public double getMonitorVitalAbnormalPerHour() {
+        return monitorVitalAbnormalPerHour;
+    }
+
+    public void setMonitorVitalAbnormalPerHour(double monitorVitalAbnormalPerHour) {
+        this.monitorVitalAbnormalPerHour = monitorVitalAbnormalPerHour;
+    }
+
+    public double getBedVitalAbnormalPerHour() {
+        return bedVitalAbnormalPerHour;
+    }
+
+    public void setBedVitalAbnormalPerHour(double bedVitalAbnormalPerHour) {
+        this.bedVitalAbnormalPerHour = bedVitalAbnormalPerHour;
+    }
+
+    public double getColdchainDoorPerHour() {
+        return coldchainDoorPerHour;
+    }
+
+    public void setColdchainDoorPerHour(double coldchainDoorPerHour) {
+        this.coldchainDoorPerHour = coldchainDoorPerHour;
+    }
+
+    public double getColdchainCompressorFaultPerDay() {
+        return coldchainCompressorFaultPerDay;
+    }
+
+    public void setColdchainCompressorFaultPerDay(double coldchainCompressorFaultPerDay) {
+        this.coldchainCompressorFaultPerDay = coldchainCompressorFaultPerDay;
+    }
+
+    public double getInfusionOcclusionPerHour() {
+        return infusionOcclusionPerHour;
+    }
+
+    public void setInfusionOcclusionPerHour(double infusionOcclusionPerHour) {
+        this.infusionOcclusionPerHour = infusionOcclusionPerHour;
+    }
+
+    public double getInfusionPowerLossPerDay() {
+        return infusionPowerLossPerDay;
+    }
+
+    public void setInfusionPowerLossPerDay(double infusionPowerLossPerDay) {
+        this.infusionPowerLossPerDay = infusionPowerLossPerDay;
+    }
+
+    public double getAssetMovePerHour() {
+        return assetMovePerHour;
+    }
+
+    public void setAssetMovePerHour(double assetMovePerHour) {
+        this.assetMovePerHour = assetMovePerHour;
+    }
+}
+
+
+
+

@@ -1,0 +1,17 @@
+# 门诊挂号
+# 每个虚拟患者独立走一次「建号」，权重最高：一个窗口一天挂几百个号，这是门诊流水的主干。
+# 号源耗尽会返回业务码失败，不设 allowCodes —— 那是「号源池配小了」的真实信号，不该被吞掉。
+id: opd-regist
+name: 门诊挂号（窗口）
+weight: 25
+thinkMs: 1200
+steps:
+  - id: appoint
+    method: POST
+    path: /appoint/appointUpsert
+    body: |
+      {"patientId":${patientId},"scheduleId":${scheduleId},"visitType":1,"registSource":1,"slotId":${slotId},"slotTime":"${slotTime}"}
+    requires: [patientId, scheduleId, slotId, slotTime]
+    save:
+      registId: $.data.id
+      registNo: $.data.registNo

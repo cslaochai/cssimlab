@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.cs.platform</groupId>
+        <artifactId>simlab-backend</artifactId>
+        <version>1.1.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>simlab-web</artifactId>
+    <name>仿真实验室 · 启动壳</name>
+    <description>唯一可执行进程：启动类 + 统一 application.yml + 造数看板，设备与业务两套引擎都在这里装配</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.cs.platform</groupId>
+            <artifactId>simlab-device</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.cs.platform</groupId>
+            <artifactId>simlab-biz</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

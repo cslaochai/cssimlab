@@ -175,10 +175,18 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 |---|---|
 | `POST /api/sim/journey/edge` | 未缴费签到被拒、重复签到、零元结诊、未接诊结诊、重复发药、重复审方、挂号后退号、退号释放号源、库存压线补货（9 条） |
 | `POST /api/sim/journey/edge/finance` | 同幂等号重放、换号二次收款、超额收款、账单作废、退费与重退、发票作废重开、自费单走医保被拒、医保正链、日结试算（10 条） |
+| `POST /api/sim/journey/edge/money` | 混合支付、行级数量退费、院内余额不足、收款码生命周期、欠费看板、退费申请闸门（6 条） |
 | `POST /api/sim/death/cert/run` | 死亡证明开证→审核→签发→打印→死因上报→作废→重开（20 条闸门） |
 | `POST /api/sim/death/run` | 住院死亡登记簿正链与闸门（18 条） |
 
 医保链路需要先起 csmis（8090，context `/mss`）与 csmig（8091，context `/mig`）。
+
+钱域两条口径，写用例时容易踩：
+
+- **结诊即出账**：`recordSubmitDirect` 返回时账单已生成（记账行 2-已锁定），此时再 `settle` 会报
+  「有记账行已被其他结算占用或已结算」。要拿诊间账单，直接按 `billType=2` 从 `listPage` 捞。
+- **欠费管控权限码是 `charge:arrearsControl:*`**，库里只授了「医保结算员 10027 / 系统管理员」，
+  收费员调 `/charge/inpatient/arrears/policy` 是 403。收费处看不到自己的欠费名单，这条分配值得确认。
 
 ## 接口
 

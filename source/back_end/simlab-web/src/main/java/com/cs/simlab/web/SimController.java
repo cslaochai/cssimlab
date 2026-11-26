@@ -102,6 +102,48 @@ public class SimController {
         return out;
     }
 
+    /** 收费域第二批：混合支付、行级部分退费、余额不足、收款码、欠费看板、退费申请闸门。 */
+    @PostMapping("/journey/edge/money")
+    public Map<String, Object> journeyMoneyEdge() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.moneyEdge());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 药事库存链：过期批次是否会被发出、调拨一单两行、供应商退货库位、盘点过账。 */
+    @PostMapping("/journey/edge/pharmacy")
+    public Map<String, Object> journeyPharmacyEdge() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.pharmacyEdge());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 医技闭环：标本没到就录结果、没拍完先出报告、报告发布后改结果/重复审核、发布报告验签。 */
+    @PostMapping("/journey/edge/medtech")
+    public Map<String, Object> journeyMedtechEdge() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.medtechEdge());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     @GetMapping("/journey/status")
     public Map<String, Object> journeyStatus() {
         return journey.status();

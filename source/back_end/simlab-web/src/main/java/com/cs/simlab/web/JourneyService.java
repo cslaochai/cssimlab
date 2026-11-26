@@ -229,7 +229,40 @@ public class JourneyService {
                 new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
         com.cs.simlab.biz.journey.FinanceScenarios finance =
                 new com.cs.simlab.biz.journey.FinanceScenarios(props, http, pool, base);
-        java.util.List<Map<String, Object>> results = finance.runAll();
+        return collect(finance.runAll());
+    }
+
+    /** 收费域第二批：混合支付、部分退费、余额、收款码、欠费、退费申请。 */
+    public synchronized Map<String, Object> moneyEdge() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.MoneyEdgeScenarios money =
+                new com.cs.simlab.biz.journey.MoneyEdgeScenarios(props, http, pool, base);
+        return collect(money.runAll());
+    }
+
+    /** 药事库存链：过期批次、发药账面自洽、调拨、供应商退货、盘点。 */
+    public synchronized Map<String, Object> pharmacyEdge() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.PharmacyEdgeScenarios pharmacy =
+                new com.cs.simlab.biz.journey.PharmacyEdgeScenarios(props, http, pool, base);
+        return collect(pharmacy.runAll());
+    }
+
+    /** 医技闭环：标本未接收/未拍完抢先出报告、报告发布后改动、重复审核、发布报告验签。 */
+    public synchronized Map<String, Object> medtechEdge() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.MedTechEdgeScenarios medtech =
+                new com.cs.simlab.biz.journey.MedTechEdgeScenarios(http, pool, base);
+        return collect(medtech.runAll());
+    }
+
+    private Map<String, Object> collect(java.util.List<Map<String, Object>> results) {
         int failed = 0;
         for (Map<String, Object> r : results) {
             if (!Boolean.TRUE.equals(r.get("pass"))) {

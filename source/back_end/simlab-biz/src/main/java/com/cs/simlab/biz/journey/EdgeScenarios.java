@@ -6,6 +6,7 @@ import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -301,6 +302,22 @@ public final class EdgeScenarios {
 
     // ── 脚手架 ─────────────────────────────────────────────
 
+    JsonHttp http() {
+        return http;
+    }
+
+    RolePool pool() {
+        return pool;
+    }
+
+    MasterDataService master() {
+        return master;
+    }
+
+    BizSimProperties props() {
+        return props;
+    }
+
     static final class Ctx {
         Persona persona;
         RoleSession cashier;
@@ -524,6 +541,27 @@ public final class EdgeScenarios {
             sleep(800);
         }
         return 0;
+    }
+
+    /** 带一条处方的结诊报文：药事/收费用例都要用，别各自复制一份字段。 */
+    ObjectNode recordWithDrug(Ctx c, MasterDataService.Drug drug, BigDecimal quantity) {
+        ObjectNode b = minimalRecord(c);
+        ArrayNode rxs = b.putArray("prescriptions");
+        ObjectNode rx = rxs.addObject();
+        rx.put("prescriptionType", 1);
+        ArrayNode details = rx.putArray("details");
+        ObjectNode dt = details.addObject();
+        dt.put("drugId", drug.id());
+        dt.put("drugName", drug.name());
+        dt.put("specification", drug.specification());
+        dt.put("unit", drug.unit());
+        dt.put("singleDosage", "1 片");
+        dt.put("frequency", "一日三次");
+        dt.put("route", "口服");
+        dt.put("quantity", quantity);
+        dt.put("duration", 3);
+        dt.put("remark", "饭后服");
+        return b;
     }
 
     ObjectNode minimalRecord(Ctx c) {

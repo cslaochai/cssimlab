@@ -33,6 +33,12 @@ cs-platform:
   coldchain-min-temp: 2.0
   infusion-max-rate: 300
 
+  # 输液泵电池：放电 %/小时、充电 %/小时、低电告警阈值。
+  # 真实泵满电约跑 3 小时；演示换机时直接调 --cs-platform.infusion-battery-drain-per-hour=200
+  infusion-battery-drain-per-hour: 30
+  infusion-battery-charge-per-hour: 60
+  infusion-low-battery-pct: 20
+
   # 事件强度倍数：1 = 真实节奏（几天才一次故障）；10 = 演示加速，一分钟能看到告警
   event-scale: 1
 
@@ -92,8 +98,11 @@ cs-sim:
   base-url: http://localhost:8080/api
 
   # 登录账号：口令明文，启动时用 /auth/publicKey 的公钥加密后提交（后端拒收明文）
+  # 本环境所有仿真账号（accounts 里那批）口令统一固定为 123456（HIS sys_user 的初始口令），
+  # 且 HIS 侧「修改密码」入口已屏蔽，所以直接写死在配置里，不再依赖 HIS_SIM_PASSWORD 环境变量。
+  # 注意：留空会变成空口令，SM2 对 0 字节输入直接抛 input buffer too short，日志表现为「SM2 加密失败」。
   username: admin
-  password: ${HIS_SIM_PASSWORD:}
+  password: "123456"
 
   # 要扮演的岗位（角色×科室）。留空 = 自动读 /auth/postList，把该账号全部生效岗位都建会话。
   # 只有需要「同一医院不同角色各造各的数据」时才手工指定。
@@ -133,37 +142,56 @@ cs-sim:
     - role: admin
       username: admin          # 补号/审核排班要管理员角色
     - role: cashier
-      username: hanlei          # 财务科 收费员
+      username: fengxuejing    # 财务科 收费员
     - role: triage
-      username: linxinyi        # 心血管内科 分诊护士
+      username: xushuang       # 门诊部 前台导诊
     - role: doctor
-      username: shijiaming      # 心血管内科 医生（与 journey.doctor-id 同一个人）
+      username: wangyong       # 心血管内科 医生（与 journey.doctor-id 同一个人）
     - role: pharmacist
-      username: yangruchu       # 门诊西药房 药剂师
+      username: yangsufen      # 门诊西药房 药剂师
     - role: doctor2
-      username: moyuanhang      # 心血管内科 医生
+      username: zengleimin     # 心血管内科 医生
     - role: doctor3
-      username: zengjie         # 心血管内科 医生
+      username: mojixin        # 心血管内科 医生
     - role: doctor4
-      username: wangsheng       # 心血管内科 医生
+      username: zhengchenglei  # 心血管内科 医生
     - role: respdoc
-      username: shennan         # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
+      username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
     - role: clinical
-      username: xuexuan         # 临床药师（处方审核权限）
+      username: xuedonglu      # 临床药师（处方审核权限）
     - role: itadmin
-      username: jiangjunjie     # 信息科管理员（签名证书办理/吊销）
+      username: jianglinhao    # 信息科管理员（签名证书办理/吊销）
     - role: lab
-      username: xuesiqi         # 医学检验科 检验技师
+      username: yaoyue         # 医学检验科 检验技师
+    - role: bloodbank
+      username: hexiuyuan      # 输血科 检验技师（配血/发血/血袋台账）
+    - role: medtech
+      username: mayujuan       # 病理科 医技人员（血库入库/发血权限目前只授了 10017）
     - role: inspection
-      username: wanganya        # 放射科 检查技师
+      username: guyajuan       # 超声医学科 检查技师
     - role: radiodoc
-      username: lichenxi        # 放射科 诊断医师（书写检查报告）
+      username: cenlinyue      # 放射科 诊断医师（书写检查报告）
     - role: radioaudit
-      username: cenguoqiang     # 放射科 诊断医师（审核报告）
+      username: lizhizheng     # 放射科 诊断医师（审核报告）
     - role: scheduler
-      username: wanghaitao      # 心血管内科 科室排班员（排班新增/提交要这个角色）
+      username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
     - role: outpatient
-      username: liumin          # 门诊办（审核发布排班）
+      username: liudonglin     # 门诊办（审核发布排班）
+    - role: nurse
+      username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
+    - role: nurse2
+      username: kangqindan     # 心血管内科 护士（双人核对里的第二人，必须与第一人不同）
+    # 设备共享调配换机动线：病区护士申请 → 护士长审批 → 设备科发放
+    - role: assetnurse
+      username: denghui        # 心血管内科 护士（发起借用申请 asset:deviceRental:apply）
+    - role: headnurse
+      username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
+    - role: asset
+      username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
+    # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
+    # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
+    # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
+    # 顶出来的 403 会污染走查结论。
 
   # 门诊链路：当天号源不足时按这里的科室/医生/诊室补排班，不再手工填变量池
   journey:

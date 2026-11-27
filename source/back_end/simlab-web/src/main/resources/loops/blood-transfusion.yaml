@@ -1,0 +1,148 @@
+# 输血闭环（行业口径 17 节点，本文件按 cslk 实际接口拆到 19 个节点）
+#
+# 为什么单独一条：全系统节点最多、风险最高的一条闭环，也是飞检最常翻的一条。
+# 节点按 HIS流程闭环全景-行业口径.md §2.6 的顺序排，缺的节点不编造调用，直接标 gap。
+id: blood-transfusion
+name: 输血闭环
+ref: 行业口径 §2.6（17 节点，分计划用血/急用血/手术用血）
+description: >
+  从输血前评估到空袋销毁。跑完一遍能回答三件事：哪些节点有接口、哪些闸门真的拦得住、
+  哪一段是断的（钱和血袋都对不上）。
+
+nodes:
+  # ── 前置：在院患者 ──────────────────────────────────────
+  - id: 在院患者（种子）
+    seed: admission
+    role: doctor
+
+  - id: 库存血袋（种子）
+    seed: bloodBag
+    role: lab
+
+  - id: 输血前评估
+    gap: true
+    gapReason: 全库没有「输血前评估」表与接口；评估结论无处落库，只能写在病程里
+
+  - id: 输血申请
+    role: doctor
+    path: /patient/inpatient/transfusionApply/save
+    body: |
+      {"admissionId": ${admissionId}, "patientAbo": "A", "patientRh": "阳",
+       "bloodComponent": 1, "componentSpec": "1U", "bagCount": 1,
+       "plannedAmount": 200, "amountUnit": "ml",
+       "transfusionPurpose": "纠正贫血", "indication": "Hb 78 g/L，伴心悸乏力",
+       "preHb": 78, "preHct": 0.24, "prePlt": 120,
+       "transfusionHistory": "无", "reactionHistory": "无", "pregnancyHistory": "无",
+       "isEmergency": 0, "remark": "仿真走查"}
+    save:
+      applyNo: $.data
+
+  - id: 申请单落库（系统节点）
+    role: lab
+    method: GET
+    path: /patient/inpatient/transfusionApply/listByAdmission?admissionId=${admissionId}
+    save:
+      applyId: $[0].id
+
+  - id: 输血审核
+    role: doctor
+    requires: [applyId]
+    path: /patient/inpatient/transfusionApply/approve
+    body: |
+      {"applyId": ${applyId}, "approveResult": 1, "opinion": "指征明确，同意备血"}
+
+  - id: 护士核对医嘱
+    gap: true
+    gapReason: 输血单不在住院医嘱体系里，order/verify 只能核普通医嘱，输血医嘱无核对入口
+
+  - id: 打印条码
+    gap: true
+    gapReason: 输血标本没有独立条码对象，specimen/barcode 绑的是检验记录 recordId
+
+  - id: 标本采集
+    gap: true
+    gapReason: 同「打印条码」，采集接口只认检验记录，输血标本无采集落点
+
+  - id: 标本签收与申请单核对
+    gap: true
+    gapReason: 输血科签收无接口；laboratory/receive 只签收检验标本
+
+  - id: 交叉配血
+    role: lab
+    requires: [applyId, bagNo]
+    path: /patient/inpatient/transfusionApply/crossmatch
+    body: |
+      {"applyId": ${applyId}, "crossmatchNote": "主侧次侧均相合",
+       "bags": [{"bagNo": "${bagNo}", "donorNo": "SIMD0001", "bagAbo": "A", "bagRh": "阳",
+                 "bloodComponent": 1, "spec": "2U", "amount": 200, "amountUnit": "ml",
+                 "sourceBank": "仿真血库", "collectDate": "${today}",
+                 "expireDate": "${today}", "crossmatchMain": "相合", "crossmatchSide": "相合",
+                 "crossmatchResult": 1}]}
+
+  - id: 备血结束
+    role: lab
+    requires: [bagNo]
+    path: /medicaltech/bloodBank/inventoryListPage
+    body: |
+      {"bagNo": "${bagNo}", "pageNum": 1, "pageSize": 10}
+    save:
+      bagStatus: $.data.records[0].status
+
+  - id: 护士申请领血
+    role: lab
+    requires: [applyId]
+    path: /patient/inpatient/transfusionApply/issue
+    body: |
+      {"applyId": ${applyId}, "issueRemark": "病区已申请领血", "remark": "仿真走查"}
+
+  - id: 护士领血接收
+    gap: true
+    gapReason: 发血即置「已发血」，护士端没有独立的领血接收确认与双人核对落点
+
+  - id: 输血开始
+    role: nurse
+    requires: [applyId, emp.nurse, emp.nurse2]
+    path: /patient/inpatient/transfusionApply/startInfusion
+    body: |
+      {"applyId": ${applyId},
+       "checkItems": "1,2,3,4,5,6",
+       "checkNote": "床旁双人核对通过",
+       "checkNurseId": ${emp.nurse}, "checkNurse2Id": ${emp.nurse2},
+       "infusionNurseId": ${emp.nurse},
+       "infusionStartTime": "${now}", "infusionSpeed": "60 滴/分",
+       "observation": "输注顺利，无寒战发热",
+       "remark": "仿真走查"}
+
+  - id: 输血巡视
+    gap: true
+    gapReason: 输血没有轮次/巡视记录表；输液有 BizInfusionRound，输血这条只有开始与结束
+
+  - id: 输血结束
+    role: nurse
+    waitMs: 2000
+    requires: [applyId]
+    path: /patient/inpatient/transfusionApply/finish
+    body: |
+      {"applyId": ${applyId}, "infusionEndTime": "${now}", "actualAmount": 200,
+       "observation": "输注完毕，无不良反应", "efficacyEval": "症状改善",
+       "postHb": 86, "postHct": 0.27, "postPlt": 130, "remark": "仿真走查"}
+
+  - id: 病区血袋回收
+    role: lab
+    requires: [bagId]
+    path: /medicaltech/bloodBank/returnBag
+    body: |
+      {"bagId": ${bagId}, "applyNo": "${applyNo}", "reason": "空袋回收"}
+
+  - id: 血袋回收登记
+    role: lab
+    path: /medicaltech/bloodBank/logListPage
+    body: |
+      {"bagNo": "${bagNo}", "pageNum": 1, "pageSize": 10}
+
+  - id: 血袋销毁
+    role: lab
+    requires: [bagId]
+    path: /medicaltech/bloodBank/scrap
+    body: |
+      {"bagId": ${bagId}, "reason": "空袋按感染性医疗废物销毁"}

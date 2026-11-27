@@ -144,9 +144,101 @@ public class SimController {
         return out;
     }
 
+    /** 住院域：重复入院、床位重复分配、未结算出院、倒填出院时间、跨病区换床、出院释放床位。 */
+    @PostMapping("/journey/edge/inpatient")
+    public Map<String, Object> journeyInpatientEdge() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.inpatientEdge());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 可走的闭环清单（行业口径 29 条执行级闭环 + 旁路，逐步补齐）。 */
+    @GetMapping("/loop/list")
+    public Map<String, Object> loopList() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.loops());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 走一条闭环：逐节点给结论（走通/撞闸门/缺口/缺岗位/未跑）。 */
+    @PostMapping("/loop/{code}")
+    public Map<String, Object> loopRun(@org.springframework.web.bind.annotation.PathVariable String code) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.loop(code));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     @GetMapping("/journey/status")
     public Map<String, Object> journeyStatus() {
         return journey.status();
+    }
+
+    /**
+     * 换泵动线：电量耗尽 → 病区护士申请 → 护士长审批 → 设备科发放 → 旧泵进充电桩。
+     * pump 指定换哪台，空则挑电量最低的在用泵；battery 是演示时先压到的电量。
+     */
+    @PostMapping("/device/swap/run")
+    public Map<String, Object> deviceSwap(@RequestParam(required = false) String pump,
+                                          @RequestParam(required = false) Double battery) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.swapDevice(pump, battery));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 手工上电一台泵（备用泵首次上线），验证用。 */
+    @PostMapping("/device/adopt")
+    public Map<String, Object> deviceAdopt(@RequestParam String device,
+                                           @RequestParam(required = false) String bed,
+                                           @RequestParam(required = false, defaultValue = "45") Double rate,
+                                           @RequestParam(required = false, defaultValue = "300") Double remaining) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.adoptDevice(device, bed, rate == null ? 45 : rate,
+                    remaining == null ? 300 : remaining));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 手工换绑后立即同步一次（不等 10 秒巡检），看板/联调用。 */
+    @PostMapping("/device/bind/sync")
+    public Map<String, Object> bindSync() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.syncBindings());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
     }
 
     @PostMapping("/journey/start")

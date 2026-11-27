@@ -42,7 +42,8 @@ public class JsonHttp implements AutoCloseable {
 
     public CallResult post(String path, String token, String body) {
         HttpRequest.Builder b = request(path, token)
-                .header("Content-Type", "application/json;charset=UTF-8")
+                // 不带 charset：有个别接口按 application/json 精确匹配媒体类型，带参数会 415
+                .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body == null ? "{}" : body, StandardCharsets.UTF_8));
         return send(b.build());
     }

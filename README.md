@@ -47,11 +47,10 @@ mvn clean package
 java -jar simlab-web/target/simlab-web-1.1.0.jar
 ```
 
-业务仿真的登录口令从环境变量取，未配置时业务引擎启动失败并按 60 秒间隔重试（设备侧不受影响）：
+业务仿真的登录口令直接配在 `application.yml` 的 `cs-sim.password`（本环境所有账号统一固定 `123456`，并已屏蔽 HIS 侧改密入口），启动即可自动登录；口令留空会因 SM2 加密空串失败，业务引擎按 60 秒间隔重试（设备侧不受影响）。
 
 ```bash
-HIS_SIM_PASSWORD=123456 java -jar simlab-web/target/simlab-web-1.1.0.jar     # Linux/macOS
-$env:HIS_SIM_PASSWORD = '123456'; java -jar simlab-web\target\simlab-web-1.1.0.jar   # PowerShell
+java -jar simlab-web/target/simlab-web-1.1.0.jar
 ```
 
 只想看 HIS 视角的 MQTT 消息、不造数：`--cs-platform.role=consumer --server.port=0`。
@@ -78,6 +77,29 @@ $env:HIS_SIM_PASSWORD = '123456'; java -jar simlab-web\target\simlab-web-1.1.0.j
 | `baby` | 婴儿防盗腕带 | 0（代码已实现） | 20s | 母亲配对、区域、RSSI、电量、防拆 | `OUT_OF_AREA`、`TAG_TAMPER`、`MATCH_LOST` |
 
 输液泵可接收 `SET_RATE` / `STOP` / `RESUME` 指令并回执；机器人的位置是真实节点串（药房 → 住院部大厅 → 1 号电梯 → 12 楼走廊 → 护士站）。
+
+### 电池与换机
+
+输液泵的电量按 `cs-platform.infusion-battery-drain-per-hour`（默认 30%/h）真实放电，不是装饰性数字：
+
+- 降到 20% 报 `BATTERY_LOW`（level 2），护理站看到「准备换泵或送充电桩」；
+- 降到 0 报 `BATTERY_EMPTY`（level 3），泵停机、`rate=0`，输液真的中断；
+- 被换下的泵进 `CHARGING` 状态，按 `infusion-battery-charge-per-hour`（默认 60%/h）回升，满电回 `IDLE` 等下一次申领。
+
+设备侧跟着 HIS 的发放走，不是台账改个号就完事：
+
+- 设备科发放一台泵 → 仿真器按返回的 `PUMP-xx` 现场起一台运行时，沿用旧泵的速率和余量继续输（`DevicePlatformEngine.adoptInfusion`）；
+- 旧泵解绑/归还 → 截流、进充电桩（`DevicePlatformEngine.swapOutInfusion`）；
+- `BindWatcher` 每 10 秒对比一次 HIS 在用绑定，护士在页面上手工换绑也会触发同样动作，不用等剧本。
+
+换机剧本一键跑，六步全部走真实接口：
+
+```
+POST /api/sim/device/swap/run?pump=PUMP-01&battery=15
+泵电量压到 15% → 病区护士申请 → 护士长审批 → 设备科发放(绑新泵) → 旧泵充电 / 新泵接管
+```
+
+前置（HIS 侧，`cslk/docs/03-增量SQL变更/408-设备换机仿真铺底（输液泵挂共享池·补备用泵）.sql`）：病区泵登记到「输液泵（共享池）EQ091」台账下，并补 PUMP-11/12 两台备用泵；不铺底时发放只能写台账编码、不产生 IoT 绑定。HIS 发放时若该患者同类型设备还在用，会自动解绑旧机（换机规则），所以一床只会挂一台泵。
 
 ### 主题与报文
 
@@ -176,6 +198,8 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `POST /api/sim/journey/edge` | 未缴费签到被拒、重复签到、零元结诊、未接诊结诊、重复发药、重复审方、挂号后退号、退号释放号源、库存压线补货（9 条） |
 | `POST /api/sim/journey/edge/finance` | 同幂等号重放、换号二次收款、超额收款、账单作废、退费与重退、发票作废重开、自费单走医保被拒、医保正链、日结试算（10 条） |
 | `POST /api/sim/journey/edge/money` | 混合支付、行级数量退费、院内余额不足、收款码生命周期、欠费看板、退费申请闸门（6 条） |
+| `POST /api/sim/journey/edge/pharmacy` | 过期批次不参与发药、发药账面自洽、药库下拨一单两行、供应商退货只能退药库批次、盘点过账（5 条） |
+| `POST /api/sim/journey/edge/medtech` | 未接收标本禁录结果、已审核报告禁改结果、报告禁重复审核、发布报告验签、检查未拍完禁出报告（6 条） |
 | `POST /api/sim/death/cert/run` | 死亡证明开证→审核→签发→打印→死因上报→作废→重开（20 条闸门） |
 | `POST /api/sim/death/run` | 住院死亡登记簿正链与闸门（18 条） |
 
@@ -188,6 +212,20 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 - **欠费管控权限码是 `charge:arrearsControl:*`**，库里只授了「医保结算员 10027 / 系统管理员」，
   收费员调 `/charge/inpatient/arrears/policy` 是 403。收费处看不到自己的欠费名单，这条分配值得确认。
 
+药事与医技域跑出来的三条：
+
+- **过期批次必须被 FEFO 排除**（已修 `BizDrugStockMapper.selectFefoBatchesForUpdate` /
+  `selectBatchesByDrugForUpdate` 加 `expiry_date >= CURDATE()`）。修前实测过期批次被优先扣减：10 → 8，
+  等于把过期药先发给患者。锁库查询同样排掉过期货，否则过期批次占着「已锁定」不可用也不该被开方锁。
+- **检查报告不能重复审核**（已修 `MedicalTechServiceImpl.auditInspection`）。修前对已审核报告再点一次
+  audit 会重新签名、重生成 PDF，把已交付报告的证据链改掉。现返回「检查报告已审核，不能重复审核」。
+- **供应商退货无人可用**：`pharmacy:supplierReturn:*` 只授给「药库管理员 10047」，而该角色在
+  `sys_employee_post` 里一个账号都没配，功能实际是死的。用例记 SKIP，属铺底数据缺口。
+
+另外，药房库存被历史处方锁满是 dev 库常态（维生素C片 药房可用 0、锁 500+），门诊链路会卡在
+「开方库存不足」。`EdgeScenarios.ensurePharmacyStock()` 在每个用例包开跑前自愈一次：
+药房可用 < 10 就从药库调拨，药库也不足就补一笔采购入库。这是环境自愈，不是业务逻辑。
+
 ## 接口
 
 | 方法 | 路径 | 用途 |
@@ -198,6 +236,9 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `POST` | `/api/sim/journey/once` | 跑一次门诊全链路，返回每一站结果 |
 | `POST` | `/api/sim/journey/start` / `stop` | 门诊链路常驻起停 |
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
+| `POST` | `/api/sim/device/swap/run` | 换泵动线（`pump` 指定、`battery` 压电量）：申请→审批→发放→旧泵充电 |
+| `POST` | `/api/sim/device/adopt` | 手工让一台泵上电出数（`device`/`bed`/`rate`/`remaining`） |
+| `POST` | `/api/sim/device/bind/sync` | 立即按 HIS 在用绑定同步一次（等价 10 秒巡检） |
 
 看板在 `/`，提供起停与指标查看。
 
@@ -213,3 +254,7 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 - 通用剧本模板依赖 `cs-sim.pools` 里的真实主键，池空则对应剧本不产生流量（门诊全链路自成一套，不受此限）。
 - 造的是「当天此刻」的数据，不回填历史、不跨账期。
 - 设备侧只暴露 MQTT，进程内唯一的 HTTP 入口是看板与上述接口。
+- 共享调配发放按 `device_no` 升序挑空闲设备，不按电量/健康度排序：换机时可能发到一台同样不新的泵。
+  根因是设备台账没有遥测电量字段，要按电量挑机得让发放读 TDengine 最新值，属 HIS 侧改造。
+- 被换下的旧泵不单独建归还单，只有解绑记录（`biz_iot_device_bind.unbind_reason`）；
+  设备科的「回收/充电」在 HIS 里目前没有单据承载。

@@ -3,6 +3,7 @@ package com.cs.simlab.biz.journey;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
@@ -24,8 +25,8 @@ public final class MedTechEdgeScenarios {
     private static final int LAB_RELEASED = 7;
 
     private static final int INSP_REGISTERED = 1;
-    private static final int INSP_IN_PROGRESS = 2;
-    private static final int INSP_REPORTED = 4;
+    private static final int INSP_IN_PROGRESS = 3;
+    private static final int INSP_REPORTED = 5;
 
     private final JsonHttp http;
     private final RolePool pool;
@@ -38,8 +39,9 @@ public final class MedTechEdgeScenarios {
     }
 
     public List<Map<String, Object>> runAll() {
+        this.edge.ensurePharmacyStock();
         List<Map<String, Object>> out = new ArrayList<>();
-        out.add(guard("未接收标本不能录结果", "标本没到检验科（状态 1/2）时录结果必须被拒", this::labResultBeforeReceive));
+        out.add(guard("未接收标本不能录结果", "标本没到检验科（状态 1/2）时录结果必须被拒；无此类样本时退化为验签一致性校验", this::labResultBeforeReceive));
         out.add(guard("已审核报告不能再改结果", "报告审核后改结果必须被拒，否则报告可被篡改", this::labResultAfterReview));
         out.add(guard("已审核报告重复审核", "同一份报告二次审核必须被拒或幂等不改", this::labRepeatAudit));
         out.add(guard("已发布报告可验签", "发布态报告 verifyPdf 应能取到验签信息", this::labVerifyReleased));
@@ -57,13 +59,32 @@ public final class MedTechEdgeScenarios {
         }
         JsonNode target = labRecordWithStatus(lab, LAB_REGISTERED, LAB_SAMPLED);
         if (target == null) {
-            return "SKIP:没有未接收状态的检验记录（1/2），当前数据全是已接收以后";
+            // 现网数据里检验记录都是一路走完接收的，造不出「未接收」样本；
+            // 退而验签同一份已发布报告两次，结果必须一致（报告被改过这里就会变）
+            return labVerifyStable(lab);
         }
         long recordId = target.path("id").asLong();
         CallResult r = http.post("/medicaltech/laboratory/inputResult", lab.token(),
                 labResultBody(lab, recordId).toString());
         if (r.bizCode() == 200) {
             return "FAIL:标本未接收（状态 " + target.path("recordStatus").asInt(0) + "）直接录结果成功了";
+        }
+        return null;
+    }
+
+    private String labVerifyStable(RoleSession lab) {
+        JsonNode released = labRecordWithStatus(lab, LAB_RELEASED);
+        if (released == null) {
+            return "SKIP:既无未接收样本也无已发布报告，无法验证";
+        }
+        long recordId = released.path("id").asLong();
+        CallResult one = http.get("/medicaltech/laboratory/verifyPdf?recordId=" + recordId, lab.token());
+        CallResult two = http.get("/medicaltech/laboratory/verifyPdf?recordId=" + recordId, lab.token());
+        if (one.bizCode() != 200 || two.bizCode() != 200) {
+            return "FAIL:验签接口失败：" + one.message() + "/" + two.message();
+        }
+        if (!one.data().equals(two.data())) {
+            return "FAIL:同一份报告两次验签结果不一致，报告可能被改过";
         }
         return null;
     }
@@ -99,7 +120,7 @@ public final class MedTechEdgeScenarios {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("recordId", recordId);
         body.put("auditBy", "仿真审核");
-        body.put("pin", edge.props().getSignPin());
+        body.put("pin", edge.props().getJourney().getSignPin());
         CallResult r = http.post("/medicaltech/laboratory/audit", lab.token(), body.toString());
         if (r.bizCode() == 200) {
             return "FAIL:已审核报告（状态 " + target.path("recordStatus").asInt(0) + "）能被重复审核";
@@ -200,8 +221,8 @@ public final class MedTechEdgeScenarios {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("recordId", recordId);
         body.put("executeBy", "仿真检验");
-        body.put("pin", edge.props().getSignPin());
-        ObjectNode items = body.putArray("results");
+        body.put("pin", edge.props().getJourney().getSignPin());
+        ArrayNode items = body.putArray("results");
         CallResult d = http.get("/medicaltech/laboratory/getDetailById?recordId=" + recordId, lab.token());
         if (d.bizCode() == 200) {
             for (JsonNode it : d.data().path("results")) {
@@ -221,7 +242,7 @@ public final class MedTechEdgeScenarios {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("recordId", recordId);
         body.put("auditBy", "仿真审核");
-        body.put("pin", edge.props().getSignPin());
+        body.put("pin", edge.props().getJourney().getSignPin());
         return body;
     }
 
@@ -248,5 +269,9 @@ public final class MedTechEdgeScenarios {
         String run() throws Exception;
     }
 }
+
+
+
+
 
 

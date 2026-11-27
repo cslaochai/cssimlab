@@ -3,15 +3,23 @@ package com.cs.simlab.web;
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.JourneyRunner;
+import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
+import com.cs.simlab.common.loop.LoopLoader;
+import com.cs.simlab.common.loop.LoopSpec;
 import com.cs.simlab.common.metric.MetricsRegistry;
+import com.cs.simlab.device.device.InfusionDevice;
+import com.cs.simlab.device.engine.DevicePlatformEngine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -42,12 +50,19 @@ public class JourneyService {
     private final BizSimProperties props;
     private final JsonHttp http;
     private final AuthClient auth;
+    /** 设备侧运行时：换机成功后由业务侧驱动"旧泵充电、新泵接管"。 */
+    private final DevicePlatformEngine devices;
+    /** 上一次轮询到的在用绑定（设备编号），用来 diff 出手工换绑。 */
+    private final java.util.Set<String> boundDevices = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private boolean bindStateReady;
     private final MetricsRegistry metrics = new MetricsRegistry();
     private final Random random = new Random();
 
     private volatile RolePool pool;
     private volatile MasterDataService master;
     private volatile JourneyRunner runner;
+    /** 闭环定义：启动后第一次访问时加载，改 YAML 重启即生效（不做热加载，闭环不是配置中心）。 */
+    private volatile List<LoopSpec> loops;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -67,8 +82,9 @@ public class JourneyService {
 
     private final List<Map<String, Object>> recentFailures = new CopyOnWriteArrayList<>();
 
-    public JourneyService(BizSimProperties props) {
+    public JourneyService(BizSimProperties props, DevicePlatformEngine devices) {
         this.props = props;
+        this.devices = devices;
         this.http = new JsonHttp(props.getBaseUrl());
         this.auth = new AuthClient(http);
     }
@@ -262,8 +278,71 @@ public class JourneyService {
         return collect(medtech.runAll());
     }
 
-    private Map<String, Object> collect(java.util.List<Map<String, Object>> results) {
-        int failed = 0;
+    /** 住院域：重复入院、床位重复分配、未结算出院、倒填出院时间、跨病区换床、出院释放床位。 */
+    public synchronized Map<String, Object> inpatientEdge() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.InpatientEdgeScenarios inpatient =
+                new com.cs.simlab.biz.journey.InpatientEdgeScenarios(http, pool, base);
+        return collect(inpatient.runAll());
+    }
+
+    /** 可走的闭环清单：id、名称、行业口径出处、节点数。 */
+    public synchronized Map<String, Object> loops() {
+        init();
+        java.util.List<Map<String, Object>> rows = new ArrayList<>();
+        for (LoopSpec spec : loopSpecs()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", spec.id());
+            m.put("name", spec.name());
+            m.put("ref", spec.ref());
+            m.put("nodes", spec.nodes().size());
+            m.put("gaps", spec.nodes().stream().filter(LoopSpec.LoopNode::isGap).count());
+            rows.add(m);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total", rows.size());
+        out.put("loops", rows);
+        return out;
+    }
+
+    /** 走一条闭环：逐节点返回 OK / EXPECTED / GAP / SEED / SKIP / BLOCKED / FAIL。 */
+    public synchronized Map<String, Object> loop(String code) {
+        init();
+        LoopSpec spec = loopSpecs().stream()
+                .filter(s -> s.id().equals(code))
+                .findFirst()
+                .orElse(null);
+        if (spec == null) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("code", 404);
+            out.put("message", "没有这条闭环：" + code + "，先看 /api/sim/loop/list");
+            return out;
+        }
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        LoopWalker walker = new LoopWalker(props, http, pool, base);
+        return walker.walk(spec);
+    }
+
+    private java.util.List<LoopSpec> loopSpecs() {
+        if (loops == null) {
+            String dir = props.getLoopDir();
+            Path path = dir == null || dir.isBlank() ? null : Paths.get(dir);
+            try {
+                loops = LoopLoader.load(path, "classpath*:loops/*.yaml");
+                log.info("闭环定义已加载：{} 条（{}）", loops.size(),
+                        loops.stream().map(LoopSpec::id).toList());
+            } catch (Exception e) {
+                log.warn("闭环定义加载失败：{}", e.getMessage());
+                loops = java.util.List.of();
+            }
+        }
+        return loops;
+    }
+
+    private Map<String, Object> collect(java.util.List<Map<String, Object>> results) {        int failed = 0;
         for (Map<String, Object> r : results) {
             if (!Boolean.TRUE.equals(r.get("pass"))) {
                 failed++;
@@ -392,6 +471,302 @@ public class JourneyService {
         }
     }
 
+    // ───────── 设备换机：电量耗尽 → 临床申请 → 护士长审批 → 设备科发放 → 旧机送充电 ─────────
+
+    /**
+     * 走一遍真实的换泵动线，全部用岗位 token 调 HIS 接口，不碰数据库。
+     * 发放成功后仿真器做两件事：旧泵截流进充电桩、新泵按同一速率/余量继续输——
+     * 这才叫"真的有人来换了台泵"，而不是台账上改了个编号。
+     *
+     * @param pumpId 指定换哪台泵；空则挑电量最低的在用泵
+     * @param battery 演示时先把这台泵的电量压到该值（空则不压）
+     */
+    public Map<String, Object> swapDevice(String pumpId, Double battery) {
+        init();
+        List<Map<String, Object>> steps = new ArrayList<>();
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            RoleSession nurse = pool.one("assetnurse");
+            RoleSession head = pool.one("headnurse");
+            RoleSession asset = pool.one("asset");
+            if (nurse == null) {
+                throw new IllegalStateException("缺岗位：assetnurse（病区护士，需 asset:deviceRental:apply）");
+            }
+            if (head == null) {
+                throw new IllegalStateException("缺岗位：headnurse（护士长，需 asset:deviceRental:approve）");
+            }
+            if (asset == null) {
+                throw new IllegalStateException("缺岗位：asset（设备科，需 asset:deviceRental:issue）");
+            }
+
+            // 1. 找一台在用输液泵（HIS 绑定 + 仿真器运行时都有的那种）
+            List<Map<String, Object>> binds = activeInfusionBinds(nurse);
+            Map<String, Object> targetBind = null;
+            double lowest = Double.MAX_VALUE;
+            for (Map<String, Object> b : binds) {
+                String no = str(b.get("deviceNo"));
+                if (!(devices.find(no) instanceof InfusionDevice)) {
+                    continue;
+                }
+                if (pumpId != null) {
+                    if (pumpId.equals(no)) {
+                        targetBind = b;
+                        break;
+                    }
+                    continue;
+                }
+                double pct = batteryOf(no);
+                if (pct < lowest) {
+                    lowest = pct;
+                    targetBind = b;
+                }
+            }
+            if (targetBind == null) {
+                throw new IllegalStateException("没有可换的输液泵：HIS 在用绑定与仿真器设备对不上，或泵未在院");
+            }
+            String oldNo = str(targetBind.get("deviceNo"));
+            String bedNo = str(targetBind.get("bedNo"));
+            String admissionId = str(targetBind.get("admissionId"));
+            String wardId = str(targetBind.get("wardId"));
+
+            // 2. 电量压到演示阈值（默认 15%），HIS 侧立刻能看到低电告警
+            double pct = battery == null ? 15 : Math.max(1, Math.min(99, battery));
+            devices.forceBattery(oldNo, pct);
+            steps.add(step("泵电量降至临界", true,
+                    oldNo + " 电量 " + (int) pct + "%（" + devices.find(oldNo).snapshot().get("state") + "），已上报 BATTERY_LOW"));
+
+            // 3. 共享池目录：挑"输液泵"
+            CallResult catalog = http.get("/iot/deviceRental/catalog", nurse.token());
+            long equipmentId = 0;
+            String equipmentName = "";
+            if (catalog.data() != null && catalog.data().isArray()) {
+                // 优先「输液泵（共享池）」这条台账；EQ060「输液泵」下面挂的是资产标签 ASSET-01，
+                // 按编号升序会先选中标签，发出去的就不是泵
+                for (var n : catalog.data()) {
+                    String name = n.path("equipmentName").asText("");
+                    if (name.contains("共享池") && name.contains("输液泵")) {
+                        equipmentId = n.path("id").asLong(0);
+                        equipmentName = name;
+                        break;
+                    }
+                }
+                if (equipmentId == 0) {
+                    for (var n : catalog.data()) {
+                        String name = n.path("equipmentName").asText("");
+                        if (name.contains("输液泵")) {
+                            equipmentId = n.path("id").asLong(0);
+                            equipmentName = name;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (equipmentId == 0) {
+                throw new IllegalStateException("共享池里没有「输液泵」：" + catalog.body());
+            }
+            int available = -1;
+            for (var n : catalog.data()) {
+                if (n.path("id").asLong(0) == equipmentId) {
+                    available = n.path("availableCount").asInt(-1);
+                }
+            }
+            steps.add(step("共享池可借数", true, equipmentName + " 可借 " + available + " 台"));
+
+            // 4. 病区护士发起借用申请
+            Map<String, Object> createBody = new LinkedHashMap<>();
+            createBody.put("admissionId", admissionId);
+            createBody.put("bedNo", bedNo);
+            createBody.put("wardId", wardId);
+            createBody.put("purpose", "输液泵电量耗尽换机（" + oldNo + " 电量 " + (int) pct + "%）");
+            createBody.put("urgency", 2);
+            createBody.put("deliveryPlace", "心血管内科护士站");
+            createBody.put("remark", "仿真换机：旧泵送充电桩");
+            createBody.put("items", List.of(Map.of("equipmentId", equipmentId)));
+            CallResult created = http.post("/iot/deviceRental/create", nurse.token(),
+                    http.mapper().writeValueAsString(createBody));
+            if (created.bizCode() != 200) {
+                throw new IllegalStateException("发起借用申请失败：" + created.body());
+            }
+            String orderId = created.data().asText();
+            steps.add(step("病区护士发起申请", true, "单号已生成，id=" + orderId));
+
+            // 5. 护士长审批
+            CallResult approved = http.post("/iot/deviceRental/approve", head.token(),
+                    "{\"id\":" + orderId + ",\"approved\":true,\"remark\":\"同意换机，优先调拨满电备用泵\"}");
+            if (approved.bizCode() != 200) {
+                throw new IllegalStateException("审批失败：" + approved.body());
+            }
+            steps.add(step("护士长审批", true, head.realName()));
+
+            // 6. 设备科发放（HIS 同时把新泵绑给该患者；换机规则会解掉旧泵）
+            CallResult issued = http.post("/iot/deviceRental/issue", asset.token(),
+                    "{\"id\":" + orderId + "}");
+            if (issued.bizCode() != 200) {
+                throw new IllegalStateException("设备科发放失败：" + issued.body());
+            }
+            steps.add(step("设备科发放", true, asset.realName()));
+
+            CallResult detail = http.get("/iot/deviceRental/getDetailById?id=" + orderId, asset.token());
+            String newNo = detail.data() == null ? ""
+                    : detail.data().path("items").path(0).path("deviceNo").asText("");
+            if (newNo.isBlank()) {
+                throw new IllegalStateException("发放后没拿到设备编号：" + detail.body());
+            }
+
+            // 7. 仿真器跟上：旧泵拔管进充电桩，新泵接管继续输
+            double rate = 45, remaining = 300;
+            if (devices.find(oldNo) instanceof InfusionDevice oldPump) {
+                rate = Math.max(1, oldPump.rateValue());
+                remaining = Math.max(1, oldPump.remainingValue());
+            }
+            devices.swapOutInfusion(oldNo, "电量耗尽换机，护士拔管送充电桩");
+            devices.adoptInfusion(newNo, bedNo, rate, remaining);
+            steps.add(step("旧机下机 / 新机接管", true,
+                    oldNo + " → CHARGING；" + newNo + " 在 " + bedNo + " 以 " + (int) rate + " ml/h 续输"));
+
+            out.put("ok", true);
+            out.put("orderId", orderId);
+            out.put("oldPump", oldNo);
+            out.put("newPump", newNo);
+            out.put("bedNo", bedNo);
+            out.put("admissionId", admissionId);
+            out.put("steps", steps);
+            return out;
+        } catch (Exception e) {
+            out.put("ok", false);
+            out.put("message", e.getMessage());
+            out.put("steps", steps);
+            log.warn("换机动线失败：{}", e.getMessage());
+            return out;
+        }
+    }
+
+    /** HIS 侧当前在用的输液泵绑定（病区护士视角）。 */
+    public List<Map<String, Object>> activeInfusionBinds(RoleSession session) {
+        CallResult r = http.post("/iot/bind/listActiveBinds", session.token(), "{\"deviceType\":\"infusion\"}");
+        List<Map<String, Object>> list = new ArrayList<>();
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return list;
+        }
+        for (var n : r.data()) {
+            Map<String, Object> row = http.mapper().convertValue(n, Map.class);
+            list.add(row);
+        }
+        return list;
+    }
+
+    private double batteryOf(String deviceNo) {
+        var d = devices.find(deviceNo);
+        if (d instanceof InfusionDevice pump) {
+            return pump.batteryLevel();
+        }
+        return 100;
+    }
+
+    private Map<String, Object> step(String name, boolean ok, String detail) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("step", name);
+        row.put("ok", ok);
+        row.put("detail", detail);
+        return row;
+    }
+
+    private static String str(Object o) {
+        return o == null ? "" : String.valueOf(o);
+    }
+
+    /**
+     * 护士在 HIS 页面上手工换绑时，仿真器也跟着动：绑定集合里新增的泵开始上报，
+     * 被解绑的泵进充电桩。10 秒一轮，按编号 diff，不依赖业务单据。
+     */
+    public synchronized Map<String, Object> syncBindings() {
+        if (devices == null || !devices.isProducer()) {
+            return Map.of("skipped", "设备侧未启用");
+        }
+        try {
+            if (pool == null) {
+                init();
+            }
+            RoleSession any = pool.one("assetnurse");
+            if (any == null) {
+                any = pool.one("nurse");
+            }
+            if (any == null) {
+                return Map.of("skipped", "没有可用岗位读取绑定");
+            }
+            List<Map<String, Object>> binds = activeInfusionBinds(any);
+            java.util.Set<String> now = new java.util.LinkedHashSet<>();
+            Map<String, String> beds = new LinkedHashMap<>();
+            for (Map<String, Object> b : binds) {
+                String no = str(b.get("deviceNo"));
+                if (no.isBlank()) {
+                    continue;
+                }
+                now.add(no);
+                beds.putIfAbsent(no, str(b.get("bedNo")));
+            }
+            Map<String, Object> result = new LinkedHashMap<>();
+            if (!bindStateReady) {
+                boundDevices.clear();
+                boundDevices.addAll(now);
+                bindStateReady = true;
+                result.put("initialized", now.size());
+                return result;
+            }
+            List<String> adopted = new ArrayList<>();
+            for (String no : now) {
+                if (boundDevices.contains(no)) {
+                    continue;
+                }
+                if (!devices.has(no)) {
+                    devices.adoptInfusion(no, beds.getOrDefault(no, ""), 45, 300);
+                    adopted.add(no);
+                }
+            }
+            List<String> retired = new ArrayList<>();
+            for (String no : new ArrayList<>(boundDevices)) {
+                if (now.contains(no)) {
+                    continue;
+                }
+                if (devices.has(no)) {
+                    devices.swapOutInfusion(no, "HIS 已解除绑定，设备回收/送充电");
+                    retired.add(no);
+                }
+            }
+            boundDevices.clear();
+            boundDevices.addAll(now);
+            if (!adopted.isEmpty() || !retired.isEmpty()) {
+                log.info("换绑同步：新上岗 {}，下机 {}", adopted, retired);
+            }
+            result.put("bound", now);
+            result.put("adopted", adopted);
+            result.put("retired", retired);
+            return result;
+        } catch (Exception e) {
+            log.warn("绑定同步失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 手工把某台泵"上电上岗"（设备科发放后备用泵第一次出数），不改 HIS 绑定。 */
+    public Map<String, Object> adoptDevice(String deviceId, String bed, double rate, double remaining) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            var pump = devices.adoptInfusion(deviceId, bed == null ? "" : bed, rate, remaining);
+            out.put("ok", pump != null);
+            out.put("device", deviceId);
+            out.put("state", pump == null ? "" : pump.snapshot().get("state"));
+        } catch (Exception e) {
+            out.put("ok", false);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    public RolePool pool() {
+        return pool;
+    }
+
     public synchronized void stop() {
         if (!running) {
             return;
@@ -407,8 +782,7 @@ public class JourneyService {
         return running;
     }
 
-    public Map<String, Object> status() {
-        Map<String, Object> m = new LinkedHashMap<>();
+    public Map<String, Object> status() {        Map<String, Object> m = new LinkedHashMap<>();
         m.put("running", running);
         m.put("mode", mode);
         m.put("uptimeSec", running && startedAt != null

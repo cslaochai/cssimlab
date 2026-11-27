@@ -36,6 +36,7 @@ public final class MoneyEdgeScenarios {
     }
 
     public List<Map<String, Object>> runAll() {
+        this.edge.ensurePharmacyStock();
         List<Map<String, Object>> out = new ArrayList<>();
         out.add(guard("混合支付（现金+微信）", "两条流水各记各的，合计等于应缴，账单转已支付", this::mixedPay));
         out.add(guard("行级部分退费", "退一行/退一个数量不改整单已退费，剩余可继续退", this::partialRefund));

@@ -36,6 +36,7 @@ public final class FinanceScenarios {
     }
 
     public List<Map<String, Object>> runAll() {
+        this.edge.ensurePharmacyStock();
         List<Map<String, Object>> out = new ArrayList<>();
         out.add(guard("同幂等号重放不重复收款", "重放不得产生第二笔钱（返回成功或明确已支付都可）", this::idempotentReplay));
         out.add(guard("换幂等号二次收款", "已付清账单拒绝再收", this::doublePay));

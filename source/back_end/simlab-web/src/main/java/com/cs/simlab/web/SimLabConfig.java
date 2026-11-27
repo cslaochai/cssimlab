@@ -5,6 +5,7 @@ import com.cs.simlab.biz.engine.BizSimulationEngine;
 import com.cs.simlab.common.scenario.Scenario;
 import com.cs.simlab.common.scenario.ScenarioLoader;
 import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.engine.DevicePlatformEngine;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -28,8 +29,8 @@ public class SimLabConfig {
 
     /** 门诊全链路仿真：跨岗位的一条龙，和剧本引擎共用同一个 HIS 地址。 */
     @Bean
-    public JourneyService journeyService(BizSimProperties props) {
-        return new JourneyService(props);
+    public JourneyService journeyService(BizSimProperties props, DevicePlatformEngine devices) {
+        return new JourneyService(props, devices);
     }
 
     @Bean

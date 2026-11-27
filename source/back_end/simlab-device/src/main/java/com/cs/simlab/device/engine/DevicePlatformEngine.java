@@ -212,6 +212,72 @@ public class DevicePlatformEngine {
         return list;
     }
 
+    /** 按设备编号取运行时（换机/换绑时要用）。 */
+    public DeviceRuntime find(String deviceId) {
+        for (DeviceRuntime d : devices) {
+            if (d.getId().equals(deviceId)) {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    public boolean has(String deviceId) {
+        return find(deviceId) != null;
+    }
+
+    /**
+     * 设备科发放后，这台泵"上电上岗"：HIS 已经把它绑给患者，仿真器这边现起一台运行时，
+     * 接着上一台的速率和余量继续输，电量按满电入场（备用泵来自充电桩）。
+     */
+    public synchronized InfusionDevice adoptInfusion(String deviceId, String bed, double rate, double remaining) throws Exception {
+        DeviceRuntime exists = find(deviceId);
+        if (exists instanceof InfusionDevice pump) {
+            pump.setBattery(100);
+            return pump;
+        }
+        if (scheduler == null) {
+            return null;
+        }
+        InfusionDevice pump = new InfusionDevice(props, scheduler, deviceId, bed, rate, remaining);
+        pump.setBattery(100);
+        devices.add(pump);
+        scheduler.execute(() -> {
+            try {
+                pump.connect();
+            } catch (Exception e) {
+                log.warn("{} 上电建连失败：{}", deviceId, e.getMessage());
+            }
+        });
+        scheduler.scheduleAtFixedRate(pump::tick, 300, pump.getIntervalMs(), TimeUnit.MILLISECONDS);
+        log.info("{} 已被发放到 {}，开始上报（速率 {} ml/h，余量 {} ml）", deviceId, bed, rate, remaining);
+        return pump;
+    }
+
+    /** 换机下机：旧泵停流、进充电桩，电量回升后重新可借。 */
+    public boolean swapOutInfusion(String deviceId, String reason) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.swapOut(reason);
+            return true;
+        }
+        return false;
+    }
+
+    /** 演示用：把某台泵电量压到指定值，低于阈值立刻上报低电告警。 */
+    public boolean forceBattery(String deviceId, double pct) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.setBattery(pct);
+            return true;
+        }
+        return false;
+    }
+
+    public boolean isProducer() {
+        return "producer".equalsIgnoreCase(props.getRole()) && scheduler != null;
+    }
+
     /** 按类型/状态汇总，页面或接口直接用。 */
     public Map<String, Object> summary() {
         Map<String, Integer> byState = new LinkedHashMap<>();

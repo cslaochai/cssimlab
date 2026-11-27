@@ -40,6 +40,9 @@ public class BizSimProperties {
     /** 外部剧本目录；目录不存在时用 jar 内 scenarios/*.yaml。 */
     private String scenarioDir = "";
 
+    /** 外部闭环定义目录；目录不存在时用 jar 内 loops/*.yaml。 */
+    private String loopDir = "";
+
     private int defaultTps = 2;
     private int defaultConcurrency = 50;
     private int defaultMinutes = 10;
@@ -410,6 +413,14 @@ public class BizSimProperties {
 
     public void setScenarioDir(String scenarioDir) {
         this.scenarioDir = scenarioDir;
+    }
+
+    public String getLoopDir() {
+        return loopDir;
+    }
+
+    public void setLoopDir(String loopDir) {
+        this.loopDir = loopDir;
     }
 
     public int getDefaultTps() {

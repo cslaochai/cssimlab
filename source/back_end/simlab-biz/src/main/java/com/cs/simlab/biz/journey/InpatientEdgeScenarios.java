@@ -1,0 +1,544 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 住院域的边角：一个人能不能住两张床、床能不能被两个人占、没结算能不能出院、
+ * 出院时间能不能倒着填、出院后床位到底放没放出来。
+ *
+ * <p>住院是 HIS 里最贵的一段账（一天床位费、护理费、医嘱执行都在里面），状态一旦错位，
+ * 后面结算和病案首页全部跟着错。这里每条都直接读床位/入院记录的真实状态，不看接口返回的文案。
+ */
+public final class InpatientEdgeScenarios {
+
+    private static final int BED_FREE = 1;
+    private static final int ADMIT_IN_HOSPITAL = 1;
+    private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private final JsonHttp http;
+    private final RolePool pool;
+    private final EdgeScenarios edge;
+    /** 最近一次造数失败的原因，用来把 SKIP 说得具体一点，别让「找不到空床」盖住 403/接口变了。 */
+    private String lastReason = "";
+
+    public InpatientEdgeScenarios(JsonHttp http, RolePool pool, EdgeScenarios edge) {
+        this.http = http;
+        this.pool = pool;
+        this.edge = edge;
+    }
+
+    public List<Map<String, Object>> runAll() {
+        this.edge.ensurePharmacyStock();
+        List<Map<String, Object>> out = new ArrayList<>();
+        out.add(guard("同一患者不能两次入院", "已有在院记录的患者再办入院必须被拒", this::duplicateAdmit));
+        out.add(guard("占用床位不能重复分床", "已占用的床位分给第二个人必须被拒", this::bedOccupiedRejects));
+        out.add(guard("未结算不能出院", "没走住院结算就办出院必须被拒（欠费结算不算未结算）", this::dischargeBeforeSettle));
+        out.add(guard("出院时间不能早于入院", "倒填出院时间必须被拒", this::dischargeTimeBackwards));
+        out.add(guard("跨病区换床被拒", "换床只能在本病区内，跨科要走转科", this::transferCrossWardRejects));
+        out.add(guard("出院后床位放回池子", "出院结算完成后床位回到空闲，下一位患者能直接入住", this::bedReleasedAfterDischarge));
+        return out;
+    }
+
+    // ── 用例 ───────────────────────────────────────────────
+
+    private String duplicateAdmit() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement p = place(doctor);
+        if (p == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            CallResult again = admit(doctor, p.patientId, p);
+            if (again.bizCode() == 200) {
+                return "FAIL:同一患者办了两次入院（第二张床 " + p.bedNo + "）";
+            }
+            if (!contains(again.message(), "在院")) {
+                return "FAIL:拒绝理由没说是已有在院记录：" + again.message();
+            }
+        } finally {
+            settleAndDischarge(p);
+        }
+        return null;
+    }
+
+    private String bedOccupiedRejects() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement first = place(doctor);
+        if (first == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            Set<Long> taken = new HashSet<>(inHospitalPatients(doctor));
+            taken.add(first.patientId);
+            long otherPatient = pickPatient(doctor, taken);
+            if (otherPatient <= 0) {
+                return "SKIP:凑不出第二位可入院患者";
+            }
+            CallResult r = admit(doctor, otherPatient, first);
+            if (r.bizCode() == 200) {
+                return "FAIL:已占用的床位 " + first.bedNo + " 又分给了另一位患者";
+            }
+            if (!contains(r.message(), "床位")) {
+                return "FAIL:拒绝理由没指向床位：" + r.message();
+            }
+        } finally {
+            settleAndDischarge(first);
+        }
+        return null;
+    }
+
+    private String dischargeBeforeSettle() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement p = place(doctor);
+        if (p == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            ObjectNode body = dischargeBody(p, LocalDateTime.now());
+            CallResult r = http.post("/patient/inpatient/discharge", doctor.token(), body.toString());
+            if (r.bizCode() == 200) {
+                return "FAIL:没做住院结算就出院成功了（账单从此追不到）";
+            }
+            if (!contains(r.message(), "结算")) {
+                return "FAIL:拒绝理由没说是结算问题：" + r.message();
+            }
+        } finally {
+            settleAndDischarge(p);
+        }
+        return null;
+    }
+
+    private String dischargeTimeBackwards() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement p = place(doctor);
+        if (p == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            ObjectNode body = dischargeBody(p, p.admitTime.minusHours(2));
+            CallResult r = http.post("/patient/inpatient/discharge", doctor.token(), body.toString());
+            if (r.bizCode() == 200) {
+                return "FAIL:出院时间可以填到入院之前（住院天数会算成负数）";
+            }
+            if (!contains(r.message(), "早于")) {
+                return "FAIL:拒绝理由没说是时间倒置：" + r.message();
+            }
+        } finally {
+            settleAndDischarge(p);
+        }
+        return null;
+    }
+
+    private String transferCrossWardRejects() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement first = place(doctor);
+        if (first == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            JsonNode otherWard = wardWithFreeBed(doctor, first.wardId);
+            if (otherWard == null) {
+                return "SKIP:只有一个病区有空床，造不出跨病区换床";
+            }
+            JsonNode otherBed = freeBedIn(doctor, otherWard.path("wardId").asLong());
+            if (otherBed == null) {
+                return "SKIP:另一个病区没有空床";
+            }
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("admissionId", first.admissionId);
+            body.put("newBedId", otherBed.path("bedId").asLong());
+            body.put("newWardId", otherWard.path("wardId").asLong());
+            body.put("reason", "边角用例：跨病区换床");
+            CallResult r = http.post("/patient/inpatient/transfer", doctor.token(), body.toString());
+            if (r.bizCode() == 200) {
+                return "FAIL:换床直接跨了病区（" + first.wardName + " → "
+                        + otherWard.path("wardName").asText("") + "），绕过转科流程";
+            }
+            if (!contains(r.message(), "病区")) {
+                return "FAIL:拒绝理由没提到病区：" + r.message();
+            }
+        } finally {
+            settleAndDischarge(first);
+        }
+        return null;
+    }
+
+    private String bedReleasedAfterDischarge() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement p = place(doctor);
+        if (p == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        Placement next = null;
+        try {
+            String settleErr = settle(p);
+            if (settleErr != null) {
+                return "FAIL:" + settleErr;
+            }
+            ObjectNode body = dischargeBody(p, LocalDateTime.now());
+            CallResult r = http.post("/patient/inpatient/discharge", doctor.token(), body.toString());
+            if (r.bizCode() != 200) {
+                return "FAIL:结算后出院失败：" + r.message();
+            }
+            p.disposed = true;
+            if (!isBedFree(doctor, p.wardId, p.bedId)) {
+                return "FAIL:出院后床位 " + p.bedNo + " 仍是占用状态，床放不回来";
+            }
+            next = placeOn(doctor, p);
+            if (next == null) {
+                return "SKIP:凑不出第二位可入院患者";
+            }
+            if (next.admissionId <= 0) {
+                return "FAIL:床位空闲但下一位患者住不进去";
+            }
+        } finally {
+            if (next != null) {
+                settleAndDischarge(next);
+            }
+            if (!p.disposed) {
+                settleAndDischarge(p);
+            }
+        }
+        return null;
+    }
+
+    // ── 脚手架 ─────────────────────────────────────────────
+
+    private static final class Placement {
+        long patientId;
+        long admissionId;
+        long wardId;
+        long bedId;
+        String wardName = "";
+        String bedNo = "";
+        long deptId;
+        LocalDateTime admitTime = LocalDateTime.now();
+        boolean disposed;
+    }
+
+    private Placement place(RoleSession doctor) {
+        JsonNode ward = wardWithFreeBed(doctor, 0);
+        if (ward == null) {
+            return null;
+        }
+        return placeInWard(doctor, ward, 0);
+    }
+
+    /** 在同一病区的指定床位放一位患者：用于验证出院释放后床位能直接被下一位入住。 */
+    private Placement placeOn(RoleSession doctor, Placement freed) {
+        JsonNode ward = wardWithFreeBed(doctor, 0);
+        if (ward == null) {
+            return null;
+        }
+        return placeInWard(doctor, ward, freed.bedId);
+    }
+
+    private JsonNode wardWithFreeBed(RoleSession doctor, long excludeWardId) {
+        CallResult r = http.get("/patient/inpatient/ward/list", doctor.token());
+        if (r.bizCode() != 200) {
+            lastReason = "病区列表取不到（" + r.bizCode() + " " + r.message() + "）";
+            return null;
+        }
+        if (!r.data().iterator().hasNext()) {
+            lastReason = "病区列表为空";
+            return null;
+        }
+        for (JsonNode w : r.data()) {
+            long wardId = w.path("wardId").asLong();
+            if (excludeWardId > 0 && wardId == excludeWardId) {
+                continue;
+            }
+            if (w.path("freeBeds").asInt(0) <= 0) {
+                continue;
+            }
+            return w;
+        }
+        lastReason = "没有空闲床位的病区";
+        return null;
+    }
+
+    private JsonNode freeBedIn(RoleSession doctor, long wardId) {
+        CallResult beds = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE,
+                doctor.token());
+        if (beds.bizCode() != 200) {
+            return null;
+        }
+        for (JsonNode b : beds.data()) {
+            if (b.path("bedStatus").asInt(0) == BED_FREE) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private Placement placeInWard(RoleSession doctor, JsonNode ward, long preferBedId) {
+        long wardId = ward.path("wardId").asLong();
+        long deptId = ward.path("deptId").asLong();
+        JsonNode freeBed = null;
+        if (preferBedId > 0) {
+            CallResult one = http.get("/patient/inpatient/bed/list?wardId=" + wardId, doctor.token());
+            if (one.bizCode() == 200) {
+                for (JsonNode b : one.data()) {
+                    if (b.path("bedId").asLong() == preferBedId && b.path("bedStatus").asInt(0) == BED_FREE) {
+                        freeBed = b;
+                        break;
+                    }
+                }
+            }
+        }
+        if (freeBed == null) {
+            freeBed = freeBedIn(doctor, wardId);
+        }
+        if (freeBed == null) {
+            lastReason = "病区 " + wardId + " 没有空闲床位";
+            return null;
+        }
+        // 住院患者本来就在门诊有就诊记录，直接走一次真实挂号拿到的这个人一定不在院，
+        // 比翻患者档案页可靠（档案页还按岗位科室收口，经常是空的）。
+        long patientId = 0;
+        CallResult admitted = null;
+        EdgeScenarios.Ctx visit = edge.newVisit();
+        if (visit != null && visit.error == null && visit.patientId > 0) {
+            patientId = visit.patientId;
+        }
+        Set<Long> tried = new HashSet<>(inHospitalPatients(doctor));
+        for (int i = 0; i < 4; i++) {
+            if (patientId <= 0) {
+                patientId = pickPatient(doctor, tried);
+            }
+            if (patientId <= 0) {
+                break;
+            }
+            tried.add(patientId);
+            Placement candidate = new Placement();
+            candidate.patientId = patientId;
+            candidate.wardId = wardId;
+            candidate.bedId = freeBed.path("bedId").asLong();
+            candidate.deptId = deptId;
+            candidate.admitTime = LocalDateTime.now().minusMinutes(1);
+            admitted = admit(doctor, patientId, candidate);
+            if (admitted.bizCode() == 200) {
+                break;
+            }
+            lastReason = "入院办理失败 " + admitted.bizCode() + " " + admitted.message()
+                    + " inHosp=" + tried.size() + " tried=" + i;
+            patientId = 0;
+        }
+        if (patientId <= 0 || admitted == null || admitted.bizCode() != 200) {
+            if (lastReason.isEmpty()) {
+                lastReason = "患者列表里没有可用患者";
+            }
+            return null;
+        }
+        Placement p = new Placement();
+        p.patientId = patientId;
+        p.wardId = wardId;
+        p.bedId = freeBed.path("bedId").asLong();
+        p.deptId = deptId;
+        p.wardName = ward.path("wardName").asText("");
+        p.bedNo = freeBed.path("bedNo").asText("");
+        p.admitTime = LocalDateTime.now().minusMinutes(1);
+        p.admissionId = parseLong(admitted.data().asText("0"));
+        return p.admissionId > 0 ? p : null;
+    }
+
+    /**
+     * 患者档案是按岗位的「最近就诊科室」收口的，医生岗位只看本科室，门诊量少时直接是 0 条。
+     * 这里用管理岗的视角取人（只取 id，不落任何业务动作），拿不到再退回医生自己。
+     */
+    /**
+     * 住院动作要用住院科室的医生岗位：门诊医生所在的科室没有病区与在院患者，
+     * 拿他们的岗位去查病区/在院列表都是空的。respdoc 是呼吸内科住院医生。
+     */
+    private RoleSession doc() {
+        RoleSession rd = pool.one("respdoc");
+        return rd != null ? rd : pool.one("doctor");
+    }
+
+    /** 已在院的患者不能重复办理入院，取候选时先排除，省得每次靠接口报错兜。 */
+    private Set<Long> inHospitalPatients(RoleSession doctor) {
+        Set<Long> ids = new HashSet<>();
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("pageNum", 1);
+        q.put("pageSize", 200);
+        CallResult r = http.post("/patient/inpatient/listPage", doctor.token(), q.toString());
+        if (r.bizCode() != 200) {
+            return ids;
+        }
+        for (JsonNode n : r.data().path("records")) {
+            if (n.path("admitStatus").asInt(ADMIT_IN_HOSPITAL) != ADMIT_IN_HOSPITAL) {
+                continue;
+            }
+            long id = n.path("patientId").asLong();
+            if (id > 0) {
+                ids.add(id);
+            }
+        }
+        return ids;
+    }
+
+    private long pickPatient(RoleSession doctor, Set<Long> exclude) {
+        for (String role : new String[]{"admin", "cashier", "doctor"}) {
+            RoleSession rs = "doctor".equals(role) ? doctor : pool.one(role);
+            if (rs == null) {
+                continue;
+            }
+            ObjectNode q = http.mapper().createObjectNode();
+            q.put("pageNum", 1);
+            q.put("pageSize", 30);
+            CallResult r = http.post("/patient/listPage", rs.token(), q.toString());
+            if (r.bizCode() != 200) {
+                lastReason = "患者列表取不到（" + r.bizCode() + " " + r.message() + "）";
+                continue;
+            }
+            for (JsonNode n : r.data().path("records")) {
+                long id = n.path("id").asLong();
+                if (id > 0 && !exclude.contains(id)) {
+                    return id;
+                }
+            }
+            lastReason = "患者列表(" + role + ") total=" + r.data().path("total").asLong()
+                    + " records=" + r.data().path("records").size();
+        }
+        return 0;
+    }
+
+    private CallResult admit(RoleSession doctor, long patientId, Placement p) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("patientId", patientId);
+        body.put("wardId", p.wardId);
+        body.put("bedId", p.bedId);
+        body.put("deptId", p.deptId);
+        body.put("admitDoctorId", doctor.employeeId());
+        body.put("admitTime", p.admitTime.format(TS));
+        body.put("admitWay", 1);
+        body.put("admitDiagnosisName", "社区获得性肺炎");
+        body.put("diagnosis", "社区获得性肺炎");
+        return http.post("/patient/inpatient/admit", doctor.token(), body.toString());
+    }
+
+    private String settle(Placement p) {
+        RoleSession cashier = pool.one("cashier");
+        if (cashier == null) {
+            return "缺收费员账号，无法结算";
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", p.admissionId);
+        body.put("settleMode", 1);
+        body.put("remark", "边角用例：出院前结算");
+        CallResult r = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), body.toString());
+        if (r.bizCode() == 200) {
+            return null;
+        }
+        // 这次住院没有任何记账行（没开医嘱/没做治疗）时结算接口会说「没有待结算的费用」，
+        // 这不是失败，出院闸门只看「有没有结算记录」这件事本身。
+        if (contains(r.message(), "没有待结算的费用")) {
+            return null;
+        }
+        return "住院结算失败：" + r.message();
+    }
+
+    private ObjectNode dischargeBody(Placement p, LocalDateTime time) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", p.admissionId);
+        body.put("dischargeTime", time.format(TS));
+        body.put("dischargeDoctorId", doc().employeeId());
+        body.put("dischargeWay", 1);
+        body.put("deathFlag", 0);
+        body.put("dischargeDiagnosis", "社区获得性肺炎好转");
+        return body;
+    }
+
+    private void settleAndDischarge(Placement p) {
+        if (p == null || p.admissionId <= 0 || p.disposed) {
+            return;
+        }
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return;
+        }
+        settle(p);
+        http.post("/patient/inpatient/discharge", doctor.token(),
+                dischargeBody(p, LocalDateTime.now()).toString());
+        p.disposed = true;
+    }
+
+    private boolean isBedFree(RoleSession doctor, long wardId, long bedId) {
+        CallResult r = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE,
+                doctor.token());
+        if (r.bizCode() != 200) {
+            return false;
+        }
+        for (JsonNode b : r.data()) {
+            if (b.path("bedId").asLong() == bedId) {
+                return b.path("bedStatus").asInt(0) == BED_FREE;
+            }
+        }
+        return false;
+    }
+
+    private Map<String, Object> guard(String name, String expected, Probe probe) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        m.put("expected", expected);
+        try {
+            long t0 = System.currentTimeMillis();
+            String err = probe.run();
+            m.put("pass", err == null);
+            m.put("detail", err == null ? "符合预期" : err);
+            m.put("costMs", System.currentTimeMillis() - t0);
+        } catch (Exception e) {
+            m.put("pass", false);
+            m.put("detail", "异常：" + e.getMessage());
+            m.put("costMs", 0);
+        }
+        return m;
+    }
+
+    @FunctionalInterface
+    private interface Probe {
+        String run() throws Exception;
+    }
+
+    private static boolean contains(String text, String part) {
+        return text != null && text.contains(part);
+    }
+
+    private static long parseLong(String v) {
+        try {
+            return Long.parseLong(v);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+}

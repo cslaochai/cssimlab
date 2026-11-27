@@ -40,6 +40,18 @@ public class DevicePlatformProperties {
     private double infusionMaxRate = 300.0;
 
     /**
+     * 输液泵电池放电速率（%/小时，仅在未接市电时）。真实泵满电约能跑 3~4 小时，
+     * 默认 30%/h 即 100→0 约 3.3 小时；演示时可用命令行覆盖成 120 快速看到耗尽。
+     */
+    private double infusionBatteryDrainPerHour = 30.0;
+
+    /** 送回充电桩后的充电速率（%/小时），默认 60%/h，约 1.7 小时充满。 */
+    private double infusionBatteryChargePerHour = 60.0;
+
+    /** 低电量告警阈值（%）：低于它上报 BATTERY_LOW，护理站开始走换泵流程。 */
+    private double infusionLowBatteryPct = 20.0;
+
+    /**
      * 随机种子。0 = 每次启动都不一样（默认）；填正数则同一设备序列可复现，
      * 方便排查"昨天那条告警到底怎么来的"。
      */
@@ -210,6 +222,30 @@ public class DevicePlatformProperties {
 
     public void setInfusionMaxRate(double infusionMaxRate) {
         this.infusionMaxRate = infusionMaxRate;
+    }
+
+    public double getInfusionBatteryDrainPerHour() {
+        return infusionBatteryDrainPerHour;
+    }
+
+    public void setInfusionBatteryDrainPerHour(double infusionBatteryDrainPerHour) {
+        this.infusionBatteryDrainPerHour = infusionBatteryDrainPerHour;
+    }
+
+    public double getInfusionBatteryChargePerHour() {
+        return infusionBatteryChargePerHour;
+    }
+
+    public void setInfusionBatteryChargePerHour(double infusionBatteryChargePerHour) {
+        this.infusionBatteryChargePerHour = infusionBatteryChargePerHour;
+    }
+
+    public double getInfusionLowBatteryPct() {
+        return infusionLowBatteryPct;
+    }
+
+    public void setInfusionLowBatteryPct(double infusionLowBatteryPct) {
+        this.infusionLowBatteryPct = infusionLowBatteryPct;
     }
 
     public long getSeed() {

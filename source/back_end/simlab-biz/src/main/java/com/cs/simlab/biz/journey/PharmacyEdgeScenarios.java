@@ -40,6 +40,7 @@ public final class PharmacyEdgeScenarios {
     }
 
     public List<Map<String, Object>> runAll() {
+        this.edge.ensurePharmacyStock();
         List<Map<String, Object>> out = new ArrayList<>();
         out.add(guard("过期批次不参与发药", "FEFO 只应从有效效期批次扣减，过期批次留着待报损", this::expiredNotDispensed));
         out.add(guard("发药后批次账面对得上", "quantity / locked / available 三个数发完药仍然自洽", this::stockArithmetic));
@@ -132,6 +133,12 @@ public final class PharmacyEdgeScenarios {
         BigDecimal expiredLeft = after == null ? BigDecimal.ZERO
                 : new BigDecimal(after.path("quantity").asText("0"));
         BigDecimal expiredTotal = new BigDecimal(expired.path("quantity").asText("0"));
+        // 用例自清：过期货留在药房会污染后续用例（FEFO 已过滤，账面不可用但仍占批次），
+        // 直接按其他出库报损掉，下一轮跑起来才是干净的
+        ObjectNode scrap = http.mapper().createObjectNode();
+        scrap.put("stockId", expired.path("id").asLong());
+        scrap.put("quantity", (int) expiredLeft.doubleValue());
+        http.post("/pharmacy/stockOutbound", admin.token(), scrap.toString());
         if (expiredLeft.compareTo(expiredTotal) < 0) {
             return "FAIL:过期批次被发出去了（" + expiredTotal.stripTrailingZeros().toPlainString()
                     + " → " + expiredLeft.stripTrailingZeros().toPlainString()
@@ -230,7 +237,8 @@ public final class PharmacyEdgeScenarios {
             int rows = 0;
                         for (JsonNode n : logs.data().path("records")) {
                 int ct = n.path("changeType").asInt(0);
-                if (ct != 7 && ct != 8) {
+                // 只认本单（sourceId=调拨单号）的两行，否则历史调拨会混进来把合计算歪
+                if ((ct != 7 && ct != 8) || n.path("sourceId").asLong(0) != transferId) {
                     continue;
                 }
                 rows++;
@@ -246,6 +254,9 @@ public final class PharmacyEdgeScenarios {
             int outs = 0;
             int ins = 0;
             for (JsonNode n : logs.data().path("records")) {
+                if (n.path("sourceId").asLong(0) != transferId) {
+                    continue;
+                }
                 if (n.path("changeType").asInt(0) == 7) {
                     outs++;
                 }
@@ -272,8 +283,24 @@ public final class PharmacyEdgeScenarios {
             return "SKIP:主数据没有可用药品";
         }
         JsonNode pharmacy = firstBatchInRoom(admin, drug.name(), ROOM_PHARMACY);
-        if (pharmacy == null) {
-            return "SKIP:药房没有该药批次";
+        if (pharmacy == null || pharmacy.path("availableQuantity").asDouble(0) < 1) {
+            // 主数据库存可能被别的用例压干了，扫一遍药房任意有可用量的批次
+            ObjectNode any = http.mapper().createObjectNode();
+            any.put("stockRoom", ROOM_PHARMACY);
+            any.put("pageNum", 1);
+            any.put("pageSize", 100);
+            CallResult all = http.post("/pharmacy/stockListPage", admin.token(), any.toString());
+            if (all.bizCode() == 200) {
+                for (JsonNode n : all.data().path("records")) {
+                    if (n.path("availableQuantity").asDouble(0) >= 1) {
+                        pharmacy = n;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pharmacy == null || pharmacy.path("availableQuantity").asDouble(0) < 1) {
+            return "SKIP:药房没有可用量≥1 的批次";
         }
         long pharmacyStockId = pharmacy.path("id").asLong();
         long supplierId = pharmacy.path("supplierId").asLong(0);
@@ -548,6 +575,7 @@ public final class PharmacyEdgeScenarios {
         String run() throws Exception;
     }
 }
+
 
 
 

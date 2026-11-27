@@ -13,7 +13,7 @@ steps:
     body: |
       {"patientName":"${pName}","gender":${pGender},"birthDate":"${pBirth}","idCard":"${pId}",
        "phone":"${pPhone}","nation":"${pNation}","maritalStatus":${pMarital},
-       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2}
+       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2,"remark":"SIM 仿真造数"}
     requires: [scheduleId, slotId, slotTime]
     save:
       newPatientId: $.data.id

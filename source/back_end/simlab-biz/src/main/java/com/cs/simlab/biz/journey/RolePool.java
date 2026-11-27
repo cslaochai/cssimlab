@@ -23,10 +23,11 @@ public final class RolePool {
 
     private static final Logger log = LoggerFactory.getLogger(RolePool.class);
 
-    /** 别名 → 角色码。收费员 10015、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
+    /** 别名 → 角色码。收费员 10015、前台导诊 10018、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
     public static final Map<String, String> ROLE_CODES = Map.ofEntries(
             Map.entry("admin", "10012"),
             Map.entry("cashier", "10015"),
+            Map.entry("registrar", "10018"),
             Map.entry("triage", "10020"),
             Map.entry("doctor", "10013"),
             Map.entry("doctor2", "10013"),
@@ -52,14 +53,18 @@ public final class RolePool {
 
     private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
     private final Map<String, Integer> cursor = new LinkedHashMap<>();
+    /** 科室 → 本科室门诊分诊护士会话；分诊护士是本科室数据范围，跨科分诊会被 HIS 拒。 */
+    private final Map<Long, RoleSession> triageByDept = new LinkedHashMap<>();
 
-    public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth) {
+    public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth,
+                                 List<BizSimProperties.Journey.Dept> rosterDepts) {
         RolePool pool = new RolePool();
         List<BizSimProperties.Account> accounts = props.getAccounts();
         if (accounts.isEmpty()) {
             // 没配多账号时退回单账号：能跑的步骤照跑，缺权限的步骤会以 403 的形式暴露在看板上
             accounts = List.of(defaultAdmin(props));
         }
+        java.util.Set<String> logged = new java.util.LinkedHashSet<>();
         for (BizSimProperties.Account acc : accounts) {
             String role = acc.getRole() == null ? "admin" : acc.getRole();
             String roleCode = acc.getRoleCode() == null ? ROLE_CODES.get(role) : acc.getRoleCode();
@@ -68,12 +73,56 @@ public final class RolePool {
             try {
                 RoleSession s = loginAs(http, auth, acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
                 pool.byRole.computeIfAbsent(role, k -> new ArrayList<>()).add(s);
+                logged.add(role + "@" + acc.getUsername());
+                if ("10020".equals(roleCode)) {
+                    pool.triageByDept.putIfAbsent(s.deptId(), s);
+                }
                 log.info("岗位已就绪：{} {}（{}@{}, 员工 {}）", role, s.realName(), s.roleCode(), s.deptId(), s.employeeId());
             } catch (Exception e) {
                 log.warn("岗位 {}（{}）登录/切岗失败：{}", role, acc.getUsername(), e.getMessage());
             }
         }
+        pool.buildClinics(props, http, auth, logged, rosterDepts);
         return pool;
+    }
+
+    /**
+     * 按门诊排班矩阵补会话：每个科室一名分诊护士、每个出诊单元一名医生。
+     *
+     * <p>这些账号不写在 accounts 里，而是跟排班矩阵一起维护——科室一加，账号跟着加，
+     * 不会出现「排了班但没人能叫号」的半截状态。
+     */
+    private void buildClinics(BizSimProperties props, JsonHttp http, AuthClient auth,
+                              java.util.Set<String> logged, List<BizSimProperties.Journey.Dept> rosterDepts) {
+        List<BizSimProperties.Journey.Dept> depts = rosterDepts == null || rosterDepts.isEmpty()
+                ? props.getJourney().getDepts() : rosterDepts;
+        for (BizSimProperties.Journey.Dept dept : depts) {
+            String pwd = props.getPassword();
+            if (dept.getTriageUsername() != null && !dept.getTriageUsername().isBlank()
+                    && logged.add("triage@" + dept.getTriageUsername())) {
+                try {
+                    RoleSession s = loginAs(http, auth, dept.getTriageUsername(), pwd, "triage", "10020", dept.getId());
+                    byRole.computeIfAbsent("triage", k -> new ArrayList<>()).add(s);
+                    triageByDept.putIfAbsent(dept.getId(), s);
+                    log.info("分诊护士已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
+                } catch (Exception e) {
+                    log.warn("分诊护士 {}（{}）登录/切岗失败：{}", dept.getTriageUsername(), dept.getName(), e.getMessage());
+                }
+            }
+            for (BizSimProperties.Journey.Clinic c : dept.getClinics()) {
+                String user = c.getUsername();
+                if (user == null || user.isBlank() || !logged.add("doctor@" + user)) {
+                    continue;
+                }
+                try {
+                    RoleSession s = loginAs(http, auth, user, pwd, "doctor", "10013", dept.getId());
+                    byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
+                    log.info("出诊医生已就绪：{}（{}）", s.realName(), dept.getName());
+                } catch (Exception e) {
+                    log.warn("出诊医生 {}（{}）登录/切岗失败：{}", user, dept.getName(), e.getMessage());
+                }
+            }
+        }
     }
 
     private static BizSimProperties.Account defaultAdmin(BizSimProperties props) {
@@ -166,11 +215,36 @@ public final class RolePool {
         return doctorByDept(deptId);
     }
 
+    /** 本科室分诊护士；没有则返回 null（由调用方记「缺岗位」，不要拿别科的分诊护士顶）。 */
+    public RoleSession triageFor(long deptId) {
+        RoleSession s = triageByDept.get(deptId);
+        if (s != null) {
+            return s;
+        }
+        for (RoleSession r : all("triage")) {
+            if (r.deptId() == deptId) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    /** 挂号台：门诊部前台导诊（data_scope=1，全院可挂号），与分诊护士分开配。 */
+    public RoleSession registrar() {
+        RoleSession s = one("registrar");
+        return s != null ? s : one("triage");
+    }
+
+    /** 所有医生会话：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */
     private List<RoleSession> doctors() {
-        List<RoleSession> list = new ArrayList<>(all("doctor"));
-        list.addAll(all("doctor2"));
-        list.addAll(all("doctor3"));
-        list.addAll(all("doctor4"));
+        List<RoleSession> list = new ArrayList<>();
+        for (List<RoleSession> sessions : byRole.values()) {
+            for (RoleSession s : sessions) {
+                if ("10013".equals(s.roleCode())) {
+                    list.add(s);
+                }
+            }
+        }
         return list;
     }
 }

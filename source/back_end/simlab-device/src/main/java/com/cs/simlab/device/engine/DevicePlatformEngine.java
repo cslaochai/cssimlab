@@ -14,10 +14,13 @@ import com.cs.simlab.device.device.GasTerminal;
 import com.cs.simlab.device.device.InfusionDevice;
 import com.cs.simlab.device.device.PatientMonitor;
 import com.cs.simlab.device.device.SmartCabinet;
+import com.cs.simlab.device.roster.DeviceRosterEntry;
+import com.cs.simlab.device.roster.DeviceRosterProvider;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -30,6 +33,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 设备池：按配置创建三类设备，各自独立连接、独立采样周期、独立故障概率。
@@ -58,6 +63,7 @@ public class DevicePlatformEngine {
     private static final String[] CABINET_NAMES = {"毒麻药品柜", "备用药柜", "化疗药柜"};
 
     private final DevicePlatformProperties props;
+    private final ObjectProvider<DeviceRosterProvider> rosterProvider;
     private final List<DeviceRuntime> devices = new CopyOnWriteArrayList<>();
     private final AtomicLong startedAt = new AtomicLong();
 
@@ -66,8 +72,10 @@ public class DevicePlatformEngine {
     /** 开局参数（设定点、初始余量、错峰偏移）的随机流；种子固定时整体可复现。 */
     private final Random rnd;
 
-    public DevicePlatformEngine(DevicePlatformProperties props) {
+    public DevicePlatformEngine(DevicePlatformProperties props,
+                                ObjectProvider<DeviceRosterProvider> rosterProvider) {
         this.props = props;
+        this.rosterProvider = rosterProvider;
         this.rnd = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
     }
 
@@ -85,11 +93,18 @@ public class DevicePlatformEngine {
         });
 
         try {
-            createColdChain();
-            createInfusion();
-            createAsset();
-            createExtra();
-            // 65 台设备串行建连要 20 秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
+            List<DeviceRosterEntry> roster = loadRosterSafely();
+            if (roster.isEmpty()) {
+                createColdChain();
+                createInfusion();
+                createAsset();
+                createExtra();
+                log.info("未取到 HIS 设备台账，按本地默认规模造数：{} 台", devices.size());
+            } else {
+                createFromRoster(roster);
+                log.info("设备清单来自 HIS 台账：{} 台", devices.size());
+            }
+            // 设备串行建连要十几秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
             connectAll();
             scheduleTicks();
         } catch (Exception e) {
@@ -172,6 +187,147 @@ public class DevicePlatformEngine {
                 }
             }
         }
+    }
+
+    /** 拉 HIS 台账清单；取不到（未配置实现 / HIS 不可达）返回空列表，走本地兜底规模。 */
+    private List<DeviceRosterEntry> loadRosterSafely() {
+        DeviceRosterProvider provider;
+        try {
+            provider = rosterProvider.getIfAvailable();
+        } catch (Exception e) {
+            provider = null;
+        }
+        if (provider == null) {
+            return List.of();
+        }
+        try {
+            List<DeviceRosterEntry> roster = provider.loadRoster();
+            return roster == null ? List.of() : roster;
+        } catch (Exception e) {
+            log.warn("拉取 HIS 设备台账失败，退回本地默认规模：{}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    /** 按 HIS 台账逐条建运行时；编号/类型/名称/位置以台账为准，仿真参数仍走配置。 */
+    private void createFromRoster(List<DeviceRosterEntry> roster) throws Exception {
+        for (DeviceRosterEntry e : roster) {
+            if (e.deviceNo() == null || e.deviceNo().isBlank()) {
+                continue;
+            }
+            DeviceRuntime d = buildRuntime(e);
+            if (d != null) {
+                devices.add(d);
+            }
+        }
+    }
+
+    /** 台账档案 → 对应设备运行时；未知类型记一条告警后跳过。 */
+    private DeviceRuntime buildRuntime(DeviceRosterEntry e) throws Exception {
+        String no = e.deviceNo();
+        String type = e.deviceType() == null ? "" : e.deviceType();
+        return switch (type) {
+            case "asset" -> new AssetBeacon(props, scheduler, no,
+                    stripTag(orElse(e.deviceName(), no)), orElse(e.location(), e.deptName()));
+            case "infusion" -> new InfusionDevice(props, scheduler, no,
+                    orElse(e.bedNo(), e.location()),
+                    new double[]{30, 45, 60, 80}[rnd.nextInt(4)], rnd.nextDouble(60, 500));
+            case "coldchain" -> new ColdChainDevice(props, scheduler, no,
+                    orElse(e.deptName(), e.location()), orElse(e.deviceName(), no),
+                    3.5 + rnd.nextDouble(2.5));
+            case "env" -> new EnvironmentSensor(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), orElse(e.deptName(), "病区"),
+                    extraInterval("env", 10_000));
+            case "gas" -> new GasTerminal(props, scheduler, no,
+                    orElse(e.deviceName(), e.location()), floorOf(e.location()),
+                    extraInterval("gas", 10_000));
+            case "bed" -> new BedSensor(props, scheduler, no,
+                    orElse(e.bedNo(), e.location()), orElse(e.location(), e.deptName()),
+                    extraInterval("bed", 5_000));
+            case "monitor" -> new PatientMonitor(props, scheduler, no,
+                    orElse(e.location(), e.bedNo()), orElse(e.deptName(), ""), "",
+                    extraInterval("monitor", 5_000));
+            case "dialysis" -> new DialysisMachine(props, scheduler, no,
+                    orElse(e.deviceName(), no), extraInterval("dialysis", 5_000));
+            case "cabinet" -> new SmartCabinet(props, scheduler, no,
+                    orElse(e.deptName(), ""), orElse(e.deviceName(), no),
+                    extraInterval("cabinet", 10_000));
+            case "uv" -> new AirDisinfector(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("uv", 30_000));
+            case "robot" -> new DeliveryRobot(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("robot", 3_000));
+            default -> {
+                log.warn("未知设备类型 {}（{}），跳过", type, no);
+                yield null;
+            }
+        };
+    }
+
+    /**
+     * 周期对账台账：HIS 里新增的设备补建运行时并上线；台账里已移除的设备不在这里强退
+     * （输液泵下机仍由绑定关系监听收口，固定安装设备随 HIS 停用再处理）。
+     *
+     * @return 本次新上线的设备编号
+     */
+    public synchronized List<String> syncRoster() {
+        if (scheduler == null) {
+            return List.of();
+        }
+        List<DeviceRosterEntry> roster = loadRosterSafely();
+        List<String> adopted = new ArrayList<>();
+        for (DeviceRosterEntry e : roster) {
+            if (e.deviceNo() == null || e.deviceNo().isBlank() || has(e.deviceNo())) {
+                continue;
+            }
+            try {
+                DeviceRuntime d = buildRuntime(e);
+                if (d == null) {
+                    continue;
+                }
+                devices.add(d);
+                scheduler.execute(() -> {
+                    try {
+                        d.connect();
+                    } catch (Exception ex) {
+                        log.warn("{} 台账设备建连失败：{}", e.deviceNo(), ex.getMessage());
+                    }
+                });
+                long interval = d.getIntervalMs();
+                scheduler.scheduleAtFixedRate(d::tick, rnd.nextLong(500, interval), interval, TimeUnit.MILLISECONDS);
+                adopted.add(e.deviceNo());
+            } catch (Exception ex) {
+                log.warn("台账设备 {} 上线失败：{}", e.deviceNo(), ex.getMessage());
+            }
+        }
+        if (!adopted.isEmpty()) {
+            log.info("台账新增设备已上线：{}", adopted);
+        }
+        return adopted;
+    }
+
+    private static String orElse(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value;
+    }
+
+    /** 标签名去掉"定位标签"后缀，露出被标记的设备本体名。 */
+    private static String stripTag(String name) {
+        return name == null ? "" : name.replace("定位标签", "").trim();
+    }
+
+    private long extraInterval(String type, long fallback) {
+        DevicePlatformProperties.DeviceSpec spec = props.getExtraDevices().get(type);
+        if (spec != null && spec.getIntervalMs() > 0) {
+            return spec.getIntervalMs();
+        }
+        return fallback;
+    }
+
+    private static String floorOf(String location) {
+        if (location == null) {
+            return "3F";
+        }
+        Matcher m = Pattern.compile("\\b\\dF\\b").matcher(location);
+        return m.find() ? m.group() : "3F";
     }
 
     private void connectAll() throws Exception {

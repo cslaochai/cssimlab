@@ -6,6 +6,7 @@ import com.cs.simlab.common.scenario.Scenario;
 import com.cs.simlab.common.scenario.ScenarioLoader;
 import com.cs.simlab.device.config.DevicePlatformProperties;
 import com.cs.simlab.device.engine.DevicePlatformEngine;
+import com.cs.simlab.device.roster.DeviceRosterProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -26,6 +27,12 @@ import java.util.List;
 @Configuration
 @EnableConfigurationProperties({BizSimProperties.class, DevicePlatformProperties.class})
 public class SimLabConfig {
+
+    /** 设备台账只读来源：模拟器按 HIS 真实档案建池，不自行造编号/名称/区域。 */
+    @Bean
+    public DeviceRosterProvider deviceRosterProvider(BizSimProperties props) {
+        return new HisRestDeviceRosterProvider(props);
+    }
 
     /** 门诊全链路仿真：跨岗位的一条龙，和剧本引擎共用同一个 HIS 地址。 */
     @Bean

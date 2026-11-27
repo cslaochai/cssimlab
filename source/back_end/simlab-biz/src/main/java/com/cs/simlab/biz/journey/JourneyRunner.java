@@ -2,6 +2,7 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.persona.Persona;
+import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.metric.MetricsRegistry;
@@ -71,11 +72,9 @@ public final class JourneyRunner {
         s.doctorName = slot.doctorName();
 
         RoleSession cashier = pool.one("cashier");
-        RoleSession triage = pool.one("triage");
-        RoleSession doctor = pool.doctorNamed(slot.deptId(), slot.doctorName());
-        if (doctor == null) {
-            doctor = pool.one("doctor");
-        }
+        // 挂号与分诊是两个岗位：前台导诊（10018，全院）挂号，门诊分诊护士（10020，本科室）签到分诊。
+        // 之前把两者并成一个 triage 账号，结果要么挂号 403、要么跨科分诊被科室数据范围拒。
+        RoleSession registrar = pool.registrar();
         RoleSession pharmacist = pool.one("pharmacist");
         RoleSession clinical = pool.one("clinical");
         RoleSession lab = pool.one("lab");
@@ -94,6 +93,7 @@ public final class JourneyRunner {
         p.put("bloodType", persona.bloodType());
         p.put("occupation", persona.occupation());
         p.put("cardType", 1);
+        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
         CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
         if (!ok(created)) {
             return fail(s, "建档", created.message());
@@ -101,14 +101,19 @@ public final class JourneyRunner {
         s.patientId = created.data().path("id").asLong();
         s.patientNo = created.data().path("patientNo").asText("");
         s.stage = "建档";
+        // 真实节奏：窗口建卡要排队，不是点一下就好
+        dwell("register");
 
         // ② 挂号（同时生成队列号与挂号账单）；号段约满就换一个号段重试
+        if (registrar == null) {
+            return fail(s, "挂号", "缺挂号岗位（门诊部前台导诊 10018）");
+        }
         CallResult regist = null;
         java.util.Set<Long> triedSlots = new java.util.HashSet<>();
         for (int attempt = 0; attempt < 5; attempt++) {
             if (attempt == 4) {
                 // 号段全约满：按加号补能再试一次，压测长跑不能停在「号被打光」上
-                master.growCapacity(pool.one("scheduler"), pool.one("outpatient"));
+                master.growCapacity(pool.one("scheduler"), pool.one("outpatient"), registrar);
                 triedSlots.clear();
             }
             SlotInfo use = attempt == 0 ? slot : master.nextSlot(triedSlots);
@@ -128,7 +133,7 @@ public final class JourneyRunner {
             }
             a.put("visitType", 1);
             a.put("registSource", 1);
-            regist = call("挂号", "/appoint/appointUpsert", triage, a);
+            regist = call("挂号", "/appoint/appointUpsert", registrar, a);
             if (ok(regist)) {
                 break;
             }
@@ -148,7 +153,13 @@ public final class JourneyRunner {
         s.queueId = regist.data().path("queueId").asLong(0);
         s.stage = "挂号";
 
+        // 号源可能因「约满」换到了别的科室，分诊护士与医生必须按最终号源所在科室重取，
+        // 否则签到会拿另一科的分诊护士去打接口，被科室数据范围拒成 403（不是权限缺失，是自己拿错了人）。
+        RoleSession triage = pool.triageFor(slot.deptId());
+        RoleSession doctor = pool.doctorNamed(slot.deptId(), slot.doctorName());
+
         // ③ 缴挂号费（不缴则签到被拒）
+        dwell("pay");           // 挂号后走到收费窗口排队
         if (!payEncounter(cashier, s.registId, s.billId, 1)) {
             return fail(s, "缴挂号费", lastPayReason);
         }
@@ -156,7 +167,7 @@ public final class JourneyRunner {
 
         // ④ 签到 + ⑤ 分诊
         if (triage == null) {
-            return fail(s, "分诊", "缺分诊护士账号");
+            return fail(s, "分诊", "本科室没有门诊分诊护士账号（" + s.deptName + "）");
         }
         ObjectNode c = http.mapper().createObjectNode();
         c.put("registId", s.registId);
@@ -190,7 +201,8 @@ public final class JourneyRunner {
         }
         s.stage = "分诊";
 
-        // ⑥ 叫号接诊
+        // ⑥ 叫号接诊：分诊完在候诊区坐着等，真实门诊等十几分钟很常见
+        dwell("wait-call");
         if (doctor == null) {
             return fail(s, "接诊", "缺医生账号");
         }
@@ -202,6 +214,9 @@ public final class JourneyRunner {
         }
         s.stage = "接诊";
 
+        // 医生问诊：一个患者 8-12 分钟，病历和处方是在这之后才写完的
+        dwell("consult");
+
         // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
         MasterDataService.Drug drug = master.drug(pool.one("admin"));
         // 开方会校验药房库存，库存见底时药房先补一批（现实里是药库调拨到药房，这里直接落药房入库）
@@ -211,6 +226,17 @@ public final class JourneyRunner {
         }
         ObjectNode rec = recordBody(s, slot, drug, withLab, withInspection);
         CallResult submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
+        if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
+            // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
+            // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
+            // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
+            String forced = forceRestock(pharmacist, drug);
+            if (forced == null) {
+                submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
+            } else {
+                log.warn("强补库存失败：{}", forced);
+            }
+        }
         if (!ok(submitted)) {
             return fail(s, "结诊", submitted.message());
         }
@@ -225,6 +251,9 @@ public final class JourneyRunner {
             }
         }
         s.stage = "缴费";
+
+        // 去药房窗口排队取药
+        dwell("wait-pharmacy");
 
         // ⑨ 药房：药师审方 → 整单发药（处方查询用医生岗位，收费/药房岗位没有该患者的数据范围）
         boolean signed = false;
@@ -387,11 +416,11 @@ public final class JourneyRunner {
             }
         }
         if (withInspection) {
-            BizSimProperties.Journey cfg = props.getJourney();
-            if (cfg.getInspectionItemId() != null && cfg.getInspectionItemId() > 0) {
+            MasterDataService.Item item = master.inspectionItem(pool.one("admin"));
+            if (item != null) {
                 ArrayNode arr = b.putArray("inspectionApplies");
                 ObjectNode it = arr.addObject();
-                it.put("itemId", cfg.getInspectionItemId());
+                it.put("itemId", item.id());
                 it.put("bodyPart", "胸部");
                 it.put("purpose", "除外心肺病变");
                 it.put("clinicalDiagnosis", "头晕待查");
@@ -739,6 +768,55 @@ public final class JourneyRunner {
         if (pharmacist == null || drug == null) {
             return null;
         }
+        StockPick pick = validStock(pharmacist, drug);
+        if (pick == null) {
+            // 一条在架有效批次都没有（常见于只铺了过期批次的老库）：直接建一条仿真批次
+            return createValidBatch(pharmacist, drug);
+        }
+        if (pick.available() >= props.getJourney().getStockMin()) {
+            return null;
+        }
+        // 在架批次不够就入库；批次本身已失效（过期/停用）则另建一个新批次，
+        // 对失效批次做入库等于把药入到不能用的地方——HIS 锁库不认，结诊照样报库存不足。
+        if (pick.id() > 0) {
+            ObjectNode in = http.mapper().createObjectNode();
+            in.put("stockId", pick.id());
+            in.put("quantity", props.getJourney().getRestockQuantity());
+            CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
+            return ok(inbound) ? null : inbound.message();
+        }
+        return createValidBatch(pharmacist, drug);
+    }
+
+    /**
+     * 强补库存：开方已被判「可用 0」时，按库存批次直接入库一批。
+     * 与 ensureDrugStock 的区别是不再看「看起来够不够」——已经不够了，补就完了。
+     */
+    private String forceRestock(RoleSession pharmacist, MasterDataService.Drug drug) {
+        if (pharmacist == null || drug == null) {
+            return "缺药剂师账号";
+        }
+        StockPick pick = validStock(pharmacist, drug);
+        if (pick == null) {
+            return "药房没有 " + drug.name() + " 的在架有效批次";
+        }
+        if (pick.id() <= 0) {
+            return createValidBatch(pharmacist, drug);
+        }
+        ObjectNode in = http.mapper().createObjectNode();
+        in.put("stockId", pick.id());
+        // 强补一次要够跑一阵：6 并发 × 每人 2 片 ≈ 每分钟十几片，200 只能撑几分钟
+        in.put("quantity", Math.max(1000, props.getJourney().getRestockQuantity()));
+        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
+        return ok(inbound) ? null : inbound.message();
+    }
+
+    /**
+     * 找一条「HIS 锁库会认」的批次：在架（stock_status=1）且未过期。
+     * 库存列表把过期/停用批次也算进可用量，只按列表求和会得出「够用」的错觉，
+     * 一到结诊锁库就是 0 可用——这是仿真里最费时间的一类假失败。
+     */
+    private StockPick validStock(RoleSession pharmacist, MasterDataService.Drug drug) {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("drugName", drug.name());
         q.put("stockRoom", 2);
@@ -746,31 +824,52 @@ public final class JourneyRunner {
         q.put("pageSize", 100);
         CallResult list = call("查库存", "/pharmacy/stockListPage", pharmacist, q);
         if (!ok(list)) {
-            return list.message();
+            return null;
         }
-        long stockId = 0;
+        java.time.LocalDate today = java.time.LocalDate.now();
+        long id = 0;
         double available = 0;
         for (JsonNode n : list.data().path("records")) {
             if (drug.id() > 0 && n.path("drugId").asLong() != drug.id()) {
                 continue;
             }
-            if (stockId <= 0) {
-                stockId = n.path("id").asLong();
+            if (n.path("stockStatus").asInt(1) != 1) {
+                continue;
+            }
+            String expiry = n.path("expiryDate").asText("");
+            if (expiry.length() >= 10 && java.time.LocalDate.parse(expiry.substring(0, 10)).isBefore(today)) {
+                continue;
             }
             available += n.path("availableQuantity").asDouble(0);
+            if (id <= 0 && n.path("id").asLong() > 0) {
+                id = n.path("id").asLong();
+            }
         }
-        if (stockId > 0 && available >= props.getJourney().getStockMin()) {
+        if (id <= 0) {
             return null;
         }
-        if (stockId <= 0) {
-            return "药房没有 " + (drug.name().isBlank() ? "drug-" + drug.id() : drug.name()) + " 的库存批次";
-        }
-        ObjectNode in = http.mapper().createObjectNode();
-        in.put("stockId", stockId);
-        in.put("quantity", props.getJourney().getRestockQuantity());
-        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
-        return ok(inbound) ? null : inbound.message();
+        return new StockPick(id, available);
     }
+
+    /** 没有可用批次（或全过期）时按药品字典建一条仿真批次，效期给两年。 */
+    private String createValidBatch(RoleSession pharmacist, MasterDataService.Drug drug) {
+        String batchNo = "SIM-" + java.time.LocalDate.now() + "-A";
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("drugId", drug.id());
+        b.put("batchNo", batchNo);
+        b.put("productionDate", java.time.LocalDate.now().toString());
+        b.put("expiryDate", java.time.LocalDate.now().plusYears(2).toString());
+        b.put("quantity", 2000);
+        b.put("costPrice", "1.00");
+        b.put("stockRoom", 2);
+        b.put("stockStatus", 1);
+        CallResult created = call("药房建批", "/pharmacy/stockUpsert", pharmacist, b);
+        return ok(created) ? null : created.message();
+    }
+
+    private record StockPick(long id, double available) {
+    }
+
 
     /** 本机动不了的一步：记一笔「跳过 + 原因」，动线继续往下走。 */
     private String skipStep(VisitSession s, String step, String reason) {
@@ -811,6 +910,31 @@ public final class JourneyRunner {
 
     private boolean ok(CallResult r) {
         return r.transportOk() && r.bizCode() == 200;
+    }
+
+    /**
+     * 真实节奏下的站点停留。
+     *
+     * <p>停多久来自配置 journey.dwell-seconds（[最小, 最大] 秒，区间内随机）；
+     * 没配该站点、或 realistic=false 时直接返回，等于压测档的「一路点到底」。
+     */
+    private void dwell(String station) {
+        if (!props.getJourney().isRealistic()) {
+            return;
+        }
+        java.util.List<Integer> range = props.getJourney().getDwellSeconds().get(station);
+        if (range == null || range.isEmpty()) {
+            return;
+        }
+        int min = range.get(0);
+        int max = range.size() > 1 ? range.get(1) : min;
+        int seconds = max <= min ? min
+                : min + java.util.concurrent.ThreadLocalRandom.current().nextInt(max - min + 1);
+        try {
+            Thread.sleep(seconds * 1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private Trace fail(VisitSession s, String step, String reason) {

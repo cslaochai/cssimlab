@@ -31,6 +31,7 @@ public final class MasterDataService {
     private volatile List<SlotInfo> slots = new ArrayList<>();
     private volatile Drug drug;
     private volatile Item labItem;
+    private volatile Item inspectionItem;
 
     public MasterDataService(BizSimProperties props, JsonHttp http) {
         this.props = props;
@@ -38,33 +39,74 @@ public final class MasterDataService {
         this.seeder = new ScheduleSeeder(props, http);
     }
 
-    /** 刷一遍当日号源；不足低水位时补排班并重新取。 */
-    public synchronized void refreshSlots(RoleSession admin, RoleSession scheduler, RoleSession outpatient) {
-        RoleSession reader = scheduler != null ? scheduler : admin;
-        if (reader == null) {
+    /** 注入 HIS 花名册矩阵；为空时 seeder 自行退回 yml 兜底。 */
+    public void setRosterDepts(List<BizSimProperties.Journey.Dept> depts) {
+        seeder.setRosterDepts(depts);
+    }
+
+    /**
+     * 刷一遍当日号源；不足低水位时补排班并重新取。多科室时按科室各自判断低水位。
+     *
+     * @param reader 能看全院的读取账号（前台导诊/管理员）。排班员是 data_scope=3，
+     *               只能看本科室的班；用它查别的科室会 500「无权查看该科室的数据」。
+     */
+    public synchronized void refreshSlots(RoleSession admin, RoleSession scheduler, RoleSession outpatient,
+                                          RoleSession reader) {
+        RoleSession visible = reader != null ? reader : (admin != null ? admin : scheduler);
+        if (scheduler == null) {
             log.warn("没有排班岗位，跳过号源刷新");
             return;
         }
         LocalDate today = LocalDate.now();
         BizSimProperties.Journey cfg = props.getJourney();
-        List<SlotInfo> got = fetchSlots(reader, cfg.getDeptId(), today);
-        if (got.size() < cfg.getLowWaterSource()) {
-            log.info("当日可用号源 {} 个，低于低水位 {}，先补排班", got.size(), cfg.getLowWaterSource());
-            seeder.ensureTodaySchedule(reader, outpatient, today);
-            got = fetchSlots(reader, cfg.getDeptId(), today);
-            if (got.size() < cfg.getLowWaterSource() && seeder.topUpSource(reader, today)) {
-                // 排班都在，只是号被打光：加号比新开班次更贴近真实门诊（加号摊到原号段）
-                got = fetchSlots(reader, cfg.getDeptId(), today);
+        List<ScheduleSeeder.Plan> plans = seeder.plans();
+        java.util.LinkedHashMap<Long, String> deptNames = new java.util.LinkedHashMap<>();
+        for (ScheduleSeeder.Plan p : plans) {
+            deptNames.putIfAbsent(p.deptId(), p.deptName());
+        }
+        if (deptNames.isEmpty()) {
+            deptNames.put(cfg.getDeptId(), cfg.getDeptName());
+        }
+        java.util.LinkedHashMap<Long, List<SlotInfo>> byDept = new java.util.LinkedHashMap<>();
+        int total = 0;
+        for (Long deptId : deptNames.keySet()) {
+            List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today);
+            byDept.put(deptId, got);
+            total += got.size();
+        }
+        // 低水位按科室判断：单个科室号被打光就补那个科室，不要全院重排
+        List<Long> refill = new ArrayList<>();
+        for (var e : byDept.entrySet()) {
+            if (e.getValue().size() < cfg.getLowWaterSource()) {
+                refill.add(e.getKey());
             }
         }
-        slots = got;
-        log.info("号源池就绪：{} 个（科室 {}）", got.size(), cfg.getDeptName());
+        if (!refill.isEmpty()) {
+            log.info("当日号源低于低水位 {} 的科室 {} 个，按科室补排班", cfg.getLowWaterSource(), refill.size());
+            for (Long deptId : refill) {
+                seeder.ensureTodaySchedule(scheduler, outpatient, visible, today, deptId);
+                List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today);
+                byDept.put(deptId, got);
+            }
+        }
+        total = byDept.values().stream().mapToInt(List::size).sum();
+        if (total < cfg.getLowWaterSource() && seeder.topUpSource(scheduler, visible, today)) {
+            // 排班都在，只是号被打光：加号比新开班次更贴近真实门诊（加号摊到原号段）
+            for (Long deptId : deptNames.keySet()) {
+                byDept.put(deptId, fetchSlots(visible, deptId, deptNames.get(deptId), today));
+            }
+            total = byDept.values().stream().mapToInt(List::size).sum();
+        }
+        List<SlotInfo> all = new ArrayList<>();
+        byDept.values().forEach(all::addAll);
+        slots = all;
+        log.info("号源池就绪：{} 个，覆盖科室 {} 个", total, deptNames.size());
     }
 
     /**
      * 压测跑到号源见底时现补：加号 + 重刷号源池。节流 20 秒，避免并发线程同时各补一轮。
      */
-    public synchronized boolean growCapacity(RoleSession scheduler, RoleSession outpatient) {
+    public synchronized boolean growCapacity(RoleSession scheduler, RoleSession outpatient, RoleSession reader) {
         if (System.currentTimeMillis() - lastGrowAt < 20_000L) {
             return false;
         }
@@ -72,8 +114,8 @@ public final class MasterDataService {
         if (scheduler == null) {
             return false;
         }
-        boolean grown = seeder.topUpSource(scheduler, LocalDate.now());
-        refreshSlots(null, scheduler, outpatient);
+        boolean grown = seeder.topUpSource(scheduler, reader, LocalDate.now());
+        refreshSlots(null, scheduler, outpatient, reader);
         return grown;
     }
 
@@ -83,16 +125,16 @@ public final class MasterDataService {
      * 不受 20 秒节流限制的补能：边角用例一轮要挂好几次号，号池见底必须立刻补，
      * 否则「测出来的失败」其实是号源打光，不是被测行为。
      */
-    public synchronized boolean growCapacityNow(RoleSession scheduler, RoleSession outpatient) {
+    public synchronized boolean growCapacityNow(RoleSession scheduler, RoleSession outpatient, RoleSession reader) {
         if (scheduler == null) {
             return false;
         }
-        boolean grown = seeder.topUpSource(scheduler, LocalDate.now());
-        refreshSlots(null, scheduler, outpatient);
+        boolean grown = seeder.topUpSource(scheduler, reader, LocalDate.now());
+        refreshSlots(null, scheduler, outpatient, reader);
         return grown;
     }
 
-    private List<SlotInfo> fetchSlots(RoleSession admin, long deptId, LocalDate date) {
+    private List<SlotInfo> fetchSlots(RoleSession admin, long deptId, String deptNameHint, LocalDate date) {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("deptId", deptId);
         q.put("visitDate", date.toString());
@@ -111,7 +153,7 @@ public final class MasterDataService {
             long doctorId = n.path("doctorId").asLong();
             String doctorName = n.path("doctorName").asText("");
             long dDeptId = n.path("deptId").asLong(deptId);
-            String deptName = n.path("deptName").asText(props.getJourney().getDeptName());
+            String deptName = n.path("deptName").asText(deptNameHint);
             CallResult slotR = http.get("/schedule/slotList?scheduleId=" + scheduleId, admin.token());
             boolean added = false;
             if (slotR.bizCode() == 200) {
@@ -150,8 +192,9 @@ public final class MasterDataService {
             return null;
         }
         LocalTime now = LocalTime.now();
-        SlotInfo best = null;
-        long bestGap = Long.MAX_VALUE;
+        // 两小时内开诊的号段都可能被现在的患者挂到，随机挑一个：
+        // 按「最接近」取会让全院患者永远挂同一个科室的同一个号段，科室分布是假的。
+        List<SlotInfo> near = new ArrayList<>();
         for (SlotInfo s : list) {
             if (s.slotId() > 0 && excludedSlotIds.contains(s.slotId())) {
                 continue;
@@ -167,13 +210,12 @@ public final class MasterDataService {
                 continue;
             }
             long gap = Math.abs(java.time.Duration.between(now, at).toMinutes());
-            if (gap < bestGap) {
-                bestGap = gap;
-                best = s;
+            if (gap <= 120) {
+                near.add(s);
             }
         }
-        if (best != null && bestGap <= 120) {
-            return best;
+        if (!near.isEmpty()) {
+            return near.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(near.size()));
         }
         int i = Math.floorMod(slotCursor.getAndIncrement(), list.size());
         return list.get(i);
@@ -188,25 +230,26 @@ public final class MasterDataService {
             return drug;
         }
         BizSimProperties.Journey cfg = props.getJourney();
-        if (cfg.getDrugId() != null && cfg.getDrugId() > 0) {
-            // 名称要留真：库存查询、补货、发药提示都靠它，空名称在库存列表里对不上号
-            String name = "";
-            CallResult one = http.get("/system/drug/getById?drugId=" + cfg.getDrugId(),
-                    admin == null ? null : admin.token());
-            if (one.bizCode() == 200) {
-                name = one.data().path("drugName").asText("");
-                drug = new Drug(cfg.getDrugId(), one.data().path("drugCode").asText(""), name,
-                        one.data().path("specification").asText(""), one.data().path("unit").asText("盒"), "盒");
-                return drug;
-            }
-            drug = new Drug(cfg.getDrugId(), "", "", "", "1", "盒");
-            return drug;
-        }
+        long wantId = cfg.getDrugId() == null ? 0 : cfg.getDrugId();
         CallResult r = http.get("/system/drug/selectList?drugType=1", admin == null ? null : admin.token());
-        if (r.bizCode() == 200 && r.data().size() > 0) {
-            JsonNode n = r.data().get(0);
-            drug = new Drug(n.path("id").asLong(), n.path("drugCode").asText(""), n.path("drugName").asText(""),
-                    n.path("specification").asText(""), n.path("unit").asText("盒"), "盒");
+        if (r.bizCode() == 200 && r.data() != null && r.data().isArray() && r.data().size() > 0) {
+            JsonNode hit = null;
+            for (JsonNode n : r.data()) {
+                if (wantId > 0 && n.path("id").asLong() == wantId) {
+                    hit = n;
+                    break;
+                }
+            }
+            if (hit == null) {
+                hit = r.data().get(0);
+            }
+            String unit = hit.path("unit").asText("盒");
+            drug = new Drug(hit.path("id").asLong(), hit.path("drugCode").asText(""), hit.path("drugName").asText(""),
+                    hit.path("specification").asText(""), unit, unit);
+        } else if (wantId > 0) {
+            // 目录拉取失败的兜底：名称留配置值，规格/单位空着，避免拿空名去库存里对批次。
+            String name = cfg.getDrugName() == null ? "" : cfg.getDrugName();
+            drug = new Drug(wantId, "", name, "", "盒", "盒");
         }
         return drug;
     }
@@ -216,15 +259,47 @@ public final class MasterDataService {
             return labItem;
         }
         BizSimProperties.Journey cfg = props.getJourney();
-        if (cfg.getLaboratoryItemId() != null && cfg.getLaboratoryItemId() > 0) {
-            labItem = new Item(cfg.getLaboratoryItemId());
-            return labItem;
-        }
+        long wantId = cfg.getLaboratoryItemId() == null ? 0 : cfg.getLaboratoryItemId();
         CallResult r = http.get("/system/medical-item/laboratory/selectList", admin == null ? null : admin.token());
-        if (r.bizCode() == 200 && r.data().size() > 0) {
-            labItem = new Item(r.data().get(0).path("id").asLong());
+        JsonNode hit = matchById(r, wantId);
+        if (hit != null) {
+            labItem = new Item(hit.path("id").asLong());
+        } else if (wantId > 0) {
+            labItem = new Item(wantId);
         }
         return labItem;
+    }
+
+    public Item inspectionItem(RoleSession admin) {
+        if (inspectionItem != null) {
+            return inspectionItem;
+        }
+        BizSimProperties.Journey cfg = props.getJourney();
+        long wantId = cfg.getInspectionItemId() == null ? 0 : cfg.getInspectionItemId();
+        CallResult r = http.get("/system/medical-item/inspection/selectList", admin == null ? null : admin.token());
+        JsonNode hit = matchById(r, wantId);
+        if (hit != null) {
+            inspectionItem = new Item(hit.path("id").asLong());
+        } else if (wantId > 0) {
+            inspectionItem = new Item(wantId);
+        }
+        return inspectionItem;
+    }
+
+    /** 目录里按配置 id 匹配；没配 id 或没匹配上时取第一条。 */
+    private JsonNode matchById(CallResult r, long wantId) {
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray() || r.data().size() == 0) {
+            return null;
+        }
+        if (wantId > 0) {
+            for (JsonNode n : r.data()) {
+                if (n.path("id").asLong() == wantId) {
+                    return n;
+                }
+            }
+            return null;
+        }
+        return r.data().get(0);
     }
 
     /** 药房目录里的一味药。 */

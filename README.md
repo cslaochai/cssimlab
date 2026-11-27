@@ -59,7 +59,7 @@ java -jar simlab-web/target/simlab-web-1.1.0.jar
 
 ### 设备类型
 
-数量与采样周期都在 `application.yml` 的 `cs-platform` 下，`count: 0` 即关闭该类设备。默认共 65 台，合计约 18 条/秒。
+设备清单以 HIS 台账为准：启动时调 `POST /iot/device/selectList` 拉取 `biz_iot_device` 启用档案，按真实编号/类型/名称/位置建运行时，台账新增设备由绑定巡检每 10 秒对账补上线。台账拉取失败（HIS 不在线）才退回 `application.yml` 的 `cs-platform` 默认数量兜底；yml 的 `count` 只决定兜底规模，采样周期两类来源共用。当前 dev 台账 61 台。
 
 | deviceType | 设备 | 默认数量 | 周期 | 上报指标 | 主要告警 |
 |---|---|---|---|---|---|
@@ -69,7 +69,7 @@ java -jar simlab-web/target/simlab-web-1.1.0.jar
 | `env` | 手术室/ICU 环境 | 4 | 10s | 温度、湿度、压差、层流风速、门 | `PRESSURE_LOW`、`PRESSURE_RECOVER` |
 | `gas` | 医用气体终端 | 6 | 10s | O₂/负压/压缩空气压力、流量 | `PRESSURE_LOW` |
 | `bed` | 智能床垫 | 8 | 5s | 在床/离床、心率、呼吸、体动 | `BED_EXIT_LONG`、`VITAL_ABNORMAL` |
-| `monitor` | 床旁监护仪 | 6 | 5s | 心率、血氧、无创血压、呼吸、体温 | `HYPERTENSION`、`HYPOTENSION`、`TACHYCARDIA`、`LOW_SPO2`、`APNEA`、`CARDIAC_ARREST`、`FEVER` |
+| `monitor` | 床旁监护仪 | 6 | 5s | 心率、血氧、无创血压、呼吸、体温、心律判读；ECG(II)/呼吸/脉搏波走独立 `/wave` 高频通道 | `HYPERTENSION`、`HYPOTENSION`、`TACHYCARDIA`、`LOW_SPO2`、`APNEA`、`CARDIAC_ARREST`、`FEVER`、`AFIB`、`BRADYCARDIA`、`PVC`、`TACHYPNEA`、`VFIB` |
 | `dialysis` | 透析机 | 4 | 5s | 血流量、透析液温度、电导、跨膜压、进度 | `TMP_HIGH`、`TREATMENT_DONE` |
 | `cabinet` | 智能药柜 | 3 | 10s | 柜门、取药明细、柜温、库存 | `CABINET_OPEN`、`DRUG_PICKED`、`STOCK_LOW` |
 | `uv` | 空气消毒机 | 4 | 30s | 运行状态、灯管小时、滤网、房间有人 | `CYCLE_ABORTED`、`LAMP_NEED_REPLACE`、`FILTER_LOW` |
@@ -78,11 +78,28 @@ java -jar simlab-web/target/simlab-web-1.1.0.jar
 
 输液泵可接收 `SET_RATE` / `STOP` / `RESUME` 指令并回执；机器人的位置是真实节点串（药房 → 住院部大厅 → 1 号电梯 → 12 楼走廊 → 护士站）。
 
-### 供配电方式与换机
+### 供配电方式与换电/换机
 
 设备不是都会"充电"：冷柜、监护仪、透析机、药柜、消毒机、床垫、气体终端、环境监测都是**插电款**；
 资产信标、婴儿腕带是**换电池**；送药机器人是唯一**回桩充电**的设备。完整分类见
 [`docs/设备供配电方式.md`](docs/设备供配电方式.md)。
+
+台账上每台设备标了 `power_type`（`mains` / `mains_backup` / `battery` / `battery_dock`，411 号 SQL），
+设备监控页有「供电」列；实时电量走遥测 `battery`，台账不存快照值。
+
+**换电是主流程，换机是例外**：泵/信标/腕带电量低，系统出告警提醒人，人现场换电池，设备继续用、绑定不动；
+只有患者出院/停用、设备报废/送修替换才解绑换设备。
+
+- 提醒：设备报 `LOW_BATTERY` / `BATTERY_EMPTY`（detail 写明"请更换电池"）→ 告警中心待处理；有患者绑定的走护士站大屏，
+  信标/机器人没有科室归属，只进设备科列表；
+- 换电：`POST /api/sim/device/battery/replace?device=BEACON-01&operator=李金信` → `BATTERY_REPLACED`、电量复位；
+- 演练造电：`POST /api/sim/device/battery/force?device=BEACON-01&pct=12`；电池款清单 `GET /api/sim/device/battery`。
+
+HIS 侧的提醒已经做成"不只响一声"：桌面端顶栏订阅科室设备告警流，二级以上事件在右上角弹框，
+内容包含设备编号、床号、事件与详情；**点弹框直接跳到设备监控页并自动打开该设备的趋势**（
+`/iot-devices?deviceNo=PUMP-01&trend=1`，电量曲线就在趋势里）。提示音增益同时调高
+（info 0.32→0.45、warning 0.40→0.65、critical 0.50→0.85），静音开关与"点击解锁声音"逻辑不变。
+病区监护大屏自己保留告警音与 15/60 秒重响，顶栏在那页不重复发声，避免双音。
 
 输液泵是"插电 + 后备电池"，所以仿真是这样跑的：
 
@@ -186,6 +203,15 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `05-nurse-schedule` | 护理排班点格与整周提交 | 8 |
 | `06-nurse-audit` | 排班审核备案 | 6 |
 
+### 造人规则
+
+`simlab-biz/persona/PersonaFactory` 每次运行造一个新患者，各字段按真实人口分布抽：
+
+- 姓名：姓氏按全国人口占比加权（王李张刘陈在前），名字用字按出生年代分池——五六十岁是建国、秀英，八九十年代是伟、强、丽、娟，00 后才是子轩、梓涵；单字名与双字名约各半。
+- 身份证：18 位按 GB 11643 算 mod 11-2 校验位，第 17 位男奇女偶；前 6 位取自 `RegionTable` 的区县码表，共 760 个区县——湖南全部市县、湖北全部市州、广东/浙江/江苏主要城市、其余各省会。
+- 住址：与身份证前 6 位落在同一个区县；市区到「路 + 号 + 小区 + 栋单元室」，县城一半走「镇 + 村 + 组 + 号」。本地患者占比最高，跨省就医的也有，不集中在长沙。
+- 其他：民族按湖南实际构成（汉族为主，土家/苗/侗/瑶等）、血型按 O 34%/A 28%/B 29%/AB 9%、职业按年龄给（儿童/学生/在职/退休）。
+
 ### 门诊全链路
 
 一条动线走完一次完整就诊，每步用对应岗位的 token 调 HIS 真实接口：
@@ -246,6 +272,10 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
 | `POST` | `/api/sim/device/swap/run` | 换泵动线（`pump` 指定、`battery` 压电量）：拔电源→申请→审批→发放→旧泵下机 |
 | `POST` | `/api/sim/device/power` | 拔掉/接回市电（`device`、`mains`），插电款设备演示转备用电池 |
+| `GET` | `/api/sim/device/list` | 设备实时快照（`type` 过滤），含 `powerType` 与 `battery` |
+| `GET` | `/api/sim/device/battery` | 电池款清单：供电方式、实时电量、是否靠换电恢复 |
+| `POST` | `/api/sim/device/battery/force` | 把电池款电量压到指定值（`device`、`pct`），触发换电提醒 |
+| `POST` | `/api/sim/device/battery/replace` | 现场换电（`device`、`operator`），电量复位、`BATTERY_REPLACED` |
 | `POST` | `/api/sim/device/adopt` | 手工让一台泵上电出数（`device`/`bed`/`rate`/`remaining`） |
 | `POST` | `/api/sim/device/bind/sync` | 立即按 HIS 在用绑定同步一次（等价 10 秒巡检） |
 

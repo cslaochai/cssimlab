@@ -20,10 +20,17 @@ public final class CertSeeder {
 
     private final JsonHttp http;
     private final String pin;
+    /** CA 端审核/签发；为空表示只提交申请、审批留给人工。 */
+    private final CaApprover caApprover;
 
     public CertSeeder(JsonHttp http, String pin) {
+        this(http, pin, null);
+    }
+
+    public CertSeeder(JsonHttp http, String pin, CaApprover caApprover) {
         this.http = http;
         this.pin = pin == null || pin.isBlank() ? "123456" : pin;
+        this.caApprover = caApprover;
     }
 
     /** 医生证书没签发就先建密钥对、再提交 CA 申请；返回是否已处于可用（或已提交）状态。 */
@@ -58,9 +65,18 @@ public final class CertSeeder {
         }
         long certId = 0;
         for (JsonNode n : records) {
-            certId = n.path("id").asLong();
-            if (n.path("certStatus").asInt(-1) == 1) {
+            int certStatus = n.path("certStatus").asInt(-1);
+            if (certStatus == 1) {
                 return true;
+            }
+            // 0=待 CA 签发：排到最后一条之外优先选中，避免多科室/换发时审到已吊销的旧证
+            if (certStatus == 0) {
+                certId = n.path("id").asLong();
+            }
+        }
+        if (certId <= 0) {
+            for (JsonNode n : records) {
+                certId = n.path("id").asLong();
             }
         }
         if (certId <= 0) {
@@ -73,8 +89,53 @@ public final class CertSeeder {
             log.warn("提交 CA 签发申请失败（certId={}）：{} {}", certId, submitted.bizCode(), submitted.message());
             return false;
         }
-        log.info("已提交医生 {} 的签名证书 CA 申请（certId={}），CA 审核签发后自动回填", doctorName, certId);
+        String applyNo = submitted.data() == null ? "" : submitted.data().path("applyNo").asText("");
+        log.info("已提交医生 {} 的签名证书 CA 申请（certId={}，applyNo={}）", doctorName, certId, applyNo);
+
+        // CA 端审批 + 签发：CA 对外 API 只有申请/撤销/吊销，没人批就永远停在 PENDING，
+        // 证书不会生效——审方/发药/检验记账都会报「尚未完成 CA 签发」。
+        if (caApprover != null && !applyNo.isBlank() && caApprover.approveAndIssue(applyNo)) {
+            log.info("CA 已审核并签发医生 {} 的签名证书（applyNo={}）", doctorName, applyNo);
+        }
+        // CA 状态变更是同步推回 HIS 的，这里回查一次就能看到回填结果
+        records = listCerts(itadmin, doctorId);
+        if (certStatusOf(records) == 1) {
+            return true;
+        }
+        // 兜底：CA 已签发但 HIS 没收到推送（回调被限流）时，用 CA 的 PEM 走线下回填通道灌回来
+        if (caApprover != null) {
+            String pem = caApprover.issuedPem(doctorName);
+            if (pem != null) {
+                ObjectNode bind = http.mapper().createObjectNode();
+                bind.put("certId", certId);
+                bind.put("certPem", pem);
+                bind.put("remark", "仿真器回填：CA 已签发但推送未达（回调限流）");
+                CallResult bound = http.post("/emr/signCert/bind", itadmin.token(), bind.toString());
+                if (bound.bizCode() == 200) {
+                    log.info("CA 已签发但推送未达，已用证书 PEM 回填 HIS：{}（certId={}）", doctorName, certId);
+                    records = listCerts(itadmin, doctorId);
+                    if (certStatusOf(records) == 1) {
+                        return true;
+                    }
+                } else {
+                    log.warn("证书回填失败（{}）：{} {}", doctorName, bound.bizCode(), bound.message());
+                }
+            }
+        }
         return true;
+    }
+
+    /** 取该医生任一证书的生效状态（1=有效）。 */
+    private int certStatusOf(JsonNode records) {
+        if (records == null) {
+            return -1;
+        }
+        for (JsonNode n : records) {
+            if (n.path("certStatus").asInt(-1) == 1) {
+                return 1;
+            }
+        }
+        return -1;
     }
 
     /**

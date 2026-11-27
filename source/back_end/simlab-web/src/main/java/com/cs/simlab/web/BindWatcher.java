@@ -13,7 +13,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 绑定巡检员：每 10 秒看一次 HIS 当前在用的输液泵绑定，按设备编号做 diff。
+ * 绑定巡检员：每 10 秒看一次 HIS 当前在用的输液泵绑定，按设备编号做 diff；
+ * 同时对账设备台账，HIS 里新增的档案补建运行时。
  *
  * <p>这样护士在 HIS 页面手工走完「申请—审批—发放」之后，仿真器不用等剧本调它，
  * 自己就会让新发的那台泵出数、把被换下的泵送进充电桩——页面点一下，床旁数据就跟着变。
@@ -50,11 +51,12 @@ public class BindWatcher {
         worker.scheduleWithFixedDelay(() -> {
             try {
                 journey.syncBindings();
+                devices.syncRoster();
             } catch (Exception e) {
                 log.debug("绑定巡检异常：{}", e.getMessage());
             }
         }, 8, 10, TimeUnit.SECONDS);
-        log.info("绑定巡检已启用：每 10 秒对比一次 HIS 在用绑定");
+        log.info("绑定巡检已启用：每 10 秒对比一次 HIS 在用绑定与设备台账");
     }
 
     @PreDestroy

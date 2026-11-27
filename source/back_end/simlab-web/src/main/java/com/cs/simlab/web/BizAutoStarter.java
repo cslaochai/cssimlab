@@ -30,11 +30,13 @@ public class BizAutoStarter implements ApplicationRunner {
 
     private final BizSimulationEngine engine;
     private final BizSimProperties props;
+    private final JourneyService journey;
     private ScheduledExecutorService retry;
 
-    public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props) {
+    public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey) {
         this.engine = engine;
         this.props = props;
+        this.journey = journey;
     }
 
     @Override
@@ -49,17 +51,34 @@ public class BizAutoStarter implements ApplicationRunner {
         retry.scheduleWithFixedDelay(() -> attempt(profile), 0, 60, TimeUnit.SECONDS);
     }
 
+    /**
+     * 通用引擎与门诊链路各自拉起，谁没起来就 60 秒后重试。
+     *
+     * <p>门诊链路以前不自动起，看板上「running=false」而通用引擎 tps 正常，
+     * 表现是「系统在跑但一天没建几个预约」——排班/挂号/接诊全在门诊链路里。
+     */
     private void attempt(SimProfile profile) {
-        if (engine.isRunning()) {
-            shutdown();
-            return;
+        boolean allOk = true;
+        if (!engine.isRunning()) {
+            try {
+                engine.start(profile);
+                log.info("业务仿真已自动启动：mode={} tps={} minutes={}", profile.mode(), profile.tps(), profile.minutes());
+            } catch (Exception e) {
+                allOk = false;
+                log.warn("业务仿真自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、cs-sim.password 是否配了）", e.getMessage());
+            }
         }
-        try {
-            engine.start(profile);
-            log.info("业务仿真已自动启动：mode={} tps={} minutes={}", profile.mode(), profile.tps(), profile.minutes());
+        if (props.getJourney().isAutoStart() && !journey.isRunning()) {
+            try {
+                journey.start("journey", Math.max(1, props.getJourney().getAutoConcurrency()), 0);
+                log.info("门诊链路已自动启动：concurrency={}", props.getJourney().getAutoConcurrency());
+            } catch (Exception e) {
+                allOk = false;
+                log.warn("门诊链路自动启动未成功：{}，60 秒后重试", e.getMessage());
+            }
+        }
+        if (allOk) {
             shutdown();
-        } catch (Exception e) {
-            log.warn("业务仿真自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、cs-sim.password 是否配了）", e.getMessage());
         }
     }
 

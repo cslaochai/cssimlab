@@ -140,6 +140,15 @@ public class BizSimProperties {
      * 门诊链路参数。号源不足时按这里的诊室与班次补排班，不依赖运维手工填变量池。
      */
     public static class Journey {
+        /**
+         * 门诊排班矩阵：一个科室 → 若干出诊单元（医生 × 诊室 × 号源）。
+         *
+         * <p>一个科室只有一个分诊护士账号、一个排班员账号的时代已经不够用：
+         * 分诊护士是 data_scope=3（本科室）角色，跨科室分诊会被拒；
+         * 医生叫号也只认本科室队列。所以「科室」必须是一等配置，而不是全局 dept-id 加一串医生。
+         */
+        private List<Dept> depts = new ArrayList<>();
+
         /** 当天要开诊的医生清单：一个科室多名医生，号源容量才够压测。为空时退回单医生配置。 */
         private List<Clinic> clinics = new ArrayList<>();
 
@@ -162,11 +171,32 @@ public class BizSimProperties {
         private int lowWaterSource = 10;
         /** 处方用药：必须是药房有库存的普通药品（避开抗菌药，那个要处方权）。 */
         private Long drugId = -1L;
+        /** 药名全称：药房库存查询只按药名过滤，没有按 drugId 查的口子，名字空着会查到别的药的批次。 */
+        private String drugName = "";
         /** 开检验/检查的默认项目，-1 表示不开。 */
         private Long laboratoryItemId = -1L;
         private Long inspectionItemId = -1L;
         /** 医生签名 PIN：仿真器建证书时自己设定，审方/结诊签名用。 */
         private String signPin = "246813";
+        /**
+         * CA 认证中心地址（必须带 context-path）。HIS 提交的签名证书申请只在 CA 管理端审批签发，
+         * CA 对外 API 不开放 approve/issue，所以仿真器要按真实账号登录 CA 把这一环走完。
+         */
+        private String caBaseUrl = "http://localhost:8092/ssl";
+        /**
+         * CA 审核员账号（APPROVER，格式「账号:口令」）。待审单由 CA 按积压最少自动分派给其中一人，
+         * 每人只能批派给自己的单，所以列全部审核员、逐个尝试认领。
+         */
+        private List<String> caApprovers = new ArrayList<>();
+        /** CA 操作员账号（OPERATOR，格式「账号:口令」）：对已批准的单执行签发。 */
+        private String caOperator = "";
+        /**
+         * 每张证书「审核+签发」的最小间隔（毫秒）。CA 每张单要推 HIS 两次，
+         * HIS 的回调限流是 30 次/分钟/IP，间隔小于 4 秒就会触发限流、证书回填不进来。
+         */
+        private long caIssueIntervalMs = 4500;
+        /** 是否自动过 CA 审批：关掉只提交申请，留在 CA 后台等人工批。 */
+        private boolean caAutoApprove = true;
         /**
          * 门诊量节奏：相邻两位患者的间隔（秒）。真实门诊一天几十个号，
          * 8:00-11:30 密集、下午稀疏，不是几十个并发刷进来的。
@@ -179,6 +209,33 @@ public class BizSimProperties {
         /** 药房备药：可用库存低于该值就补一批，补多少由 restockQuantity 决定。 */
         private int stockMin = 20;
         private int restockQuantity = 200;
+
+        /** 进程起来自动开启门诊链路（默认开）：排班、挂号、接诊不断档，不用上看板点。 */
+        private boolean autoStart = true;
+        /** 门诊链路并发：>1 走压测节奏（每位患者走完立刻接下一个），=1 按门诊来诊间隔排队。 */
+        private int autoConcurrency = 4;
+
+        /**
+         * 真实节奏开关。
+         *
+         * <p>打开后每条动线在各站点按「人工耗时」停一停：窗口排队、等叫号、医生问诊都要时间，
+         * 患者不是瞬移的。关掉就是压测档——一个人 2 秒走完全程，造出来的数据密度现实里不可能出现。
+         */
+        private boolean realistic = false;
+        /** 各站点停留秒数，键=站点，值=[最小, 最大]，按真实门诊耗时给。 */
+        private java.util.Map<String, java.util.List<Integer>> dwellSeconds = new java.util.LinkedHashMap<>();
+
+        public boolean isRealistic() { return realistic; }
+        public void setRealistic(boolean realistic) { this.realistic = realistic; }
+        public java.util.Map<String, java.util.List<Integer>> getDwellSeconds() { return dwellSeconds; }
+        public void setDwellSeconds(java.util.Map<String, java.util.List<Integer>> dwellSeconds) {
+            this.dwellSeconds = dwellSeconds;
+        }
+
+        public boolean isAutoStart() { return autoStart; }
+        public void setAutoStart(boolean autoStart) { this.autoStart = autoStart; }
+        public int getAutoConcurrency() { return autoConcurrency; }
+        public void setAutoConcurrency(int autoConcurrency) { this.autoConcurrency = autoConcurrency; }
         public List<Clinic> getClinics() { return clinics; }
         public void setClinics(List<Clinic> clinics) { this.clinics = clinics; }
 
@@ -326,6 +383,14 @@ public class BizSimProperties {
             this.drugId = drugId;
         }
 
+        public String getDrugName() {
+            return drugName;
+        }
+
+        public void setDrugName(String drugName) {
+            this.drugName = drugName;
+        }
+
         public Long getLaboratoryItemId() {
             return laboratoryItemId;
         }
@@ -335,12 +400,44 @@ public class BizSimProperties {
         }
 
         public String getSignPin() { return signPin; }
+
+        public String getCaBaseUrl() { return caBaseUrl; }
+
+        public void setCaBaseUrl(String caBaseUrl) { this.caBaseUrl = caBaseUrl; }
+
+        public List<String> getCaApprovers() { return caApprovers; }
+
+        public void setCaApprovers(List<String> caApprovers) { this.caApprovers = caApprovers; }
+
+        public String getCaOperator() { return caOperator; }
+
+        public void setCaOperator(String caOperator) { this.caOperator = caOperator; }
+
+        public long getCaIssueIntervalMs() { return caIssueIntervalMs; }
+
+        public void setCaIssueIntervalMs(long caIssueIntervalMs) { this.caIssueIntervalMs = caIssueIntervalMs; }
+
+        public boolean isCaAutoApprove() { return caAutoApprove; }
+
+        public void setCaAutoApprove(boolean caAutoApprove) { this.caAutoApprove = caAutoApprove; }
+
         public static class Clinic {
+            /** 所属科室；写在 depts[].clinics 下时可省略，继承科室。 */
+            private Long deptId;
+            private String deptName;
             private Long doctorId;
             private String doctorName;
+            /** 该医生的登录账号（口令与全局一致）：一个科室要能独立叫号，医生会话必须按科室各有一条。 */
+            private String username;
             private Long roomId;
             private String roomName;
             private Integer totalSource;
+            public Long getDeptId() { return deptId; }
+            public void setDeptId(Long deptId) { this.deptId = deptId; }
+            public String getDeptName() { return deptName; }
+            public void setDeptName(String deptName) { this.deptName = deptName; }
+            public String getUsername() { return username; }
+            public void setUsername(String username) { this.username = username; }
             public Long getDoctorId() { return doctorId; }
             public void setDoctorId(Long doctorId) { this.doctorId = doctorId; }
             public String getDoctorName() { return doctorName; }
@@ -352,6 +449,32 @@ public class BizSimProperties {
             public Integer getTotalSource() { return totalSource; }
             public void setTotalSource(Integer totalSource) { this.totalSource = totalSource; }
         }
+
+        /**
+         * 一个开诊科室：科室主数据 + 本科室分诊护士 + 出诊单元。
+         *
+         * <p>分诊护士（10020）与医生（10013）都是 data_scope=3，只能在本科室作业；
+         * 因此「科室一多」时，账号也必须按科室成组配置，不能用全院账号顶。
+         */
+        public static class Dept {
+            private Long id;
+            private String name;
+            /** 本科室门诊分诊护士的登录账号：签到与分诊要它。 */
+            private String triageUsername;
+            private List<Clinic> clinics = new ArrayList<>();
+
+            public Long getId() { return id; }
+            public void setId(Long id) { this.id = id; }
+            public String getName() { return name; }
+            public void setName(String name) { this.name = name; }
+            public String getTriageUsername() { return triageUsername; }
+            public void setTriageUsername(String triageUsername) { this.triageUsername = triageUsername; }
+            public List<Clinic> getClinics() { return clinics; }
+            public void setClinics(List<Clinic> clinics) { this.clinics = clinics; }
+        }
+
+        public List<Dept> getDepts() { return depts; }
+        public void setDepts(List<Dept> depts) { this.depts = depts; }
     public void setSignPin(String signPin) { this.signPin = signPin; }
 
         /** 轮换 PIN 时填上一版，用于把已改过的证书再改到新值；默认空。 */

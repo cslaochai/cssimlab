@@ -6,6 +6,9 @@ id: patient-create
 name: 患者建档（窗口建卡）
 weight: 30
 thinkMs: 800
+# 建卡是窗口岗的活：收费员（10015）有 patient:add。admin 没有这个权限，
+# 之前不给 postRole，引擎拿超管去打建档接口，全被 403 拒掉（还被记成 httpError，看着像连不上）。
+postRole: "10015"
 steps:
   - id: create
     method: POST
@@ -13,7 +16,7 @@ steps:
     body: |
       {"patientName":"${pName}","gender":${pGender},"birthDate":"${pBirth}","idCard":"${pId}",
        "phone":"${pPhone}","nation":"${pNation}","maritalStatus":${pMarital},
-       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2}
+       "occupation":"${pOccupation}","bloodType":"${pBlood}","address":"${pAddr}","cardType":2,"remark":"SIM 仿真造数"}
     save:
       newPatientId: $.data.id
       newPatientNo: $.data.patientNo

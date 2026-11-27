@@ -1,0 +1,267 @@
+server:
+  # 单进程：设备仿真 + 业务仿真在同一个 jar 里，看板也在这里
+  port: 18082
+
+spring:
+  application:
+    name: 仿真实验室 SimLab
+
+cs-platform:
+  # 设备接入层（虚拟机上的 EMQX）
+  broker: tcp://192.168.88.132:1883
+  topic-prefix: his/iot
+  client-id-prefix: his-simlab
+
+  # producer = 造数上报；consumer = 只订阅打印（HIS 视角）
+  role: producer
+
+  # 随机种子：0 = 每次不同；填正数可复现同一场"事故序列"
+  seed: 0
+
+  # 设备规模：改这里就能模拟一个病区/全院
+  coldchain-count: 6
+  infusion-count: 10
+  asset-count: 12
+
+  # 采样周期，真实设备各类不同
+  coldchain-interval-ms: 5000
+  infusion-interval-ms: 1000
+  asset-interval-ms: 15000
+
+  # 阈值
+  coldchain-max-temp: 8.0
+  coldchain-min-temp: 2.0
+  infusion-max-rate: 300
+
+  # 输液泵电池：放电 %/小时、充电 %/小时、低电告警阈值。
+  # 真实泵满电约跑 3 小时；演示换机时直接调 --cs-platform.infusion-battery-drain-per-hour=200
+  infusion-battery-drain-per-hour: 30
+  infusion-battery-charge-per-hour: 60
+  infusion-low-battery-pct: 20
+
+  # 物流机器人（送药 AGV）电池：行进 %/小时、每 kg 加价、待命 %/小时、回桩充电 %/小时。
+  # 演示口径"一天一充"：4%/h = 空载满跑 25 小时；0.083%/h = 待命一天掉 2%；75%/h = 1 小时回充到 95%。
+  # 载重每加 1kg 每小时多耗 0.08 个点：满载 12kg 约 5%/h，续航缩到 20 小时——重载略费电，不是翻倍。
+  # 想贴近真机（标称 8~10 小时）就把 drain 调到 10~12；想看"低电回桩"演得快就调到 30。
+  robot-battery-drain-per-hour: 4
+  robot-battery-load-factor-per-kg: 0.08
+  robot-battery-idle-drain-per-hour: 0.083
+  robot-battery-charge-per-hour: 75
+
+  # 事件强度倍数：1 = 真实节奏（几天才一次故障）；10 = 演示加速，一分钟能看到告警
+  event-scale: 1
+
+  # 罕见故障（压缩机故障、断电）加速倍数：真实几天一次，演示几分钟一次
+  fault-scale: 60
+
+  # 患者体征异常强度：造的是"数值异常"——血压升到 180/105、血氧掉到 86%、心率 140、体温 39℃，
+  # 报文结构始终完整、字段齐全、时间戳正常，与真实医院的设备上报一致。
+  # 单位是"每小时发生几次"，按采样周期换算成概率；改采样频率不改变异常发生频率。
+  monitor-vital-abnormal-per-hour: 0.6
+  bed-vital-abnormal-per-hour: 0.5
+
+  # 事件强度：按"每小时/每天发生几次"配，代码按采样周期换算成概率
+  coldchain-door-per-hour: 12
+  coldchain-compressor-fault-per-day: 0.5
+  infusion-occlusion-per-hour: 1.5
+  infusion-power-loss-per-day: 1.0
+  asset-move-per-hour: 0.3
+
+  # 扩展设备：键 = 主题里的 deviceType，value = 数量 + 采样周期。
+  # 想加场景就加一行，不用改代码；count 写 0 就是关掉该类设备。
+  extra-devices:
+    env:                      # 手术室/ICU 环境：温湿度、压差、层流、门
+      count: 4
+      interval-ms: 10000
+    gas:                      # 医用气体终端：O2 / 负压 / 压缩空气
+      count: 6
+      interval-ms: 10000
+    bed:                      # 智能床垫：在床、心率、呼吸、体动
+      count: 8
+      interval-ms: 5000
+    monitor:                  # 床旁监护仪：心率、血氧、无创血压、呼吸、体温
+      count: 6
+      interval-ms: 5000
+    dialysis:                 # 透析机：血流量、电导、跨膜压、治疗进度
+      count: 4
+      interval-ms: 5000
+    cabinet:                  # 智能药柜：柜门、取药明细、库存
+      count: 3
+      interval-ms: 10000
+    uv:                       # 空气消毒机：运行时长、灯管寿命、滤网、房间有人
+      count: 4
+      interval-ms: 30000
+    robot:                    # 送药机器人：任务、位置、电量、载重
+      count: 2
+      interval-ms: 3000
+
+logging:
+  level:
+    com.cs.simlab: info
+  pattern:
+    console: "%d{HH:mm:ss} %-5level [%thread] %logger{0} - %msg%n"
+
+# ───────────── 业务仿真（同一个进程里的第二套引擎） ─────────────
+cs-sim:
+  # HIS 地址必须带 context-path：HIS 是 8080 + /api
+  base-url: http://localhost:8080/api
+
+  # 登录账号：口令明文，启动时用 /auth/publicKey 的公钥加密后提交（后端拒收明文）
+  # 本环境所有仿真账号（accounts 里那批）口令统一固定为 123456（HIS sys_user 的初始口令），
+  # 且 HIS 侧「修改密码」入口已屏蔽，所以直接写死在配置里，不再依赖 HIS_SIM_PASSWORD 环境变量。
+  # 注意：留空会变成空口令，SM2 对 0 字节输入直接抛 input buffer too short，日志表现为「SM2 加密失败」。
+  username: admin
+  password: "123456"
+
+  # 要扮演的岗位（角色×科室）。留空 = 自动读 /auth/postList，把该账号全部生效岗位都建会话。
+  # 只有需要「同一医院不同角色各造各的数据」时才手工指定。
+  posts: []
+
+  # 变量池：键名 = 剧本里的 ${变量名}，引擎按池轮转取，保证每条资源被均匀使用。
+  # 以下值要从测试库取真实存在的 ID，留空则该步骤会被跳过（不会报错，但也不会有流量）：
+  #   patientId     患者主键（biz_patient.id），要求已建卡
+  #   scheduleId    门诊排班主键（biz_clinic_source.id）
+  #   slotId        时间片主键（排班时段号源）
+  #   slotTime      就诊时段，HH:mm
+  #   encounterId   已挂号的挂号ID（用于收费链路）
+  #   wardId        病区ID（护理排班单元）
+  #   nurseEmployeeId 护士员工ID
+  #   shiftId       班次ID
+  #   unitType      排班单元类型（1-病区 2-门诊科室）
+  pools:
+    patientId: []
+    scheduleId: []
+    slotId: []
+    slotTime: []
+    encounterId: []
+    wardId: []
+    nurseEmployeeId: []
+    shiftId: []
+    unitType: ["1"]
+
+  # 外部剧本目录。留空用 jar 内 scenarios/*.yaml；改成 ./config/scenarios 后改剧本不用重新打包
+  scenario-dir: ""
+
+  default-tps: 2
+  default-concurrency: 50
+  default-minutes: 10
+
+  # 门诊链路要跨五个岗位，一个账号走不完：各个角色一个账号，同一口令
+  accounts:
+    - role: admin
+      username: admin          # 补号/审核排班要管理员角色
+    - role: cashier
+      username: fengxuejing    # 财务科 收费员
+    - role: triage
+      username: xushuang       # 门诊部 前台导诊
+    - role: doctor
+      username: wangyong       # 心血管内科 医生（与 journey.doctor-id 同一个人）
+    - role: pharmacist
+      username: yangsufen      # 门诊西药房 药剂师
+    - role: doctor2
+      username: zengleimin     # 心血管内科 医生
+    - role: doctor3
+      username: mojixin        # 心血管内科 医生
+    - role: doctor4
+      username: zhengchenglei  # 心血管内科 医生
+    - role: respdoc
+      username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
+    - role: clinical
+      username: xuedonglu      # 临床药师（处方审核权限）
+    - role: itadmin
+      username: jianglinhao    # 信息科管理员（签名证书办理/吊销）
+    - role: lab
+      username: yaoyue         # 医学检验科 检验技师
+    - role: bloodbank
+      username: hexiuyuan      # 输血科 检验技师（配血/发血/血袋台账）
+    - role: medtech
+      username: mayujuan       # 病理科 医技人员（血库入库/发血权限目前只授了 10017）
+    - role: inspection
+      username: guyajuan       # 超声医学科 检查技师
+    - role: radiodoc
+      username: cenlinyue      # 放射科 诊断医师（书写检查报告）
+    - role: radioaudit
+      username: lizhizheng     # 放射科 诊断医师（审核报告）
+    - role: scheduler
+      username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
+    - role: outpatient
+      username: liudonglin     # 门诊办（审核发布排班）
+    - role: nurse
+      username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
+    - role: nurse2
+      username: kangqindan     # 心血管内科 护士（双人核对里的第二人，必须与第一人不同）
+    # 设备共享调配换机动线：病区护士申请 → 护士长审批 → 设备科发放
+    - role: assetnurse
+      username: denghui        # 心血管内科 护士（发起借用申请 asset:deviceRental:apply）
+    - role: headnurse
+      username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
+    - role: asset
+      username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
+    # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
+    # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
+    # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
+    # 顶出来的 403 会污染走查结论。
+
+  # 门诊链路：当天号源不足时按这里的科室/医生/诊室补排班，不再手工填变量池
+  journey:
+    dept-id: 19580005
+    dept-name: 心血管内科
+    doctor-id: 897001015
+    doctor-name: 施佳明
+    room-id: 8610000000000000008
+    room-name: 心血管内科一诊室
+    shift-id: 890000000000000003       # 全天门诊 08:00-17:00
+    total-source: 200
+    regist-fee: "5.00"
+    diagnosis-fee: "10.00"
+    low-water-source: 20
+    # 门诊量节奏：相邻两位患者间隔（秒），上午密、午后疏。仿真按真实门诊的来诊密度排队，
+    # 不是几十个并发一起刷。压测要另传 concurrency>1。
+    pace-min-seconds: 180
+    pace-max-seconds: 600
+    business-start: "08:00"
+    business-end: "17:00"
+    # 药房备药：可用库存低于 stock-min 就入库 restock-quantity 个
+    stock-min: 20
+    restock-quantity: 200
+    # 医生签名 PIN（不能是系统初始口令 123456，HIS 会拒签）
+    # 全岗位统一用这一个：医生结诊/审方、检验审核、放射报告签名都走它
+    sign-pin: "246813"
+    # 需要再换一次 PIN 时填上一版（如 246813），启动时按它把证书改到新值；平时留空
+    previous-sign-pin: ""
+    # 当天开诊的医生与诊室：多开几位，单日号源容量才够跑并发
+    clinics:
+      - doctor-id: 897001015
+        doctor-name: 施佳明
+        room-id: 8610000000000000008
+        room-name: 心血管内科一诊室
+        total-source: 100
+      - doctor-id: 897001016
+        doctor-name: 莫远航
+        room-id: 8610000000000000009
+        room-name: 心血管内科二诊室
+        total-source: 100
+      - doctor-id: 897001017
+        doctor-name: 曾洁
+        room-id: 8610000000000000010
+        room-name: 心血管内科三诊室
+        total-source: 100
+      - doctor-id: 897001018
+        doctor-name: 王升
+        room-id: 8610000000000000011
+        room-name: 心血管内科四诊室
+        total-source: 100
+    drug-id: 74                        # 维生素C片：药房有库存、非抗菌药（抗菌药要处方权）
+    laboratory-item-id: 1              # 血常规
+    inspection-item-id: 1              # 胸部正位片
+
+  # 进程起来就自动起业务流量，不用上页面点启动。
+  # HIS 没在线、或口令没配时启动会失败，后台每 60 秒重试一次，直到成功。
+  # loop = 几个死循环不停造人（每次之间停顿几百毫秒）；steady 走日内曲线；burst 是压测。
+  auto-start: true
+  auto-mode: loop
+  auto-concurrency: 4
+  auto-minutes: 0
+
+
+

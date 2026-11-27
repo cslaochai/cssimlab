@@ -1,0 +1,1924 @@
+[
+ {
+  "dept": {
+   "id": 19580003,
+   "dept_name": "呼吸内科",
+   "rooms": 4
+  },
+  "doctors": [
+   {
+    "user_name": "shenchunguo",
+    "real_name": "沈春国",
+    "employee_id": 897001001
+   },
+   {
+    "user_name": "chenyongchun",
+    "real_name": "陈永春",
+    "employee_id": 897001002
+   },
+   {
+    "user_name": "luoherui",
+    "real_name": "罗和锐",
+    "employee_id": 897001003
+   },
+   {
+    "user_name": "luchenfei",
+    "real_name": "卢晨飞",
+    "employee_id": 897001004
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000001,
+    "name": "呼吸内科一诊室"
+   },
+   {
+    "id": 8610000000000000002,
+    "name": "呼吸内科二诊室"
+   },
+   {
+    "id": 8610000000000000003,
+    "name": "呼吸内科三诊室"
+   },
+   {
+    "id": 8610000000000000004,
+    "name": "呼吸内科四诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "yangqinyun",
+   "real_name": "杨琴云",
+   "employee_id": 897001006
+  }
+ },
+ {
+  "dept": {
+   "id": 19580013,
+   "dept_name": "普通外科",
+   "rooms": 4
+  },
+  "doctors": [
+   {
+    "user_name": "xiaoweicai",
+    "real_name": "肖卫才",
+    "employee_id": 897001071
+   },
+   {
+    "user_name": "luoxiangyong",
+    "real_name": "罗向永",
+    "employee_id": 897001072
+   },
+   {
+    "user_name": "xiehetang",
+    "real_name": "谢和堂",
+    "employee_id": 897001073
+   },
+   {
+    "user_name": "xuyang",
+    "real_name": "徐阳",
+    "employee_id": 897001074
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000029,
+    "name": "普通外科一诊室"
+   },
+   {
+    "id": 8610000000000000030,
+    "name": "普通外科二诊室"
+   },
+   {
+    "id": 8610000000000000031,
+    "name": "普通外科三诊室"
+   },
+   {
+    "id": 8610000000000000032,
+    "name": "普通外科四诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "qinjingna",
+   "real_name": "秦静娜",
+   "employee_id": 897001076
+  }
+ },
+ {
+  "dept": {
+   "id": 19580022,
+   "dept_name": "妇科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "xuxiuyun",
+    "real_name": "许秀云",
+    "employee_id": 897001141
+   },
+   {
+    "user_name": "qinxingguo",
+    "real_name": "秦兴国",
+    "employee_id": 897001142
+   },
+   {
+    "user_name": "shangdanhong",
+    "real_name": "尚丹红",
+    "employee_id": 897001143
+   },
+   {
+    "user_name": "wangdeming",
+    "real_name": "王德铭",
+    "employee_id": 897001144
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000052,
+    "name": "妇科一诊室"
+   },
+   {
+    "id": 8610000000000000053,
+    "name": "妇科二诊室"
+   },
+   {
+    "id": 8610000000000000054,
+    "name": "妇科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "wangwenqing",
+   "real_name": "王文晴",
+   "employee_id": 897001146
+  }
+ },
+ {
+  "dept": {
+   "id": 19580026,
+   "dept_name": "小儿内科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "xiangyaoli",
+    "real_name": "向耀礼",
+    "employee_id": 897001170
+   },
+   {
+    "user_name": "qixiaqi",
+    "real_name": "齐霞琪",
+    "employee_id": 897001171
+   },
+   {
+    "user_name": "cenming",
+    "real_name": "岑铭",
+    "employee_id": 897001172
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000062,
+    "name": "小儿内科一诊室"
+   },
+   {
+    "id": 8610000000000000063,
+    "name": "小儿内科二诊室"
+   },
+   {
+    "id": 8610000000000000064,
+    "name": "小儿内科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "wenmengxia",
+   "real_name": "温梦霞",
+   "employee_id": 897001174
+  }
+ },
+ {
+  "dept": {
+   "id": 19580030,
+   "dept_name": "眼科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "guozhangfeng",
+    "real_name": "郭长峰",
+    "employee_id": 897001197
+   },
+   {
+    "user_name": "liangshuwen",
+    "real_name": "梁淑文",
+    "employee_id": 897001198
+   },
+   {
+    "user_name": "yuanlihua",
+    "real_name": "袁丽华",
+    "employee_id": 897001199
+   },
+   {
+    "user_name": "yuanjie",
+    "real_name": "袁杰",
+    "employee_id": 897001200
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000071,
+    "name": "眼科一诊室"
+   },
+   {
+    "id": 8610000000000000072,
+    "name": "眼科二诊室"
+   },
+   {
+    "id": 8610000000000000073,
+    "name": "眼科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "momeinan",
+   "real_name": "莫梅楠",
+   "employee_id": 897001202
+  }
+ },
+ {
+  "dept": {
+   "id": 19580053,
+   "dept_name": "中医内科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "xieshaojing",
+    "real_name": "谢少景",
+    "employee_id": 897001233
+   },
+   {
+    "user_name": "huminlan",
+    "real_name": "胡敏兰",
+    "employee_id": 897001234
+   },
+   {
+    "user_name": "pengminnan",
+    "real_name": "彭敏楠",
+    "employee_id": 897001235
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000093,
+    "name": "中医内科一诊室"
+   },
+   {
+    "id": 8610000000000000094,
+    "name": "中医内科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "mayayun",
+   "real_name": "马亚云",
+   "employee_id": 897001237
+  }
+ },
+ {
+  "dept": {
+   "id": 19580064,
+   "dept_name": "精神科门诊",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "shiaifen",
+    "real_name": "石爱芬",
+    "employee_id": 897001288
+   },
+   {
+    "user_name": "luxinrui",
+    "real_name": "卢鑫瑞",
+    "employee_id": 897001290
+   },
+   {
+    "user_name": "shangzhuo",
+    "real_name": "尚卓",
+    "employee_id": 897001291
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000103,
+    "name": "精神科门诊一诊室"
+   },
+   {
+    "id": 8610000000000000104,
+    "name": "精神科门诊二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "longzhen",
+   "real_name": "龙珍",
+   "employee_id": 897001293
+  }
+ },
+ {
+  "dept": {
+   "id": 19580004,
+   "dept_name": "消化内科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "wenyuhai",
+    "real_name": "温玉海",
+    "employee_id": 897001008
+   },
+   {
+    "user_name": "limingyi",
+    "real_name": "李铭毅",
+    "employee_id": 897001010
+   },
+   {
+    "user_name": "maguangping",
+    "real_name": "马光平",
+    "employee_id": 897001011
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000005,
+    "name": "消化内科一诊室"
+   },
+   {
+    "id": 8610000000000000006,
+    "name": "消化内科二诊室"
+   },
+   {
+    "id": 8610000000000000007,
+    "name": "消化内科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "jiangjingjing",
+   "real_name": "江静晶",
+   "employee_id": 897001013
+  }
+ },
+ {
+  "dept": {
+   "id": 19580014,
+   "dept_name": "骨科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "dujinrong",
+    "real_name": "杜金荣",
+    "employee_id": 897001078
+   },
+   {
+    "user_name": "xuruiming",
+    "real_name": "许睿铭",
+    "employee_id": 897001079
+   },
+   {
+    "user_name": "yelixiang",
+    "real_name": "叶立祥",
+    "employee_id": 897001080
+   },
+   {
+    "user_name": "liuqingchao",
+    "real_name": "刘清超",
+    "employee_id": 897001081
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000033,
+    "name": "骨科一诊室"
+   },
+   {
+    "id": 8610000000000000034,
+    "name": "骨科二诊室"
+   },
+   {
+    "id": 8610000000000000035,
+    "name": "骨科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "dongjingjuan",
+   "real_name": "董静娟",
+   "employee_id": 897001083
+  }
+ },
+ {
+  "dept": {
+   "id": 19580023,
+   "dept_name": "产科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "hulishan",
+    "real_name": "胡立山",
+    "employee_id": 897001148
+   },
+   {
+    "user_name": "luchunhua",
+    "real_name": "卢春华",
+    "employee_id": 897001149
+   },
+   {
+    "user_name": "yuyaoshan",
+    "real_name": "于耀山",
+    "employee_id": 897001150
+   },
+   {
+    "user_name": "huanglinyan",
+    "real_name": "黄琳艳",
+    "employee_id": 897001151
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000055,
+    "name": "产科一诊室"
+   },
+   {
+    "id": 8610000000000000056,
+    "name": "产科二诊室"
+   },
+   {
+    "id": 8610000000000000057,
+    "name": "产科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "zengjingting",
+   "real_name": "曾晶婷",
+   "employee_id": 897001153
+  }
+ },
+ {
+  "dept": {
+   "id": 19580027,
+   "dept_name": "小儿外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "qianyunyuan",
+    "real_name": "钱云元",
+    "employee_id": 897001176
+   },
+   {
+    "user_name": "songaijuan",
+    "real_name": "宋爱娟",
+    "employee_id": 897001177
+   },
+   {
+    "user_name": "hanguangjie",
+    "real_name": "韩光杰",
+    "employee_id": 897001178
+   },
+   {
+    "user_name": "jiangxiuwei",
+    "real_name": "江秀薇",
+    "employee_id": 897001179
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000065,
+    "name": "小儿外科一诊室"
+   },
+   {
+    "id": 8610000000000000066,
+    "name": "小儿外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "qiuxiaorong",
+   "real_name": "邱晓蓉",
+   "employee_id": 897001181
+  }
+ },
+ {
+  "dept": {
+   "id": 19580031,
+   "dept_name": "耳鼻喉科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "chenqiuxin",
+    "real_name": "陈秋信",
+    "employee_id": 897001204
+   },
+   {
+    "user_name": "songpingqi",
+    "real_name": "宋萍琪",
+    "employee_id": 897001205
+   },
+   {
+    "user_name": "shiqianqi",
+    "real_name": "施倩琪",
+    "employee_id": 897001206
+   },
+   {
+    "user_name": "maofeng",
+    "real_name": "毛锋",
+    "employee_id": 897001207
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000074,
+    "name": "耳鼻喉科一诊室"
+   },
+   {
+    "id": 8610000000000000075,
+    "name": "耳鼻喉科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "yangfangyuan",
+   "real_name": "杨芳媛",
+   "employee_id": 897001210
+  }
+ },
+ {
+  "dept": {
+   "id": 19580054,
+   "dept_name": "中医骨伤科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "zhengjinxue",
+    "real_name": "郑锦学",
+    "employee_id": 897001239
+   },
+   {
+    "user_name": "qiqiuzheng",
+    "real_name": "齐秋政",
+    "employee_id": 897001240
+   },
+   {
+    "user_name": "zhouyinghong",
+    "real_name": "周颖红",
+    "employee_id": 897001241
+   },
+   {
+    "user_name": "qiuguinan",
+    "real_name": "裘桂楠",
+    "employee_id": 897001242
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000095,
+    "name": "中医骨伤科一诊室"
+   },
+   {
+    "id": 8610000000000000096,
+    "name": "中医骨伤科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "ludanwei",
+   "real_name": "卢丹薇",
+   "employee_id": 897001244
+  }
+ },
+ {
+  "dept": {
+   "id": 19580065,
+   "dept_name": "临床心理科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "heyougui",
+    "real_name": "何有贵",
+    "employee_id": 897001295
+   },
+   {
+    "user_name": "zhouxiaohua",
+    "real_name": "周晓花",
+    "employee_id": 897001296
+   },
+   {
+    "user_name": "xuhaiyi",
+    "real_name": "徐海怡",
+    "employee_id": 897001297
+   },
+   {
+    "user_name": "chengju",
+    "real_name": "程菊",
+    "employee_id": 897001298
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000105,
+    "name": "临床心理科一诊室"
+   },
+   {
+    "id": 8610000000000000106,
+    "name": "临床心理科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "xiaxiaofeng",
+   "real_name": "夏晓锋",
+   "employee_id": 897001300
+  }
+ },
+ {
+  "dept": {
+   "id": 19580005,
+   "dept_name": "心血管内科",
+   "rooms": 4
+  },
+  "doctors": [
+   {
+    "user_name": "shizhiqing",
+    "real_name": "施志庆",
+    "employee_id": 897001015
+   },
+   {
+    "user_name": "mojixin",
+    "real_name": "莫吉信",
+    "employee_id": 897001016
+   },
+   {
+    "user_name": "zengleimin",
+    "real_name": "曾蕾敏",
+    "employee_id": 897001017
+   },
+   {
+    "user_name": "wangyong",
+    "real_name": "王勇",
+    "employee_id": 897001018
+   },
+   {
+    "user_name": "zhengchenglei",
+    "real_name": "郑晟磊",
+    "employee_id": 896800000000000013
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000008,
+    "name": "心血管内科一诊室"
+   },
+   {
+    "id": 8610000000000000009,
+    "name": "心血管内科二诊室"
+   },
+   {
+    "id": 8610000000000000010,
+    "name": "心血管内科三诊室"
+   },
+   {
+    "id": 8610000000000000011,
+    "name": "心血管内科四诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "kangqindan",
+   "real_name": "康琴丹",
+   "employee_id": 897001020
+  }
+ },
+ {
+  "dept": {
+   "id": 19580015,
+   "dept_name": "神经外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "xiejiancheng",
+    "real_name": "谢建成",
+    "employee_id": 897001085
+   },
+   {
+    "user_name": "tanmeixia",
+    "real_name": "谭美霞",
+    "employee_id": 897001086
+   },
+   {
+    "user_name": "songruiyi",
+    "real_name": "宋睿逸",
+    "employee_id": 897001087
+   },
+   {
+    "user_name": "lumingteng",
+    "real_name": "陆铭腾",
+    "employee_id": 897001088
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000036,
+    "name": "神经外科一诊室"
+   },
+   {
+    "id": 8610000000000000037,
+    "name": "神经外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "shenhuidan",
+   "real_name": "沈慧丹",
+   "employee_id": 897001090
+  }
+ },
+ {
+  "dept": {
+   "id": 19580024,
+   "dept_name": "生殖医学中心",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "longyaoyong",
+    "real_name": "龙耀永",
+    "employee_id": 897001155
+   },
+   {
+    "user_name": "sutongshan",
+    "real_name": "苏桐山",
+    "employee_id": 897001156
+   },
+   {
+    "user_name": "gaohezheng",
+    "real_name": "高和政",
+    "employee_id": 897001157
+   },
+   {
+    "user_name": "qianruiyi",
+    "real_name": "钱锐逸",
+    "employee_id": 897001158
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000058,
+    "name": "生殖医学中心一诊室"
+   },
+   {
+    "id": 8610000000000000059,
+    "name": "生殖医学中心二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "huangjienan",
+   "real_name": "黄洁楠",
+   "employee_id": 897001160
+  }
+ },
+ {
+  "dept": {
+   "id": 19580028,
+   "dept_name": "新生儿科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "fengjianfu",
+    "real_name": "冯建福",
+    "employee_id": 897001183
+   },
+   {
+    "user_name": "qinqiurong",
+    "real_name": "秦秋荣",
+    "employee_id": 897001184
+   },
+   {
+    "user_name": "dingdeyue",
+    "real_name": "丁德越",
+    "employee_id": 897001185
+   },
+   {
+    "user_name": "mafeng",
+    "real_name": "马峰",
+    "employee_id": 897001186
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000067,
+    "name": "新生儿科一诊室"
+   },
+   {
+    "id": 8610000000000000068,
+    "name": "新生儿科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "wanyurong",
+   "real_name": "万雨蓉",
+   "employee_id": 897001188
+  }
+ },
+ {
+  "dept": {
+   "id": 19580032,
+   "dept_name": "口腔科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "qiuzhisheng",
+    "real_name": "邱治生",
+    "employee_id": 897001211
+   },
+   {
+    "user_name": "xuxiuping",
+    "real_name": "徐秀萍",
+    "employee_id": 897001212
+   },
+   {
+    "user_name": "lianghongcai",
+    "real_name": "梁弘才",
+    "employee_id": 897001213
+   },
+   {
+    "user_name": "xiangye",
+    "real_name": "向叶",
+    "employee_id": 897001214
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000076,
+    "name": "口腔科一诊室"
+   },
+   {
+    "id": 8610000000000000077,
+    "name": "口腔科二诊室"
+   },
+   {
+    "id": 8610000000000000078,
+    "name": "口腔科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "panyalan",
+   "real_name": "潘雅兰",
+   "employee_id": 897001216
+  }
+ },
+ {
+  "dept": {
+   "id": 19580055,
+   "dept_name": "针灸推拿科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "yelanping",
+    "real_name": "叶兰萍",
+    "employee_id": 897001246
+   },
+   {
+    "user_name": "mohaizhen",
+    "real_name": "莫海珍",
+    "employee_id": 897001247
+   },
+   {
+    "user_name": "chenjiacheng",
+    "real_name": "陈嘉澄",
+    "employee_id": 897001248
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000097,
+    "name": "针灸推拿科一诊室"
+   },
+   {
+    "id": 8610000000000000098,
+    "name": "针灸推拿科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "suzhi",
+   "real_name": "苏芷",
+   "employee_id": 897001251
+  }
+ },
+ {
+  "dept": {
+   "id": 19580066,
+   "dept_name": "睡眠医学中心",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "tanlanhua",
+    "real_name": "谭兰花",
+    "employee_id": 897001302
+   },
+   {
+    "user_name": "sunzhangde",
+    "real_name": "孙长德",
+    "employee_id": 897001303
+   },
+   {
+    "user_name": "yaoqingan",
+    "real_name": "姚清安",
+    "employee_id": 897001304
+   },
+   {
+    "user_name": "xuwenyu",
+    "real_name": "徐文宇",
+    "employee_id": 897001305
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000107,
+    "name": "睡眠医学中心一诊室"
+   },
+   {
+    "id": 8610000000000000108,
+    "name": "睡眠医学中心二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "dongyuanni",
+   "real_name": "董媛妮",
+   "employee_id": 897001307
+  }
+ },
+ {
+  "dept": {
+   "id": 19580070,
+   "dept_name": "肝病科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "yuxingfeng",
+    "real_name": "余兴峰",
+    "employee_id": 897001309
+   },
+   {
+    "user_name": "zhucaijuan",
+    "real_name": "朱彩娟",
+    "employee_id": 897001310
+   },
+   {
+    "user_name": "hemingyan",
+    "real_name": "何铭岩",
+    "employee_id": 897001311
+   },
+   {
+    "user_name": "liangyingxue",
+    "real_name": "梁颖雪",
+    "employee_id": 897001312
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000113,
+    "name": "肝病科一诊室"
+   },
+   {
+    "id": 8610000000000000114,
+    "name": "肝病科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "maqianqin",
+   "real_name": "马倩琴",
+   "employee_id": 897001314
+  }
+ },
+ {
+  "dept": {
+   "id": 19580006,
+   "dept_name": "神经内科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "nijintang",
+    "real_name": "倪金堂",
+    "employee_id": 897001022
+   },
+   {
+    "user_name": "kanghongyuan",
+    "real_name": "康宏元",
+    "employee_id": 897001023
+   },
+   {
+    "user_name": "chenhongyuan",
+    "real_name": "陈弘元",
+    "employee_id": 897001024
+   },
+   {
+    "user_name": "fanfu",
+    "real_name": "范福",
+    "employee_id": 897001025
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000012,
+    "name": "神经内科一诊室"
+   },
+   {
+    "id": 8610000000000000013,
+    "name": "神经内科二诊室"
+   },
+   {
+    "id": 8610000000000000014,
+    "name": "神经内科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "jinyingwei",
+   "real_name": "金颖薇",
+   "employee_id": 897001027
+  }
+ },
+ {
+  "dept": {
+   "id": 19580016,
+   "dept_name": "心胸外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "liaoyucheng",
+    "real_name": "廖玉成",
+    "employee_id": 897001092
+   },
+   {
+    "user_name": "caifengyun",
+    "real_name": "蔡凤云",
+    "employee_id": 897001093
+   },
+   {
+    "user_name": "mengxinzheng",
+    "real_name": "孟鑫政",
+    "employee_id": 897001094
+   },
+   {
+    "user_name": "jiangli",
+    "real_name": "江莉",
+    "employee_id": 897001095
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000038,
+    "name": "心胸外科一诊室"
+   },
+   {
+    "id": 8610000000000000039,
+    "name": "心胸外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "xuruiyang",
+   "real_name": "许睿阳",
+   "employee_id": 897001097
+  }
+ },
+ {
+  "dept": {
+   "id": 19580033,
+   "dept_name": "皮肤科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "renweizheng",
+    "real_name": "任卫政",
+    "employee_id": 897001218
+   },
+   {
+    "user_name": "kangqiumei",
+    "real_name": "康秋梅",
+    "employee_id": 897001219
+   },
+   {
+    "user_name": "caolangkang",
+    "real_name": "曹朗康",
+    "employee_id": 897001220
+   },
+   {
+    "user_name": "guyuling",
+    "real_name": "顾玉玲",
+    "employee_id": 897001221
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000079,
+    "name": "皮肤科一诊室"
+   },
+   {
+    "id": 8610000000000000080,
+    "name": "皮肤科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "shiyun",
+   "real_name": "石云",
+   "employee_id": 897001223
+  }
+ },
+ {
+  "dept": {
+   "id": 19580056,
+   "dept_name": "中医妇科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "kangdingming",
+    "real_name": "康定明",
+    "employee_id": 897001253
+   },
+   {
+    "user_name": "pengqiufen",
+    "real_name": "彭秋芬",
+    "employee_id": 897001254
+   },
+   {
+    "user_name": "wenmingchao",
+    "real_name": "温铭超",
+    "employee_id": 897001255
+   },
+   {
+    "user_name": "yuxuan",
+    "real_name": "余萱",
+    "employee_id": 897001256
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000099,
+    "name": "中医妇科一诊室"
+   },
+   {
+    "id": 8610000000000000100,
+    "name": "中医妇科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "rongdanqing",
+   "real_name": "容丹晴",
+   "employee_id": 897001258
+  }
+ },
+ {
+  "dept": {
+   "id": 19580089,
+   "dept_name": "产前诊断中心",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "kangqiuyuan",
+    "real_name": "康秋元",
+    "employee_id": 897001162
+   },
+   {
+    "user_name": "fanaiping",
+    "real_name": "范爱萍",
+    "employee_id": 897001163
+   },
+   {
+    "user_name": "xiaoyaxue",
+    "real_name": "肖亚雪",
+    "employee_id": 897001164
+   },
+   {
+    "user_name": "tangchuyang",
+    "real_name": "唐楚阳",
+    "employee_id": 897001165
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000060,
+    "name": "产前诊断中心一诊室"
+   },
+   {
+    "id": 8610000000000000061,
+    "name": "产前诊断中心二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "yinderan",
+   "real_name": "尹德然",
+   "employee_id": 897001167
+  }
+ },
+ {
+  "dept": {
+   "id": 19580090,
+   "dept_name": "儿童保健科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "huangjianping",
+    "real_name": "黄建平",
+    "employee_id": 897001190
+   },
+   {
+    "user_name": "suguihua",
+    "real_name": "苏贵华",
+    "employee_id": 897001191
+   },
+   {
+    "user_name": "longweiyi",
+    "real_name": "龙薇怡",
+    "employee_id": 897001192
+   },
+   {
+    "user_name": "chengjunkun",
+    "real_name": "程骏坤",
+    "employee_id": 897001193
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000069,
+    "name": "儿童保健科一诊室"
+   },
+   {
+    "id": 8610000000000000070,
+    "name": "儿童保健科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "cuixiaolin",
+   "real_name": "崔晓琳",
+   "employee_id": 897001195
+  }
+ },
+ {
+  "dept": {
+   "id": 19580007,
+   "dept_name": "内分泌科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "yangzhangxiang",
+    "real_name": "杨长祥",
+    "employee_id": 897001029
+   },
+   {
+    "user_name": "xiaojinping",
+    "real_name": "肖金萍",
+    "employee_id": 897001030
+   },
+   {
+    "user_name": "tianmeidan",
+    "real_name": "田美丹",
+    "employee_id": 897001031
+   },
+   {
+    "user_name": "yandeheng",
+    "real_name": "严德恒",
+    "employee_id": 897001032
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000015,
+    "name": "内分泌科一诊室"
+   },
+   {
+    "id": 8610000000000000016,
+    "name": "内分泌科二诊室"
+   },
+   {
+    "id": 8610000000000000017,
+    "name": "内分泌科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "luojingyu",
+   "real_name": "罗晶玉",
+   "employee_id": 897001034
+  }
+ },
+ {
+  "dept": {
+   "id": 19580017,
+   "dept_name": "泌尿外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "xiaochunzhi",
+    "real_name": "肖春芝",
+    "employee_id": 897001099
+   },
+   {
+    "user_name": "weilingjuan",
+    "real_name": "魏玲娟",
+    "employee_id": 897001100
+   },
+   {
+    "user_name": "majianbin",
+    "real_name": "马建斌",
+    "employee_id": 897001101
+   },
+   {
+    "user_name": "wuyuxue",
+    "real_name": "吴雨雪",
+    "employee_id": 897001102
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000040,
+    "name": "泌尿外科一诊室"
+   },
+   {
+    "id": 8610000000000000041,
+    "name": "泌尿外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "yangminni",
+   "real_name": "杨敏妮",
+   "employee_id": 897001104
+  }
+ },
+ {
+  "dept": {
+   "id": 19580057,
+   "dept_name": "中医儿科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "qianzhanghai",
+    "real_name": "钱长海",
+    "employee_id": 897001260
+   },
+   {
+    "user_name": "dengsuping",
+    "real_name": "邓素萍",
+    "employee_id": 897001261
+   },
+   {
+    "user_name": "yannamei",
+    "real_name": "严娜梅",
+    "employee_id": 897001262
+   },
+   {
+    "user_name": "moruichao",
+    "real_name": "莫睿超",
+    "employee_id": 897001263
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000101,
+    "name": "中医儿科一诊室"
+   },
+   {
+    "id": 8610000000000000102,
+    "name": "中医儿科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "wangyanna",
+   "real_name": "王燕娜",
+   "employee_id": 897001265
+  }
+ },
+ {
+  "dept": {
+   "id": 19580091,
+   "dept_name": "医疗美容科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "lvfutang",
+    "real_name": "吕福堂",
+    "employee_id": 897001225
+   },
+   {
+    "user_name": "duhongjuan",
+    "real_name": "杜红娟",
+    "employee_id": 897001226
+   },
+   {
+    "user_name": "pengxinlei",
+    "real_name": "彭鑫磊",
+    "employee_id": 897001227
+   },
+   {
+    "user_name": "tianxiaoming",
+    "real_name": "田晓铭",
+    "employee_id": 897001228
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000081,
+    "name": "医疗美容科一诊室"
+   },
+   {
+    "id": 8610000000000000082,
+    "name": "医疗美容科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "guoyingyan",
+   "real_name": "郭颖艳",
+   "employee_id": 897001230
+  }
+ },
+ {
+  "dept": {
+   "id": 19580008,
+   "dept_name": "肾内科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "guojinsheng",
+    "real_name": "郭锦生",
+    "employee_id": 897001036
+   },
+   {
+    "user_name": "xujingni",
+    "real_name": "许晶妮",
+    "employee_id": 897001037
+   },
+   {
+    "user_name": "ronghaiyuan",
+    "real_name": "容海远",
+    "employee_id": 897001038
+   },
+   {
+    "user_name": "maodanxue",
+    "real_name": "毛丹雪",
+    "employee_id": 897001039
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000018,
+    "name": "肾内科一诊室"
+   },
+   {
+    "id": 8610000000000000019,
+    "name": "肾内科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "shenxiaomei",
+   "real_name": "沈晓梅",
+   "employee_id": 897001041
+  }
+ },
+ {
+  "dept": {
+   "id": 19580018,
+   "dept_name": "烧伤整形外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "luodeyong",
+    "real_name": "罗德永",
+    "employee_id": 897001106
+   },
+   {
+    "user_name": "lideping",
+    "real_name": "李德平",
+    "employee_id": 897001107
+   },
+   {
+    "user_name": "guomengying",
+    "real_name": "郭梦颖",
+    "employee_id": 897001108
+   },
+   {
+    "user_name": "songkaihong",
+    "real_name": "宋凯弘",
+    "employee_id": 897001109
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000042,
+    "name": "烧伤整形外科一诊室"
+   },
+   {
+    "id": 8610000000000000043,
+    "name": "烧伤整形外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "pengjun",
+   "real_name": "彭军",
+   "employee_id": 897001111
+  }
+ },
+ {
+  "dept": {
+   "id": 19580009,
+   "dept_name": "血液内科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "lvlibang",
+    "real_name": "吕立邦",
+    "employee_id": 897001043
+   },
+   {
+    "user_name": "cuijuxiang",
+    "real_name": "崔菊香",
+    "employee_id": 897001044
+   },
+   {
+    "user_name": "yinliqi",
+    "real_name": "尹丽琪",
+    "employee_id": 897001045
+   },
+   {
+    "user_name": "suyuan",
+    "real_name": "苏媛",
+    "employee_id": 897001046
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000020,
+    "name": "血液内科一诊室"
+   },
+   {
+    "id": 8610000000000000021,
+    "name": "血液内科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "dongpingyu",
+   "real_name": "董萍玉",
+   "employee_id": 897001048
+  }
+ },
+ {
+  "dept": {
+   "id": 19580019,
+   "dept_name": "血管外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "yanjibang",
+    "real_name": "严吉邦",
+    "employee_id": 897001113
+   },
+   {
+    "user_name": "xiejili",
+    "real_name": "谢吉礼",
+    "employee_id": 897001114
+   },
+   {
+    "user_name": "dingdonglan",
+    "real_name": "丁冬兰",
+    "employee_id": 897001115
+   },
+   {
+    "user_name": "zhaoting",
+    "real_name": "赵婷",
+    "employee_id": 897001116
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000044,
+    "name": "血管外科一诊室"
+   },
+   {
+    "id": 8610000000000000045,
+    "name": "血管外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "humingwen",
+   "real_name": "胡铭文",
+   "employee_id": 897001118
+  }
+ },
+ {
+  "dept": {
+   "id": 19580010,
+   "dept_name": "风湿免疫科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "hurongbang",
+    "real_name": "胡荣邦",
+    "employee_id": 897001050
+   },
+   {
+    "user_name": "rongdongzhi",
+    "real_name": "容冬芝",
+    "employee_id": 897001051
+   },
+   {
+    "user_name": "linlingnan",
+    "real_name": "林玲楠",
+    "employee_id": 897001052
+   },
+   {
+    "user_name": "lusong",
+    "real_name": "卢松",
+    "employee_id": 897001053
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000022,
+    "name": "风湿免疫科一诊室"
+   },
+   {
+    "id": 8610000000000000023,
+    "name": "风湿免疫科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "moleini",
+   "real_name": "莫蕾妮",
+   "employee_id": 897001055
+  }
+ },
+ {
+  "dept": {
+   "id": 19580020,
+   "dept_name": "肝胆外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "xubaoxin",
+    "real_name": "徐宝信",
+    "employee_id": 897001120
+   },
+   {
+    "user_name": "qianfude",
+    "real_name": "钱福德",
+    "employee_id": 897001121
+   },
+   {
+    "user_name": "xiangguoli",
+    "real_name": "向国礼",
+    "employee_id": 897001122
+   },
+   {
+    "user_name": "linnian",
+    "real_name": "林念",
+    "employee_id": 897001123
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000046,
+    "name": "肝胆外科一诊室"
+   },
+   {
+    "id": 8610000000000000047,
+    "name": "肝胆外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "hemengyi",
+   "real_name": "贺梦怡",
+   "employee_id": 897001125
+  }
+ },
+ {
+  "dept": {
+   "id": 19580011,
+   "dept_name": "老年病科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "qianguisheng",
+    "real_name": "钱贵生",
+    "employee_id": 897001057
+   },
+   {
+    "user_name": "zhengxiaozhen",
+    "real_name": "郑晓珍",
+    "employee_id": 897001058
+   },
+   {
+    "user_name": "huangmingfei",
+    "real_name": "黄铭飞",
+    "employee_id": 897001059
+   },
+   {
+    "user_name": "haoyingqian",
+    "real_name": "郝颖倩",
+    "employee_id": 897001060
+   },
+   {
+    "user_name": "sunzhifeng",
+    "real_name": "孙治峰",
+    "employee_id": 897001064
+   },
+   {
+    "user_name": "zhengcaihua",
+    "real_name": "郑彩华",
+    "employee_id": 897001232
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000024,
+    "name": "老年病科一诊室"
+   },
+   {
+    "id": 8610000000000000025,
+    "name": "老年病科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "yuyanting",
+   "real_name": "于燕婷",
+   "employee_id": 897001062
+  }
+ },
+ {
+  "dept": {
+   "id": 19580087,
+   "dept_name": "甲乳外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "cuijinjun",
+    "real_name": "崔锦军",
+    "employee_id": 897001127
+   },
+   {
+    "user_name": "maobaogui",
+    "real_name": "毛宝贵",
+    "employee_id": 897001128
+   },
+   {
+    "user_name": "zhujian",
+    "real_name": "朱健",
+    "employee_id": 897001130
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000048,
+    "name": "甲乳外科一诊室"
+   },
+   {
+    "id": 8610000000000000049,
+    "name": "甲乳外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "dengyingqi",
+   "real_name": "邓颖琪",
+   "employee_id": 897001132
+  }
+ },
+ {
+  "dept": {
+   "id": 19580086,
+   "dept_name": "全科医学科",
+   "rooms": 3
+  },
+  "doctors": [
+   {
+    "user_name": "fengyurong",
+    "real_name": "冯玉荣",
+    "employee_id": 897001065
+   },
+   {
+    "user_name": "linyuanqing",
+    "real_name": "林媛晴",
+    "employee_id": 897001066
+   },
+   {
+    "user_name": "menglei",
+    "real_name": "孟磊",
+    "employee_id": 897001067
+   },
+   {
+    "user_name": "renhaoning",
+    "real_name": "任皓宁",
+    "employee_id": 2098255864065458177
+   },
+   {
+    "user_name": "yishengjia",
+    "real_name": "医生甲",
+    "employee_id": 8900000000000040001
+   },
+   {
+    "user_name": "yishengyi",
+    "real_name": "医生乙",
+    "employee_id": 8900000000000040002
+   },
+   {
+    "user_name": "yishengbing",
+    "real_name": "医生丙",
+    "employee_id": 8900000000000040003
+   },
+   {
+    "user_name": "yishengding",
+    "real_name": "医生丁",
+    "employee_id": 8900000000000040004
+   },
+   {
+    "user_name": "yishengwu",
+    "real_name": "医生戊",
+    "employee_id": 8900000000000040005
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000026,
+    "name": "全科医学科一诊室"
+   },
+   {
+    "id": 8610000000000000027,
+    "name": "全科医学科二诊室"
+   },
+   {
+    "id": 8610000000000000028,
+    "name": "全科医学科三诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "hehongying",
+   "real_name": "贺红颖",
+   "employee_id": 897001069
+  }
+ },
+ {
+  "dept": {
+   "id": 19580088,
+   "dept_name": "肛肠外科",
+   "rooms": 2
+  },
+  "doctors": [
+   {
+    "user_name": "yuzhiming",
+    "real_name": "于志明",
+    "employee_id": 897001134
+   },
+   {
+    "user_name": "cenyujun",
+    "real_name": "岑玉军",
+    "employee_id": 897001135
+   },
+   {
+    "user_name": "qiuhuijing",
+    "real_name": "裘慧静",
+    "employee_id": 897001136
+   },
+   {
+    "user_name": "caoping",
+    "real_name": "曹萍",
+    "employee_id": 897001137
+   }
+  ],
+  "rooms": [
+   {
+    "id": 8610000000000000050,
+    "name": "肛肠外科一诊室"
+   },
+   {
+    "id": 8610000000000000051,
+    "name": "肛肠外科二诊室"
+   }
+  ],
+  "nurse": {
+   "user_name": "duyuxia",
+   "real_name": "杜玉霞",
+   "employee_id": 897001139
+  }
+ }
+]

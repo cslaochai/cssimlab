@@ -1,12 +1,15 @@
 package com.cs.simlab.device.device;
 
 import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.device.VitalWaveformSim.Rhythm;
+import com.cs.simlab.device.device.VitalWaveformSim.RespPattern;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.eclipse.paho.client.mqttv3.MqttException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 床旁监护仪：心率、血氧饱和度、无创血压、呼吸率、体温。
@@ -22,20 +25,29 @@ public class PatientMonitor extends DeviceRuntime {
 
     /** 病理状态：一种异常对应一组目标读数。患者同一时刻只处于一种状态。 */
     private enum Condition {
-        HYPERTENSION("血压显著升高", 2),
-        HYPOTENSION("血压偏低，休克风险", 3),
-        TACHYCARDIA("心动过速", 2),
-        LOW_SPO2("低氧血症", 2),
-        APNEA("呼吸暂停", 3),
-        CARDIAC_ARREST("心脏停搏", 3),
-        FEVER("体温升高", 2);
+        HYPERTENSION("血压升高", 2, Rhythm.SINUS, RespPattern.NORMAL),
+        HYPOTENSION("血压偏低，休克风险", 3, Rhythm.SINUS, RespPattern.NORMAL),
+        TACHYCARDIA("窦性心动过速", 2, Rhythm.SINUS, RespPattern.NORMAL),
+        LOW_SPO2("低氧血症", 2, Rhythm.SINUS, RespPattern.NORMAL),
+        APNEA("呼吸暂停", 3, Rhythm.SINUS, RespPattern.APNEA),
+        CARDIAC_ARREST("心脏停搏", 3, Rhythm.ASYSTOLE, RespPattern.APNEA),
+        FEVER("体温升高", 2, Rhythm.SINUS, RespPattern.NORMAL),
+        AFIB("心房颤动", 2, Rhythm.AFIB, RespPattern.NORMAL),
+        BRADYCARDIA("窦性心动过缓", 2, Rhythm.BRADYCARDIA, RespPattern.NORMAL),
+        PVC("室性早搏", 2, Rhythm.PVC, RespPattern.NORMAL),
+        TACHYPNEA("呼吸急促", 1, Rhythm.SINUS, RespPattern.TACHYPNEA),
+        VFIB("心室颤动", 3, Rhythm.VFIB, RespPattern.APNEA);
 
         private final String label;
         private final int level;
+        private final Rhythm rhythm;
+        private final RespPattern respPattern;
 
-        Condition(String label, int level) {
+        Condition(String label, int level, Rhythm rhythm, RespPattern respPattern) {
             this.label = label;
             this.level = level;
+            this.rhythm = rhythm;
+            this.respPattern = respPattern;
         }
 
         public String label() {
@@ -44,6 +56,14 @@ public class PatientMonitor extends DeviceRuntime {
 
         public int level() {
             return level;
+        }
+
+        public Rhythm rhythm() {
+            return rhythm;
+        }
+
+        public RespPattern respPattern() {
+            return respPattern;
         }
     }
 
@@ -73,6 +93,15 @@ public class PatientMonitor extends DeviceRuntime {
     private Condition condition;
     private long conditionUntil;
 
+    /** 当前心律 / 呼吸模式：驱动波形形态，也随数值遥测上报判读标签。 */
+    private Rhythm rhythm = Rhythm.SINUS;
+    private RespPattern respPattern = RespPattern.NORMAL;
+
+    /** 波形仿真器：ECG / RESP / PLETH 连续曲线，独立于 5 秒一次的数值遥测。 */
+    private final VitalWaveformSim wave;
+    private final boolean waveEnabled;
+    private final long waveIntervalMs;
+
     /** 报警挂起：异常态结束后指标仍偏高，报警要一直挂着，回落到正常区间才撤。 */
     private boolean alarming;
     private String alarmCode;
@@ -85,6 +114,9 @@ public class PatientMonitor extends DeviceRuntime {
         this.ward = ward;
         this.patientNo = patientNo;
         this.abnormalProb = probPerTick(props.getMonitorVitalAbnormalPerHour(), false, props.getEventScale());
+        this.waveEnabled = props.isMonitorWaveEnabled();
+        this.waveIntervalMs = props.getMonitorWaveIntervalMs();
+        this.wave = new VitalWaveformSim(props.getSeed(), id);
 
         // 每个患者的基础体征略有差异，不是一堆 72/97/120 的样板病人
         this.heartRate = 68 + rnd.nextDouble(0, 20);
@@ -94,6 +126,12 @@ public class PatientMonitor extends DeviceRuntime {
         this.respRate = 15 + rnd.nextDouble(0, 3);
         this.tempC = 36.4 + rnd.nextDouble(0, 0.5);
         resetTargets();
+
+        // 波形走独立高频任务：数值遥测仍是 5 秒一拍，曲线按 waveIntervalMs 成批推 /wave 主题。
+        // 设备未连上时 publish 内部静默跳过，不会把任务搞挂。
+        if (waveEnabled) {
+            scheduler.scheduleAtFixedRate(this::emitWave, 800, waveIntervalMs, TimeUnit.MILLISECONDS);
+        }
     }
 
     @Override
@@ -114,15 +152,18 @@ public class PatientMonitor extends DeviceRuntime {
         if (condition != null && now > conditionUntil) {
             condition = null;
             resetTargets();
+            rhythm = Rhythm.SINUS;
+            respPattern = RespPattern.NORMAL;
         }
         // 平稳期才有机会发生下一次异常
         if (condition == null && chance(abnormalProb)) {
             startCondition(now);
         }
 
-        // 心脏停搏是"读数真的归零"：没有电活动就没有心率，没有灌注就测不出血压和血氧。
+        // 心脏停搏 / 室颤是"读数真的归零"：没有有效搏出就没有心率，没有灌注就测不出血压和血氧。
         // 这类 0 是合法读数，不是坏报文，照常发 MQTT，由 HIS 侧按临床规则判危急值。
-        if (condition == Condition.CARDIAC_ARREST) {
+        // 区别在波形：停搏是直线，室颤是杂乱颤动小波（由波形仿真器按心律模式出形）。
+        if (condition == Condition.CARDIAC_ARREST || condition == Condition.VFIB) {
             heartRate = 0;
             spo2 = 0;
             sbp = 0;
@@ -154,6 +195,9 @@ public class PatientMonitor extends DeviceRuntime {
 
         updateState(alarming ? "ALARM" : "RUNNING");
 
+        // 把当前读数与心律/呼吸模式交给波形仿真器；波形任务按自己的高频节奏取点。
+        wave.setVitals(heartRate, respRate, spo2, rhythm, respPattern);
+
         Map<String, Object> values = new LinkedHashMap<>();
         values.put("heartRate", (int) Math.round(heartRate));
         values.put("spo2", (int) Math.round(spo2));
@@ -161,6 +205,9 @@ public class PatientMonitor extends DeviceRuntime {
         values.put("dbp", (int) Math.round(dbp));
         values.put("respRate", (int) Math.round(respRate));
         values.put("tempC", round1(tempC));
+        values.put("rhythm", rhythm.name());
+        values.put("rhythmLabel", rhythm.label());
+        values.put("respPattern", respPattern.name());
 
         publishTelemetry(values, alarming ? alarmCode : null, alarming ? alarmLevel : null);
     }
@@ -170,17 +217,27 @@ public class PatientMonitor extends DeviceRuntime {
         condition = all[rnd.nextInt(all.length)];
         conditionUntil = now + rnd.nextLong(3 * 60_000, 10 * 60_000);
 
-        String detail;
+        rhythm = condition.rhythm();
+        respPattern = condition.respPattern();
+
+        String detail = "";
         switch (condition) {
             case HYPERTENSION -> {
                 targetHr = rnd.nextDouble(80, 100);
                 targetSpo2 = rnd.nextDouble(94, 97);
-                targetSbp = rnd.nextDouble(168, 195);
-                targetDbp = rnd.nextDouble(98, 115);
                 targetRr = rnd.nextDouble(17, 22);
                 targetTemp = rnd.nextDouble(36.4, 37.2);
-                detail = String.format("血压升至 %d/%d mmHg，超过 160/100 报警线",
-                        (int) targetSbp, (int) targetDbp);
+                // 高血压分级：约一半是 1 级（140~159/90~99），一半是 2~3 级（≥160/100）
+                if (chance(0.5)) {
+                    targetSbp = rnd.nextDouble(145, 159);
+                    targetDbp = rnd.nextDouble(92, 99);
+                    detail = String.format("1 级高血压 %d/%d mmHg", (int) targetSbp, (int) targetDbp);
+                } else {
+                    targetSbp = rnd.nextDouble(168, 195);
+                    targetDbp = rnd.nextDouble(98, 115);
+                    detail = String.format("2~3 级高血压 %d/%d mmHg，超过 160/100 报警线",
+                            (int) targetSbp, (int) targetDbp);
+                }
             }
             case HYPOTENSION -> {
                 targetHr = rnd.nextDouble(105, 128);   // 低血压的代偿性心动过速
@@ -199,7 +256,7 @@ public class PatientMonitor extends DeviceRuntime {
                 targetDbp = rnd.nextDouble(76, 92);
                 targetRr = rnd.nextDouble(18, 24);
                 targetTemp = rnd.nextDouble(36.5, 37.3);
-                detail = String.format("心率升至 %d 次/分，持续超过 120", (int) targetHr);
+                detail = String.format("窦性心动过速，心率 %d 次/分，持续超过 120", (int) targetHr);
             }
             case LOW_SPO2 -> {
                 targetHr = rnd.nextDouble(105, 125);
@@ -231,9 +288,58 @@ public class PatientMonitor extends DeviceRuntime {
                 targetRr = 0;
                 targetTemp = rnd.nextDouble(36.2, 37.0);
                 conditionUntil = now + rnd.nextLong(45_000, 180_000);
-                detail = "心率 0、血压 0/0、血氧 0，立即启动心肺复苏";
+                detail = "心率 0、血压 0/0、血氧 0，心电图呈直线，立即启动心肺复苏";
             }
-            default -> {
+            case AFIB -> {
+                // 房颤：心室率偏快且绝对不齐，P 波消失；数值是平均心率，不齐由波形体现
+                targetHr = rnd.nextDouble(100, 130);
+                targetSpo2 = rnd.nextDouble(92, 96);
+                targetSbp = rnd.nextDouble(110, 135);
+                targetDbp = rnd.nextDouble(68, 86);
+                targetRr = rnd.nextDouble(16, 22);
+                targetTemp = rnd.nextDouble(36.5, 37.2);
+                detail = String.format("心房颤动，心室率平均 %d 次/分，节律绝对不齐", (int) targetHr);
+            }
+            case BRADYCARDIA -> {
+                targetHr = rnd.nextDouble(38, 55);
+                targetSpo2 = rnd.nextDouble(94, 97);
+                targetSbp = rnd.nextDouble(95, 120);
+                targetDbp = rnd.nextDouble(60, 76);
+                targetRr = rnd.nextDouble(12, 16);
+                targetTemp = rnd.nextDouble(36.4, 37.0);
+                detail = String.format("窦性心动过缓，心率 %d 次/分，低于 60", (int) targetHr);
+            }
+            case PVC -> {
+                // 室性早搏：基础心率正常，波形每隔几拍出现一次宽大畸形 QRS + 代偿间歇
+                targetHr = rnd.nextDouble(60, 80);
+                targetSpo2 = rnd.nextDouble(95, 98);
+                targetSbp = rnd.nextDouble(110, 130);
+                targetDbp = rnd.nextDouble(68, 84);
+                targetRr = rnd.nextDouble(15, 18);
+                targetTemp = rnd.nextDouble(36.4, 37.2);
+                detail = String.format("室性早搏，基础心率 %d 次/分，可见宽大畸形 QRS 波", (int) targetHr);
+            }
+            case TACHYPNEA -> {
+                targetHr = rnd.nextDouble(88, 104);
+                targetSpo2 = rnd.nextDouble(93, 96);
+                targetSbp = rnd.nextDouble(110, 135);
+                targetDbp = rnd.nextDouble(70, 88);
+                targetRr = rnd.nextDouble(30, 38);   // 呼吸急促：浅而快
+                targetTemp = rnd.nextDouble(36.5, 37.3);
+                detail = String.format("呼吸急促，呼吸率 %d 次/分，超过 28", (int) targetRr);
+            }
+            case VFIB -> {
+                // 室颤：无 QRS、无有效脉搏，血压血氧测不出；波形是杂乱颤动小波（非直线）
+                targetHr = 0;
+                targetSpo2 = 0;
+                targetSbp = 0;
+                targetDbp = 0;
+                targetRr = rnd.nextDouble(0, 6);
+                targetTemp = rnd.nextDouble(36.2, 37.0);
+                conditionUntil = now + rnd.nextLong(30_000, 120_000);
+                detail = "心室颤动：心电图杂乱无 QRS 波、无有效脉搏，立即除颤";
+            }
+            case FEVER -> {
                 targetHr = rnd.nextDouble(98, 118);
                 targetSpo2 = rnd.nextDouble(94, 97);
                 targetSbp = rnd.nextDouble(112, 132);
@@ -270,6 +376,38 @@ public class PatientMonitor extends DeviceRuntime {
         targetDbp = 76;
         targetRr = 16;
         targetTemp = 36.7;
+    }
+
+    /** 波形批次：把本批 ECG/RESP/PLETH 采样推到独立 /wave 主题；数值遥测仍走 5 秒一拍。 */
+    private void emitWave() {
+        if (!client.isConnected()) {
+            return;
+        }
+        Map<String, Object> channels = wave.emit(waveIntervalMs);
+        Map<String, Object> env = new LinkedHashMap<>();
+        env.put("ts", now());
+        env.put("deviceId", id);
+        env.put("deviceType", type);
+        env.put("hr", (int) Math.round(heartRate));
+        env.put("rr", (int) Math.round(respRate));
+        env.put("rhythm", rhythm.name());
+        env.put("channels", channels);
+        publish(baseTopic + "/wave", env, 0, false);
+    }
+
+    @Override
+    public Map<String, Object> snapshot() {
+        Map<String, Object> m = new LinkedHashMap<>(super.snapshot());
+        m.put("bed", bed);
+        m.put("ward", ward);
+        m.put("patientNo", patientNo);
+        m.put("rhythm", rhythm.name());
+        m.put("rhythmLabel", rhythm.label());
+        m.put("respPattern", respPattern.name());
+        if (waveEnabled) {
+            m.put("wave", wave.snapshot());
+        }
+        return m;
     }
 
     @Override

@@ -262,7 +262,7 @@ public abstract class DeviceRuntime implements AutoCloseable {
         return Map.of("fw", "1.0.4");
     }
 
-    private void publish(String topic, Object payload, int qos, boolean retained) {
+    protected void publish(String topic, Object payload, int qos, boolean retained) {
         if (!client.isConnected()) {
             return;
         }

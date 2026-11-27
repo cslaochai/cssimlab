@@ -240,6 +240,7 @@ public final class LoopWalker {
         p.put("bloodType", persona.bloodType());
         p.put("occupation", persona.occupation());
         p.put("cardType", 1);
+        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
         CallResult created = http.post("/patient/patientUpsert", cashier.token(), p.toString());
         if (created.bizCode() != 200) {
             return "建档失败：" + created.message();

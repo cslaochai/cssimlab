@@ -278,8 +278,8 @@ public final class FinanceScenarios {
      */
     private String insuranceChain() {
         RoleSession cashier = pool.one("cashier");
-        RoleSession triage = pool.one("triage");
-        if (cashier == null || triage == null) {
+        RoleSession registrarRole = pool.registrar();
+        if (cashier == null || registrarRole == null) {
             return "FAIL:缺岗位账号";
         }
         long patientId = findInsuredPatient(cashier);
@@ -310,7 +310,7 @@ public final class FinanceScenarios {
             }
             a.put("visitType", 1);
             a.put("registSource", 1);
-            CallResult regist = http.post("/appoint/appointUpsert", triage.token(), a.toString());
+            CallResult regist = http.post("/appoint/appointUpsert", registrarRole.token(), a.toString());
             if (regist.bizCode() == 200) {
                 registId = regist.data().path("id").asLong();
             } else {

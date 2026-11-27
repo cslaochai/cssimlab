@@ -185,13 +185,13 @@ public final class EdgeScenarios {
     }
 
     void growCapacityNow() {
-        this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"));
+        this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"), this.pool.registrar());
     }
 
     JourneyRunner.Trace runWithCapacity(boolean withLab, boolean withInspection) {
         JourneyRunner.Trace t = this.runner.run(PersonaFactory.next(), withLab, withInspection);
         if (!t.success() && t.failedReason() != null && t.failedReason().contains("约满")) {
-            this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"));
+            this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"), this.pool.registrar());
             t = this.runner.run(PersonaFactory.next(), withLab, withInspection);
         }
         return t;
@@ -223,7 +223,7 @@ public final class EdgeScenarios {
         ObjectNode body = this.http.mapper().createObjectNode();
         body.put("registId", c.registId);
         body.put("reason", "患者临时有事，改日再来");
-        CallResult cancel = this.http.post("/appoint/cancelRegist", c.triage.token(), body.toString());
+        CallResult cancel = this.http.post("/appoint/cancelRegist", c.registrar.token(), body.toString());
         if (cancel.bizCode() != 200) {
             return "FAIL:未缴费挂号退号失败：" + cancel.message();
         }
@@ -429,7 +429,7 @@ public final class EdgeScenarios {
         for (int attempt = 0; attempt < 5; ++attempt) {
             SlotInfo slot;
             if (attempt == 4) {
-                this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"));
+                this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"), this.pool.registrar());
                 tried.clear();
             }
             SlotInfo slotInfo = slot = attempt == 0 ? this.master.nextSlot() : this.master.nextSlot(tried);
@@ -450,7 +450,8 @@ public final class EdgeScenarios {
     Ctx newVisitOn(SlotInfo slot) {
         Ctx c = new Ctx();
         c.cashier = this.pool.one("cashier");
-        c.triage = this.pool.one("triage");
+        c.registrar = this.pool.registrar();
+        c.triage = this.pool.triageFor(slot.deptId());
         if (c.triage == null) {
             c.error = "FAIL:缺分诊护士账号";
             return c;
@@ -485,6 +486,7 @@ public final class EdgeScenarios {
         p.put("bloodType", c.persona.bloodType());
         p.put("occupation", c.persona.occupation());
         p.put("cardType", 1);
+        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
         CallResult created = this.http.post("/patient/patientUpsert", c.cashier.token(), p.toString());
         if (created.bizCode() != 200) {
             c.error = "FAIL:建档失败：" + created.message();
@@ -503,7 +505,7 @@ public final class EdgeScenarios {
         }
         a.put("visitType", 1);
         a.put("registSource", 1);
-        CallResult regist = this.http.post("/appoint/appointUpsert", c.triage.token(), a.toString());
+        CallResult regist = this.http.post("/appoint/appointUpsert", c.registrar.token(), a.toString());
         if (regist.bizCode() != 200) {
             c.error = "FAIL:挂号失败：" + regist.message();
             return c;
@@ -693,6 +695,7 @@ public final class EdgeScenarios {
     static final class Ctx {
         Persona persona;
         RoleSession cashier;
+        RoleSession registrar;
         RoleSession triage;
         RoleSession doctor;
         long patientId;

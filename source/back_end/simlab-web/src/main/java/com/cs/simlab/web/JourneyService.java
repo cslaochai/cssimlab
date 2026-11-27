@@ -60,6 +60,8 @@ public class JourneyService {
 
     private volatile RolePool pool;
     private volatile MasterDataService master;
+    /** 启动时从 HIS 解析出的出诊矩阵（拉不到退回 yml）。 */
+    private volatile List<com.cs.simlab.biz.config.BizSimProperties.Journey.Dept> rosterDepts;
     private volatile JourneyRunner runner;
     /** 闭环定义：启动后第一次访问时加载，改 YAML 重启即生效（不做热加载，闭环不是配置中心）。 */
     private volatile List<LoopSpec> loops;
@@ -82,6 +84,9 @@ public class JourneyService {
 
     private final List<Map<String, Object>> recentFailures = new CopyOnWriteArrayList<>();
 
+    /** 当前号源池对应的营业日；跨天后要重铺，否则第二天一早全是昨天的过期号段。 */
+    private volatile java.time.LocalDate poolDate;
+
     public JourneyService(BizSimProperties props, DevicePlatformEngine devices) {
         this.props = props;
         this.devices = devices;
@@ -91,37 +96,92 @@ public class JourneyService {
 
     /** 登录各岗位、刷号源。失败不抛出：看板会显示缺哪个岗位。 */
     public synchronized void init() {
-        if (runner != null) {
+        init(false);
+    }
+
+    public synchronized void init(boolean force) {
+        if (runner != null && !force) {
             return;
         }
-        pool = RolePool.build(props, http, auth);
+        String adminToken = null;
+        try {
+            adminToken = auth.login(props.getUsername(), props.getPassword()).token();
+        } catch (Exception e) {
+            log.warn("管理员登录失败，出诊矩阵退回 yml 兜底：{}", e.getMessage());
+        }
+        rosterDepts = new com.cs.simlab.biz.journey.ClinicRosterService(props, http).resolve(adminToken);
+        pool = RolePool.build(props, http, auth, rosterDepts);
         master = new MasterDataService(props, http);
-        master.refreshSlots(pool.one("admin"), pool.one("scheduler"), pool.one("outpatient"));
+        master.setRosterDepts(rosterDepts);
+        master.refreshSlots(pool.one("admin"), pool.one("scheduler"), pool.one("outpatient"), pool.registrar());
         ensureDoctorCerts();
         runner = new JourneyRunner(props, http, master, pool, metrics);
+        poolDate = java.time.LocalDate.now();
         log.info("门诊链路就绪：岗位 {}，号源 {} 个", pool.snapshot(), master.slotCount());
+    }
+
+    /**
+     * 跨天重铺：进程连续跑过夜时，昨天的号源池第二天一早全是「已过号段」，
+     * 挂号会被 HIS 当过期号拒掉。这里在日期翻页后重建一次链路，顺带把当天排班铺出来
+     * （refreshSlots 发现某科号源低于低水位会自动 ensureTodaySchedule）。
+     */
+    public synchronized void reinitForToday() {
+        if (poolDate != null && poolDate.equals(java.time.LocalDate.now())) {
+            return;
+        }
+        log.info("日期翻页（{} → {}），重铺当日排班与号源", poolDate, java.time.LocalDate.now());
+        try {
+            init(true);
+        } catch (Exception e) {
+            log.warn("跨天重铺失败：{}", e.getMessage());
+        }
     }
 
     /** 医生签名不可用时审方/发药/检验记账必然失败：没证书的先建密钥对，再统一提交 CA。 */
     private void ensureDoctorCerts() {
         BizSimProperties.Journey cfg = props.getJourney();
+        // CA 端由真实审核员/操作员账号完成审批与签发：CA 对外 API 没有 approve/issue，
+        // 只提交申请的话单子永远停在 PENDING，证书不生效，审方/发药/检验记账全部 500。
+        com.cs.simlab.biz.journey.CaApprover caApprover = cfg.isCaAutoApprove()
+                ? new com.cs.simlab.biz.journey.CaApprover(cfg.getCaBaseUrl(),
+                        cfg.getCaApprovers(), cfg.getCaOperator(), cfg.getCaIssueIntervalMs())
+                : null;
         com.cs.simlab.biz.journey.CertSeeder seeder =
-                new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin());
-        java.util.Map<Long, String> doctors = new java.util.LinkedHashMap<>();
+                new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin(), caApprover);
+        // 证书按「医生 × 科室」逐个办：多科室时 dept-id 不是全局的，签发给错科室会绑错岗位
+        java.util.LinkedHashMap<String, Object[]> doctors = new java.util.LinkedHashMap<>();
         if (cfg.getDoctorId() != null && cfg.getDoctorId() > 0) {
-            doctors.put(cfg.getDoctorId(), cfg.getDoctorName());
+            doctors.put(cfg.getDoctorId() + "@" + cfg.getDeptId(),
+                    new Object[]{cfg.getDoctorId(), cfg.getDoctorName(), cfg.getDeptId(), cfg.getDeptName()});
+        }
+        for (BizSimProperties.Journey.Dept d : rosterDepts == null || rosterDepts.isEmpty() ? cfg.getDepts() : rosterDepts) {
+            for (BizSimProperties.Journey.Clinic c : d.getClinics()) {
+                if (c.getDoctorId() != null && c.getDoctorId() > 0) {
+                    long deptId = c.getDeptId() != null ? c.getDeptId() : d.getId();
+                    String deptName = c.getDeptName() != null && !c.getDeptName().isBlank() ? c.getDeptName() : d.getName();
+                    doctors.putIfAbsent(c.getDoctorId() + "@" + deptId,
+                            new Object[]{c.getDoctorId(), c.getDoctorName(), deptId, deptName});
+                }
+            }
         }
         if (cfg.getClinics() != null) {
             for (BizSimProperties.Journey.Clinic c : cfg.getClinics()) {
                 if (c.getDoctorId() != null && c.getDoctorId() > 0) {
-                    doctors.putIfAbsent(c.getDoctorId(), c.getDoctorName());
+                    long deptId = c.getDeptId() != null ? c.getDeptId() : cfg.getDeptId();
+                    doctors.putIfAbsent(c.getDoctorId() + "@" + deptId,
+                            new Object[]{c.getDoctorId(), c.getDoctorName(), deptId,
+                                    c.getDeptName() == null ? cfg.getDeptName() : c.getDeptName()});
                 }
             }
         }
-        for (java.util.Map.Entry<Long, String> e : doctors.entrySet()) {
-            seeder.ensureIssued(pool.one("itadmin"), e.getKey(), e.getValue(), cfg.getDeptId(), cfg.getDeptName());
+        for (Object[] d : doctors.values()) {
+            long doctorId = (Long) d[0];
+            String doctorName = (String) d[1];
+            long deptId = (Long) d[2];
+            String deptName = (String) d[3];
+            seeder.ensureIssued(pool.one("itadmin"), doctorId, doctorName, deptId, deptName);
             // HIS 拒绝用系统初始口令签名，换成本人 PIN（已换过的按 PIN 错误识别，幂等）
-            seeder.ensurePin(pool.doctorNamed(cfg.getDeptId(), e.getValue()), cfg.getSignPin(), pinCandidates());
+            seeder.ensurePin(pool.doctorNamed(deptId, doctorName), cfg.getSignPin(), pinCandidates());
         }
         // 医技出报告要签：检验报告审核、检查报告审核都是「谁审谁签」，技师没有证书同样办不了
         ensureStaffCert(seeder, pool.one("lab"), "医学检验科");
@@ -371,7 +431,17 @@ public class JourneyService {
         long deadline = minutes <= 0 ? Long.MAX_VALUE : System.currentTimeMillis() + minutes * 60_000L;
         int n = Math.max(1, concurrency);
         for (int i = 0; i < n; i++) {
-            workers.submit(() -> loop(deadline, n <= 1));
+            // 真实节奏下不管并发多少，患者都是一个人在院里慢走，不是连点；
+            // 并发只代表「同时在院的人数」，吞吐 = 并发 / 平均在院时长。
+            final int idx = i;
+            workers.submit(() -> {
+                // 开门诊不是一瞬间满号：患者到院时间是错开的，第一个小时内陆续来，
+                // 否则 42 个虚拟患者同一秒全在建卡窗口，照样是一屏弹框。
+                if (props.getJourney().isRealistic() && n > 1) {
+                    sleep((long) (idx * 20_000L) + random.nextInt(20_000));
+                }
+                loop(deadline, n <= 1 || props.getJourney().isRealistic());
+            });
         }
         log.info("门诊链路仿真启动：mode={} concurrency={} minutes={}（{}）", this.mode, n, minutes,
                 n <= 1 ? "门诊节奏" : "压测档");
@@ -380,6 +450,10 @@ public class JourneyService {
 
     private void loop(long deadline, boolean paced) {
         while (running && System.currentTimeMillis() < deadline) {
+            if (props.getJourney().isRealistic() && poolDate != null
+                    && !poolDate.equals(java.time.LocalDate.now())) {
+                reinitForToday();
+            }
             if (paced && !inBusinessHours()) {
                 log.info("当前不在门诊时段 {}-{}，等待下一个门诊时段",
                         props.getJourney().getBusinessStart(), props.getJourney().getBusinessEnd());
@@ -396,9 +470,17 @@ public class JourneyService {
                 continue;
             }
             account(t);
-            // 门诊节奏：患者是一位一位来的，上一位走完隔几分钟才来下一位；
-            // 压测档（并发 > 1）才用连点式的短间隔。
-            sleep(paced ? nextPaceMillis() : 800 + random.nextInt(1200));
+            // 真实节奏下：这一位刚走，下一位才来，间隔就是「上一位离院到下一个患者到院」的随机抖动；
+            // 关掉真实节奏则是压测档，用连点式的短间隔（那是压测，不是门诊）。
+            long gap;
+            if (props.getJourney().isRealistic()) {
+                gap = 20_000L + random.nextInt(60_000);
+            } else if (paced) {
+                gap = nextPaceMillis();
+            } else {
+                gap = 800 + random.nextInt(1200);
+            }
+            sleep(gap);
         }
         if (System.currentTimeMillis() >= deadline) {
             stop();

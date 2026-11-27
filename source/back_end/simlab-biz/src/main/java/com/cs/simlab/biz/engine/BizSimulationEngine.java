@@ -5,6 +5,7 @@ import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.metric.MetricsRegistry;
 import com.cs.simlab.common.pool.Pools;
@@ -16,11 +17,13 @@ import com.cs.simlab.common.scenario.VarContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +60,9 @@ public class BizSimulationEngine {
     private final AtomicInteger sessionCursor = new AtomicInteger();
     private final Random random = new Random();
 
+    /** 主账号岗位。剧本没声明 postRole 时就用它，保持旧行为（不要随机落到别的岗位上去挨 403）。 */
+    private volatile Session baseSession;
+
     private volatile SimProfile profile;
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -82,6 +88,7 @@ public class BizSimulationEngine {
         SimProfile p = input.validate();
 
         Session base = auth.login(props.getUsername(), props.getPassword());
+        baseSession = base;
         sessions.clear();
         if (!props.getPosts().isEmpty()) {
             for (BizSimProperties.Post post : props.getPosts()) {
@@ -97,6 +104,22 @@ public class BizSimulationEngine {
                 }
             }
         }
+        // 各岗位账号单独登录，剧本用 postRole 点名要谁（角色编码即 login 返回的 currentRole）。
+        // 一个账号走不完所有业务：建档/挂号/收费/发药分属不同岗位，全用 admin 只会得到一片 403。
+        for (BizSimProperties.Account a : props.getAccounts()) {
+            if (a.getUsername() == null || a.getUsername().isBlank()
+                    || a.getUsername().equalsIgnoreCase(props.getUsername())) {
+                continue;
+            }
+            String pwd = (a.getPassword() == null || a.getPassword().isBlank())
+                    ? props.getPassword() : a.getPassword();
+            try {
+                sessions.add(auth.login(a.getUsername(), pwd));
+            } catch (RuntimeException e) {
+                log.warn("岗位会话登录失败 {}：{}", a.getUsername(), e.getMessage());
+            }
+        }
+        enrichNursingPools(base);
         log.info("仿真启动：mode={} tps={} concurrency={} minutes={} sessions={}",
                 p.mode(), p.tps(), p.concurrency(), p.minutes(), sessions.size());
 
@@ -113,6 +136,58 @@ public class BizSimulationEngine {
             startSteady(p);
         }
         return status();
+    }
+
+    /**
+     * 护理排班变量池：病区/护士/班次从 HIS 真实目录取，不写死 ID。
+     *
+     * <p>护士必须属于所选病区的科室（upsert 按科室校验），所以只取第一个病区的在册护士，
+     * 不让两个独立池轮转造成跨单元配对被拒；班次只取病区护理册（use_scope=2）。
+     */
+    private void enrichNursingPools(Session base) {
+        try {
+            CallResult wards = http.get("/nursing/schedule/wardSelectList", base.token());
+            if (wards.bizCode() != 200 || wards.data() == null || !wards.data().isArray()) {
+                log.warn("护理病区目录未取到，护理排班剧本跳过：code={} {}", wards.bizCode(), wards.message());
+                return;
+            }
+            JsonNode ward = wards.data().get(0);
+            long wardId = ward.path("wardId").asLong(0);
+            if (wardId <= 0) {
+                return;
+            }
+            pools.put("wardId", List.of(String.valueOf(wardId)));
+
+            CallResult nurses = http.get("/nursing/schedule/nurseSelectList?unitType=1&unitId=" + wardId,
+                    base.token());
+            if (nurses.bizCode() == 200 && nurses.data() != null && nurses.data().isArray()) {
+                List<String> ids = new ArrayList<>();
+                for (JsonNode n : nurses.data()) {
+                    long empId = n.path("employeeId").asLong(0);
+                    if (empId > 0) {
+                        ids.add(String.valueOf(empId));
+                    }
+                }
+                pools.put("nurseEmployeeId", ids);
+            }
+            CallResult shifts = http.get("/nursing/schedule/nursingShifts", base.token());
+            if (shifts.bizCode() == 200 && shifts.data() != null && shifts.data().isArray()) {
+                List<String> ids = new ArrayList<>();
+                for (JsonNode s : shifts.data()) {
+                    long shiftId = s.path("shiftId").asLong(0);
+                    if (shiftId > 0) {
+                        ids.add(String.valueOf(shiftId));
+                    }
+                }
+                pools.put("shiftId", ids);
+            }
+            log.info("护理排班池已填充：病区 {}（{}），护士 {} 人，班次 {} 个",
+                    ward.path("wardName").asText(""), wardId,
+                    pools.sizes().getOrDefault("nurseEmployeeId", 0),
+                    pools.sizes().getOrDefault("shiftId", 0));
+        } catch (Exception e) {
+            log.warn("填充护理排班池失败：{}", e.getMessage());
+        }
     }
 
     public boolean isRunning() {
@@ -275,6 +350,9 @@ public class BizSimulationEngine {
     private Session pickSession(Scenario scenario) {
         String role = scenario.postRole();
         if (role == null || role.isBlank()) {
+            if (baseSession != null) {
+                return baseSession;
+            }
             return sessions.get(Math.floorMod(sessionCursor.getAndIncrement(), sessions.size()));
         }
         List<Session> matched = sessions.stream()

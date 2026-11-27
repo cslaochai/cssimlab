@@ -34,6 +34,18 @@
   .foot { color:var(--dim); font-size:11.5px; margin-top:10px; }
   .adv { margin-top:12px; padding-top:12px; border-top:1px dashed var(--line); }
   .warnbox { background:#221a0d; border:1px solid #5c4520; color:var(--warn); font-size:12px; border-radius:6px; padding:8px 10px; margin-bottom:12px; }
+  .mon-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(360px,1fr)); gap:12px; }
+  .mon-card { background:#131920; border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .mon-card.alarm { border-color:#63302f; box-shadow:inset 0 0 0 1px #63302f; }
+  .mon-head { display:flex; align-items:center; gap:8px; margin-bottom:10px; font-size:13px; }
+  .mon-id { font-weight:600; }
+  .mon-rhythm { color:var(--acc); font-size:12px; }
+  .mon-state { margin-left:auto; font-size:11px; color:var(--dim); }
+  .mon-vitals { display:grid; grid-template-columns:repeat(5,1fr); gap:8px; margin-bottom:10px; }
+  .mon-vitals .v { font-size:18px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .mon-vitals .f { font-size:10px; color:var(--dim); }
+  .mon-wave { width:100%; height:128px; background:#0c1116; border-radius:6px; display:block; }
+  .bad { color:var(--bad); }
 </style>
 </head>
 <body>
@@ -55,6 +67,12 @@
       </div>
       <div class="foot">压测档会把间隔压到秒级、按并发连点，只用来验证系统容量，不要当日常造数开。</div>
     </div>
+  </div>
+
+  <div class="panel">
+    <h2>床旁监护 · 生命体征与波形（ECG / 脉搏波 / 呼吸）</h2>
+    <div class="mon-grid" id="mon-grid"><div class="foot">暂无监护仪数据</div></div>
+    <div class="foot">波形来自监护仪 /wave 通道：绿=II 导联心电，青=血氧脉搏波，黄=胸阻抗呼吸；数值越界按临床阈值标红。</div>
   </div>
 
   <div class="panel">
@@ -97,6 +115,83 @@
 <script>
 const $ = id => document.getElementById(id);
 const fmt = n => n === undefined || n === null ? '—' : n.toLocaleString('zh-CN');
+const badCls = (v, fn) => (v == null || Number.isNaN(v)) ? '' : fn(v) ? 'bad' : '';
+
+/** 拉取监护仪实时快照，渲染数值卡片与三通道波形。 */
+async function renderMonitors() {
+  try {
+    const j = await (await fetch('/api/sim/device/list?type=monitor')).json();
+    const list = j.data || [];
+    const grid = $('mon-grid');
+    if (!list.length) {
+      grid.innerHTML = '<div class="foot">暂无监护仪数据</div>';
+      return;
+    }
+    grid.innerHTML = list.map((d, i) => {
+      const m = d.metrics || {};
+      const alarm = d.state === 'ALARM';
+      const hrCls = badCls(m.heartRate, v => v < 50 || v > 120);
+      const spCls = badCls(m.spo2, v => v < 93);
+      const bpCls = badCls(m.sbp, v => v > 160 || v < 90) || badCls(m.dbp, v => v > 100 || v < 55);
+      const rrCls = badCls(m.respRate, v => v < 10 || v > 26);
+      const tpCls = badCls(m.tempC, v => v > 37.5);
+      const waveAttr = encodeURIComponent(JSON.stringify(d.wave || {}));
+      return `<div class="mon-card ${alarm ? 'alarm' : ''}">
+        <div class="mon-head">
+          <span class="state" style="background:${alarm ? 'var(--bad)' : 'var(--ok)'}"></span>
+          <span class="mon-id">${d.deviceId}</span>
+          <span class="mon-rhythm">${d.bed || d.ward || ''}</span>
+          <span class="mon-rhythm">${d.rhythmLabel || '—'}</span>
+          <span class="mon-state">${d.state || ''}</span>
+        </div>
+        <div class="mon-vitals">
+          <div><label>心率</label><div class="v ${hrCls}">${m.heartRate ?? '—'}</div><div class="f">次/分</div></div>
+          <div><label>血氧</label><div class="v ${spCls}">${m.spo2 ?? '—'}</div><div class="f">%SpO₂</div></div>
+          <div><label>血压</label><div class="v ${bpCls}">${m.sbp ?? '—'}/${m.dbp ?? '—'}</div><div class="f">mmHg</div></div>
+          <div><label>呼吸</label><div class="v ${rrCls}">${m.respRate ?? '—'}</div><div class="f">次/分</div></div>
+          <div><label>体温</label><div class="v ${tpCls}">${m.tempC ?? '—'}</div><div class="f">℃</div></div>
+        </div>
+        <canvas class="mon-wave" data-wave="${waveAttr}"></canvas>
+      </div>`;
+    }).join('');
+    grid.querySelectorAll('canvas.mon-wave').forEach(c => {
+      const wave = JSON.parse(decodeURIComponent(c.dataset.wave || '{}'));
+      drawWave(c, wave);
+    });
+  } catch (e) {
+    $('mon-grid').innerHTML = '<div class="foot">监护数据读取失败：' + e + '</div>';
+  }
+}
+
+/** 三通道滚动波形：上 ECG、中 PLETH、下 RESP，按快照窗整体重绘。 */
+function drawWave(canvas, wave) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth * dpr;
+  const H = canvas.clientHeight * dpr;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+  const lanes = [['ecg', '#4ade80'], ['pleth', '#38bdf8'], ['resp', '#fbbf24']];
+  lanes.forEach(([key, color], li) => {
+    const data = wave[key] || [];
+    const base = H * (li + 0.5) / 3;
+    const amp = H / 3 * 0.30;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.2 * dpr;
+    ctx.beginPath();
+    if (!data.length) {
+      ctx.moveTo(0, base);
+      ctx.lineTo(W, base);
+    }
+    data.forEach((v, i) => {
+      const x = W * (data.length > 1 ? i / (data.length - 1) : 0);
+      const y = base - (v || 0) * amp;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  });
+}
 
 async function refresh() {
   try {
@@ -105,6 +200,7 @@ async function refresh() {
   } catch (e) {
     $('sub').textContent = '连接仿真服务失败：' + e;
   }
+  renderMonitors();
 }
 
 function render(s) {

@@ -11,7 +11,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 public record CallResult(int httpStatus, String raw, JsonNode body, long elapsedMs) {
 
     public boolean transportOk() {
-        return httpStatus >= 200 && httpStatus < 400;
+        // 只要拿到了 HTTP 响应就算传输成功：403/500 是被测系统的回答，不是造数机连不上。
+        // 之前把 4xx/5xx 记成 httpError，权限问题会被误判成「网络不通」，排查方向直接跑偏。
+        return httpStatus != 0;
     }
 
     public int bizCode() {

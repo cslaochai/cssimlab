@@ -48,6 +48,22 @@ public class DevicePlatformProperties {
     /** 送回充电桩后的充电速率（%/小时），默认 60%/h，约 1.7 小时充满。 */
     private double infusionBatteryChargePerHour = 60.0;
 
+    /**
+     * 物流机器人（送药 AGV）耗电速率，%/小时。演示口径是"一天一充"：4%/h 即满电跑 25 小时；
+     * 厂商标称续航 8~10 小时（10~12%/h），这里故意取乐观值，看板上一天下来只掉几个点。
+     * 想更贴近真机就调到 10~12，想看"低电回桩"演得快就调到 30。
+     */
+    private double robotBatteryDrainPerHour = 4.0;
+
+    /** 载重加价：每多 1kg 每小时多耗几个百分点。默认 0.08，满载 12kg 约 5%/h（续航缩到 20 小时）。 */
+    private double robotBatteryLoadFactorPerKg = 0.08;
+
+    /** 机器人待命静置（不跑任务）的耗电，%/小时。0.083%/h 即停一整天掉 2%。 */
+    private double robotBatteryIdleDrainPerHour = 0.083;
+
+    /** 机器人回桩充电速率（%/小时），75%/h 即 20%→95% 正好 1 小时充满。 */
+    private double robotBatteryChargePerHour = 75.0;
+
     /** 低电量告警阈值（%）：低于它上报 BATTERY_LOW，护理站开始走换泵流程。 */
     private double infusionLowBatteryPct = 20.0;
 
@@ -74,6 +90,12 @@ public class DevicePlatformProperties {
 
     /** 床垫患者的体征异常强度：每床每小时进入一次心率/呼吸异常状态的次数。 */
     private double bedVitalAbnormalPerHour = 0.5;
+
+    /** 监护仪是否生成并上报 ECG/呼吸/脉搏波波形（独立 /wave 主题，不进数值遥测）。 */
+    private boolean monitorWaveEnabled = true;
+
+    /** 波形批次周期（毫秒）：每批上报一批高频采样点；ECG 等效 100Hz，呼吸/脉搏波 20Hz。 */
+    private long monitorWaveIntervalMs = 200;
 
     /**
      * 事件强度，按"每小时/每天发生多少次"配，代码里再按采样周期换成每 tick 的概率。
@@ -240,6 +262,38 @@ public class DevicePlatformProperties {
         this.infusionBatteryChargePerHour = infusionBatteryChargePerHour;
     }
 
+    public double getRobotBatteryDrainPerHour() {
+        return robotBatteryDrainPerHour;
+    }
+
+    public void setRobotBatteryDrainPerHour(double robotBatteryDrainPerHour) {
+        this.robotBatteryDrainPerHour = robotBatteryDrainPerHour;
+    }
+
+    public double getRobotBatteryLoadFactorPerKg() {
+        return robotBatteryLoadFactorPerKg;
+    }
+
+    public void setRobotBatteryLoadFactorPerKg(double robotBatteryLoadFactorPerKg) {
+        this.robotBatteryLoadFactorPerKg = robotBatteryLoadFactorPerKg;
+    }
+
+    public double getRobotBatteryIdleDrainPerHour() {
+        return robotBatteryIdleDrainPerHour;
+    }
+
+    public void setRobotBatteryIdleDrainPerHour(double robotBatteryIdleDrainPerHour) {
+        this.robotBatteryIdleDrainPerHour = robotBatteryIdleDrainPerHour;
+    }
+
+    public double getRobotBatteryChargePerHour() {
+        return robotBatteryChargePerHour;
+    }
+
+    public void setRobotBatteryChargePerHour(double robotBatteryChargePerHour) {
+        this.robotBatteryChargePerHour = robotBatteryChargePerHour;
+    }
+
     public double getInfusionLowBatteryPct() {
         return infusionLowBatteryPct;
     }
@@ -286,6 +340,22 @@ public class DevicePlatformProperties {
 
     public void setBedVitalAbnormalPerHour(double bedVitalAbnormalPerHour) {
         this.bedVitalAbnormalPerHour = bedVitalAbnormalPerHour;
+    }
+
+    public boolean isMonitorWaveEnabled() {
+        return monitorWaveEnabled;
+    }
+
+    public void setMonitorWaveEnabled(boolean monitorWaveEnabled) {
+        this.monitorWaveEnabled = monitorWaveEnabled;
+    }
+
+    public long getMonitorWaveIntervalMs() {
+        return monitorWaveIntervalMs;
+    }
+
+    public void setMonitorWaveIntervalMs(long monitorWaveIntervalMs) {
+        this.monitorWaveIntervalMs = monitorWaveIntervalMs;
     }
 
     public double getColdchainDoorPerHour() {

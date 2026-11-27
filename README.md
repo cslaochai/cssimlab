@@ -78,26 +78,34 @@ java -jar simlab-web/target/simlab-web-1.1.0.jar
 
 输液泵可接收 `SET_RATE` / `STOP` / `RESUME` 指令并回执；机器人的位置是真实节点串（药房 → 住院部大厅 → 1 号电梯 → 12 楼走廊 → 护士站）。
 
-### 电池与换机
+### 供配电方式与换机
 
-输液泵的电量按 `cs-platform.infusion-battery-drain-per-hour`（默认 30%/h）真实放电，不是装饰性数字：
+设备不是都会"充电"：冷柜、监护仪、透析机、药柜、消毒机、床垫、气体终端、环境监测都是**插电款**；
+资产信标、婴儿腕带是**换电池**；送药机器人是唯一**回桩充电**的设备。完整分类见
+[`docs/设备供配电方式.md`](docs/设备供配电方式.md)。
 
-- 降到 20% 报 `BATTERY_LOW`（level 2），护理站看到「准备换泵或送充电桩」；
-- 降到 0 报 `BATTERY_EMPTY`（level 3），泵停机、`rate=0`，输液真的中断；
-- 被换下的泵进 `CHARGING` 状态，按 `infusion-battery-charge-per-hour`（默认 60%/h）回升，满电回 `IDLE` 等下一次申领。
+输液泵是"插电 + 后备电池"，所以仿真是这样跑的：
+
+- 接着市电：电池常满，正常输液中**不会**掉电；
+- 拔掉电源（转运/插座松脱/停电）：`POWER_LOST` 转后备电池，按 `cs-platform.infusion-battery-drain-per-hour`
+  （默认 30%/h）放电；20% 报 `BATTERY_LOW`，0 报 `BATTERY_EMPTY` 并停机；
+- 接回市电：`POWER_BACK`，电池回充、停机解除；
+- 换下来的泵送设备科**插电待用**（`IDLE`），不是"送充电桩"。
 
 设备侧跟着 HIS 的发放走，不是台账改个号就完事：
 
 - 设备科发放一台泵 → 仿真器按返回的 `PUMP-xx` 现场起一台运行时，沿用旧泵的速率和余量继续输（`DevicePlatformEngine.adoptInfusion`）；
-- 旧泵解绑/归还 → 截流、进充电桩（`DevicePlatformEngine.swapOutInfusion`）；
+- 旧泵解绑/归还 → 下机进 `IDLE`、电量回充（`DevicePlatformEngine.swapOutInfusion`）；
 - `BindWatcher` 每 10 秒对比一次 HIS 在用绑定，护士在页面上手工换绑也会触发同样动作，不用等剧本。
 
 换机剧本一键跑，六步全部走真实接口：
 
 ```
 POST /api/sim/device/swap/run?pump=PUMP-01&battery=15
-泵电量压到 15% → 病区护士申请 → 护士长审批 → 设备科发放(绑新泵) → 旧泵充电 / 新泵接管
+拔电源(转后备电池) → 电量压到 15% → 病区护士申请 → 护士长审批 → 设备科发放(绑新泵) → 旧泵下机 / 新泵接管
 ```
+
+只想演"插座被拔了"：`POST /api/sim/device/power?device=PUMP-01&mains=false`，接回去把 `mains` 改成 `true`。
 
 前置（HIS 侧，`cslk/docs/03-增量SQL变更/408-设备换机仿真铺底（输液泵挂共享池·补备用泵）.sql`）：病区泵登记到「输液泵（共享池）EQ091」台账下，并补 PUMP-11/12 两台备用泵；不铺底时发放只能写台账编码、不产生 IoT 绑定。HIS 发放时若该患者同类型设备还在用，会自动解绑旧机（换机规则），所以一床只会挂一台泵。
 
@@ -236,7 +244,8 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `POST` | `/api/sim/journey/once` | 跑一次门诊全链路，返回每一站结果 |
 | `POST` | `/api/sim/journey/start` / `stop` | 门诊链路常驻起停 |
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
-| `POST` | `/api/sim/device/swap/run` | 换泵动线（`pump` 指定、`battery` 压电量）：申请→审批→发放→旧泵充电 |
+| `POST` | `/api/sim/device/swap/run` | 换泵动线（`pump` 指定、`battery` 压电量）：拔电源→申请→审批→发放→旧泵下机 |
+| `POST` | `/api/sim/device/power` | 拔掉/接回市电（`device`、`mains`），插电款设备演示转备用电池 |
 | `POST` | `/api/sim/device/adopt` | 手工让一台泵上电出数（`device`/`bed`/`rate`/`remaining`） |
 | `POST` | `/api/sim/device/bind/sync` | 立即按 HIS 在用绑定同步一次（等价 10 秒巡检） |
 
@@ -246,6 +255,7 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 
 - [`docs/门诊全链路仿真规划.md`](docs/门诊全链路仿真规划.md)：就诊动线各站点的接口、字段与前置条件
 - [`docs/HIS全场景覆盖矩阵.md`](docs/HIS全场景覆盖矩阵.md)：按模块归并的 HIS 业务场景与自动化覆盖情况
+- [`docs/设备供配电方式.md`](docs/设备供配电方式.md)：哪些设备是插电款、哪些是电池款，断电/低电时的真实行为
 
 ## 已知限制
 

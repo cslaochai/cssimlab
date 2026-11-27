@@ -9,7 +9,13 @@ import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 
 /**
- * ICU 输液泵：有执行器，能上报滴速/余量/阻塞，也能被 HIS 远程调速、停泵。
+ * 床旁输液泵：<b>插电款</b>，内置电池只做后备。
+ * <ul>
+ *   <li>接着市电：电池常年满电，只有涓流维持，正常使用不会"用着用着没电"；</li>
+ *   <li>拔掉市电（转运、插座松脱、病区停电）：转电池供电，按放电速率掉电，到 20% 报低电、
+ *       到 0 停机——这才是真实会出现的"泵没电了"；</li>
+ *   <li>换下来的泵送设备科，插上插座就恢复，不需要"充电桩"这种设备。</li>
+ * </ul>
  * 液量按真实速率折算，阻塞/断电按概率随机发生；一瓶输完会等护士换瓶后继续，长期跑不会停。
  */
 public class InfusionDevice extends DeviceRuntime {
@@ -22,9 +28,10 @@ public class InfusionDevice extends DeviceRuntime {
 
     private double rate;          // ml/h
     private double remaining;     // ml
-    private double battery = 96;
-    /** 接充电桩：不输液、电量回升；充满后回到 IDLE 等下一次申领。 */
-    private boolean charging;
+    /** 内置后备电池电量：接市电时保持满电，拔电后才开始放。 */
+    private double battery = 100;
+    /** 是否接着市电（插电款设备的常态；拔掉才用电池）。 */
+    private boolean mains = true;
     private boolean lowNotified;
     private boolean emptyNotified;
     private boolean batteryDead;
@@ -34,6 +41,8 @@ public class InfusionDevice extends DeviceRuntime {
     private boolean nearEmptyNotified;
     private boolean doneNotified;
     private long refillAt;
+    /** 已下机、在设备科待用：只报电量，不再推进输液。 */
+    private boolean retired;
 
     public InfusionDevice(DevicePlatformProperties props, ScheduledExecutorService scheduler,
                           String id, String bed, double rate, double remaining) throws MqttException {
@@ -41,9 +50,23 @@ public class InfusionDevice extends DeviceRuntime {
         this.bed = bed;
         this.rate = rate;
         this.remaining = remaining;
-        this.battery = rnd.nextDouble(55, 99);
+        this.battery = 100;
         this.occlusionProb = probPerTick(props.getInfusionOcclusionPerHour(), false, props.getEventScale());
         this.powerLossProb = probPerTick(props.getInfusionPowerLossPerDay(), true, props.getFaultScale());
+        declarePower("mains_backup", "插电+后备电池");
+    }
+
+    @Override
+    public Integer batteryPct() {
+        return (int) Math.round(battery);
+    }
+
+    @Override
+    public Map<String, Object> snapshot() {
+        Map<String, Object> m = new LinkedHashMap<>(super.snapshot());
+        m.put("mains", mains);          // 市电是否接着：插电款的重点在这里，不在电量
+        m.put("retired", retired);
+        return m;
     }
 
     @Override
@@ -63,20 +86,25 @@ public class InfusionDevice extends DeviceRuntime {
             return;
         }
 
-        // 充电桩上的泵：不输液、电量回升，充满后待领用
-        if (charging) {
-            battery = Math.min(100, battery + props.getInfusionBatteryChargePerHour() * seconds / 3600.0);
-            if (battery >= 99.5) {
-                battery = 100;
-                charging = false;
-                lowNotified = false;
-                updateState("IDLE");
-                publishEvent("CHARGE_COMPLETE", "充电完成，电量 100%，可回共享池", 1);
-            } else {
-                updateState("CHARGING");
+        // 已下机在设备科待用：插着电、只报电量
+        if (retired) {
+            if (mains && battery < 100) {
+                battery = Math.min(100, battery + props.getInfusionBatteryChargePerHour() * seconds / 3600.0);
+                if (battery >= 100) {
+                    lowNotified = false;
+                }
             }
+            updateState("IDLE");
             publishTelemetry(batteryMetrics(0), null, null);
             return;
+        }
+
+        // 插电款常态：市电在，电池只是涓流维持；拔掉电源才用电池
+        if (mains && battery < 100) {
+            battery = Math.min(100, battery + props.getInfusionBatteryChargePerHour() * seconds / 3600.0);
+            if (battery > props.getInfusionLowBatteryPct() + 1) {
+                lowNotified = false;
+            }
         }
 
         // 断电：偶发，靠遗嘱通知 HIS，过一会儿自己上电重连
@@ -121,19 +149,19 @@ public class InfusionDevice extends DeviceRuntime {
             publishEvent("NEAR_EMPTY", "剩余液量不足 20ml，请准备换瓶", 1);
         }
 
-        // 电池按真实速率放电：未接市电时用内部电池，耗尽即停机（真实泵掉电会直接停泵）
-        if (!batteryDead) {
+        // 电池放电：只有拔掉市电才会放，耗尽即停机（真实泵掉电会直接停泵）
+        if (!mains && !batteryDead) {
             double drain = props.getInfusionBatteryDrainPerHour() * seconds / 3600.0;
             battery = Math.max(0, battery - drain);
             if (battery <= props.getInfusionLowBatteryPct() && !lowNotified) {
                 lowNotified = true;
                 publishEvent("BATTERY_LOW",
-                        String.format("电量 %d%%，请准备换泵或送充电桩", (int) Math.round(battery)), 2);
+                        String.format("市电已断开，后备电池 %d%%，请接回电源或换泵", (int) Math.round(battery)), 2);
             }
             if (battery <= 0 && !emptyNotified) {
                 batteryDead = true;
                 emptyNotified = true;
-                publishEvent("BATTERY_EMPTY", "电池耗尽，泵已停机，输液中断", 3);
+                publishEvent("BATTERY_EMPTY", "后备电池耗尽，泵已停机，输液中断", 3);
             }
         }
 
@@ -173,39 +201,77 @@ public class InfusionDevice extends DeviceRuntime {
         return values;
     }
 
-    /** 强制把电量打到某个值：演示"这台泵用了很久"时用，低于阈值会立刻发低电告警。 */
+    /** 强制把电量打到某个值：演示前要先 unplug，插着市电的泵电量本来就该是满的。 */
     public synchronized void setBattery(double pct) {
         this.battery = Math.max(0, Math.min(100, pct));
         this.lowNotified = false;
         this.emptyNotified = false;
         this.batteryDead = false;
         this.stopped = false;
-        if (battery <= props.getInfusionLowBatteryPct()) {
-            lowNotified = true;
-            publishEvent("BATTERY_LOW",
-                    String.format("电量 %d%%，请准备换泵或送充电桩", (int) Math.round(battery)), 2);
-        }
     }
 
-    /** 换机下机：拔管后送充电桩，电量开始回升，充满再回共享池。 */
-    public synchronized void swapOut(String reason) {
-        if (charging) {
+    /** 拔掉市电：转后备电池供电，开始放电（转运、插座被拔、病区停电）。 */
+    public synchronized void unplug(String reason) {
+        if (!mains) {
             return;
         }
-        charging = true;
+        mains = false;
+        publishEvent("POWER_LOST", reason == null ? "市电断开，转后备电池供电" : reason, 2);
+    }
+
+    /** 接回市电：电池回充，电量低导致的停机也随之解除。 */
+    public synchronized void plugIn(String reason) {
+        if (mains) {
+            return;
+        }
+        mains = true;
+        batteryDead = false;
+        stopped = false;
+        publishEvent("POWER_BACK", reason == null ? "已接回市电，电池回充" : reason, 1);
+        updateState("RUNNING");
+    }
+
+    /** 换机下机：拔管下机、送设备科，插在设备科插座上养护，等下一次申领。 */
+    public synchronized void swapOut(String reason) {
+        if (retired) {
+            return;
+        }
+        retired = true;
+        mains = true;
         stopped = true;
         batteryDead = false;
         occludedUntil = 0;
         publishEvent("SWAP_OUT", reason, 1);
-        updateState("CHARGING");
+        updateState("IDLE");
+    }
+
+    /** 设备科再次发放：清掉下机状态，插电上岗，按新速率/余量继续。 */
+    public synchronized void recommission(double rate, double remaining) {
+        this.rate = rate;
+        this.remaining = remaining;
+        this.retired = false;
+        this.mains = true;
+        this.stopped = false;
+        this.batteryDead = false;
+        this.occludedUntil = 0;
+        this.lowNotified = false;
+        this.emptyNotified = false;
+        this.doneNotified = false;
+        this.nearEmptyNotified = false;
+        this.battery = 100;
+        updateState("RUNNING");
     }
 
     public synchronized double batteryLevel() {
         return battery;
     }
 
-    public boolean isCharging() {
-        return charging;
+    public boolean isMains() {
+        return mains;
+    }
+
+    public boolean isRetired() {
+        return retired;
     }
 
     public synchronized double rateValue() {

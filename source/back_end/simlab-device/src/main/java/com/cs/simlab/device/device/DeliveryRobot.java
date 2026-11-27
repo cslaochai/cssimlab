@@ -28,6 +28,17 @@ public class DeliveryRobot extends DeviceRuntime {
         super(props, scheduler, "robot", id, intervalMs);
         this.homeArea = homeArea;
         this.node = 0;
+        declarePower("battery_dock", "电池·回桩充电");
+    }
+
+    @Override
+    public Integer batteryPct() {
+        return (int) Math.round(battery);
+    }
+
+    /** 机器人不换电，电量低是自己回桩充电；这里只是把演示用的电量压下去。 */
+    public synchronized void setBattery(double pct) {
+        this.battery = Math.max(0, Math.min(100, pct));
     }
 
     @Override

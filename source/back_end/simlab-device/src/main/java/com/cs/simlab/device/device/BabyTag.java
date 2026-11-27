@@ -22,6 +22,9 @@ public class BabyTag extends DeviceRuntime {
     private int battery;
     private boolean tamper;
     private boolean matched = true;
+    /** 低电只提醒一次，别每 5 秒往护士站刷一条。 */
+    private boolean lowNotified;
+    private boolean emptyNotified;
     /** 离开授权区域的起始时刻；抱婴外出是短暂行为，超过 OUT_MAX_MS 自动回房，避免演示里"一直躺在走廊" */
     private long outSince;
     private static final long OUT_MAX_MS = 90_000L;
@@ -34,6 +37,30 @@ public class BabyTag extends DeviceRuntime {
         this.area = room;
         this.rssi = -55 - rnd.nextInt(0, 12);
         this.battery = (int) rnd.nextDouble(45, 95);
+        declarePower("battery", "电池·换电");
+    }
+
+    @Override
+    public Integer batteryPct() {
+        return battery;
+    }
+
+    /** 现场换电池/换腕带：电量复位、配对与防拆状态重置。 */
+    @Override
+    public synchronized boolean replaceBattery(String operator) {
+        battery = 100;
+        lowNotified = false;
+        emptyNotified = false;
+        publishEvent("BATTERY_REPLACED",
+                (operator == null ? "" : operator + " ") + "已更换腕带电池，电量恢复 100%", 1);
+        return true;
+    }
+
+    /** 演示用：电量压到指定值，下一次上报触发换电提醒。 */
+    public synchronized void setBattery(int pct) {
+        this.battery = Math.max(0, Math.min(100, pct));
+        this.lowNotified = false;
+        this.emptyNotified = false;
     }
 
     @Override
@@ -80,9 +107,14 @@ public class BabyTag extends DeviceRuntime {
             }
         }
 
-        battery = Math.max(2, battery - (chance(0.02) ? 1 : 0));
-        if (battery < 15) {
-            publishEvent("LOW_BATTERY", "腕带电量 " + battery + "%", 2);
+        battery = Math.max(0, battery - (chance(0.02) ? 1 : 0));
+        if (battery <= 20 && !lowNotified) {
+            lowNotified = true;
+            publishEvent("LOW_BATTERY", "腕带电量 " + battery + "%，请护士更换腕带/电池", 2);
+        }
+        if (battery <= 2 && !emptyNotified) {
+            emptyNotified = true;
+            publishEvent("BATTERY_EMPTY", "腕带电量耗尽，定位与配对已失效", 3);
         }
 
         boolean out = !area.equals(room);

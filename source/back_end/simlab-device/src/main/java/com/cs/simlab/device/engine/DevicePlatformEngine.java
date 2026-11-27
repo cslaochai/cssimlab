@@ -3,6 +3,7 @@ package com.cs.simlab.device.engine;
 import com.cs.simlab.device.config.DevicePlatformProperties;
 import com.cs.simlab.device.device.AirDisinfector;
 import com.cs.simlab.device.device.AssetBeacon;
+import com.cs.simlab.device.device.BabyTag;
 import com.cs.simlab.device.device.BedSensor;
 import com.cs.simlab.device.device.ColdChainDevice;
 import com.cs.simlab.device.device.DeliveryRobot;
@@ -233,7 +234,7 @@ public class DevicePlatformEngine {
     public synchronized InfusionDevice adoptInfusion(String deviceId, String bed, double rate, double remaining) throws Exception {
         DeviceRuntime exists = find(deviceId);
         if (exists instanceof InfusionDevice pump) {
-            pump.setBattery(100);
+            pump.recommission(rate, remaining);
             return pump;
         }
         if (scheduler == null) {
@@ -269,6 +270,77 @@ public class DevicePlatformEngine {
         DeviceRuntime d = find(deviceId);
         if (d instanceof InfusionDevice pump) {
             pump.setBattery(pct);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 演示用：把任意"电池款"设备的电量压到指定值（0~100），等下一次上报触发换电提醒。
+     * 泵是插电款，压电量前要先 unplug，否则电池本来就在涓流满电。
+     */
+    public boolean forceBatteryPct(String deviceId, double pct) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.setBattery(pct);
+            return true;
+        }
+        if (d instanceof AssetBeacon beacon) {
+            beacon.setBattery(pct);
+            return true;
+        }
+        if (d instanceof BabyTag tag) {
+            tag.setBattery((int) Math.round(pct));
+            return true;
+        }
+        if (d instanceof DeliveryRobot robot) {
+            robot.setBattery(pct);
+            return true;
+        }
+        return false;
+    }
+
+    /** 现场换电：只有"电池·换电"的设备能换，插电款和回桩充电的机器人返回 false。 */
+    public boolean replaceBattery(String deviceId, String operator) {
+        DeviceRuntime d = find(deviceId);
+        return d != null && d.batteryReplaceable() && d.replaceBattery(operator);
+    }
+
+    /** 电池款清单（含电量/是否可换电），换电调度台和看板直接用。 */
+    public List<Map<String, Object>> batteryDevices() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (DeviceRuntime d : devices) {
+            if (d.batteryPct() == null) {
+                continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("deviceId", d.getId());
+            m.put("deviceType", d.getType());
+            m.put("powerType", d.snapshot().get("powerType"));
+            m.put("powerTypeLabel", d.snapshot().get("powerTypeLabel"));
+            m.put("battery", d.batteryPct());
+            m.put("replaceable", d.batteryReplaceable());
+            m.put("state", d.snapshot().get("state"));
+            list.add(m);
+        }
+        return list;
+    }
+
+    /** 拔掉市电（转运/插座松脱/停电）：转后备电池，开始放电。 */
+    public boolean unplug(String deviceId, String reason) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.unplug(reason);
+            return true;
+        }
+        return false;
+    }
+
+    /** 接回市电：电池回充、低电停机解除。 */
+    public boolean plugIn(String deviceId, String reason) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.plugIn(reason);
             return true;
         }
         return false;

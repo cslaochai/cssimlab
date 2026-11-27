@@ -209,6 +209,69 @@ public class SimController {
         return out;
     }
 
+    /** 设备实时快照（type 可过滤 infusion/asset/robot 等），看板与联调用。 */
+    @GetMapping("/device/list")
+    public Map<String, Object> deviceList(@RequestParam(required = false) String type) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", journey.deviceSnapshot(type));
+        return out;
+    }
+
+    /** 电池款设备台账：供电方式 + 实时电量 + 是否靠换电恢复。 */
+    @GetMapping("/device/battery")
+    public Map<String, Object> deviceBattery() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", journey.batteryDevices());
+        return out;
+    }
+
+    /** 演示用：把电池款设备电量压到指定值，触发"该换电池了"的提醒。 */
+    @PostMapping("/device/battery/force")
+    public Map<String, Object> deviceBatteryForce(@RequestParam String device,
+                                                  @RequestParam(defaultValue = "12") double pct) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.forceBattery(device, pct));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 现场换电：护士/设备科换电池或换腕带，设备继续用，绑定关系不动。 */
+    @PostMapping("/device/battery/replace")
+    public Map<String, Object> deviceBatteryReplace(@RequestParam String device,
+                                                    @RequestParam(required = false) String operator) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.replaceBattery(device, operator));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 拔掉/接回市电（插电款设备）：mains=false 转后备电池开始放电。 */
+    @PostMapping("/device/power")
+    public Map<String, Object> devicePower(@RequestParam String device,
+                                           @RequestParam(defaultValue = "true") boolean mains) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.setMains(device, mains));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 手工上电一台泵（备用泵首次上线），验证用。 */
     @PostMapping("/device/adopt")
     public Map<String, Object> deviceAdopt(@RequestParam String device,

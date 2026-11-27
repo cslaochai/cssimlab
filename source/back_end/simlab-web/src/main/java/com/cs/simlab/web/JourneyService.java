@@ -529,11 +529,13 @@ public class JourneyService {
             String admissionId = str(targetBind.get("admissionId"));
             String wardId = str(targetBind.get("wardId"));
 
-            // 2. 电量压到演示阈值（默认 15%），HIS 侧立刻能看到低电告警
+            // 2. 输液泵是插电款：先拔掉市电（转运/插座松脱/停电），后备电池才开始放；
+            //    再把电量压到演示阈值（默认 15%），HIS 侧立刻能看到低电告警
+            devices.unplug(oldNo, "床旁市电断开（转运/插座松脱），转后备电池供电");
             double pct = battery == null ? 15 : Math.max(1, Math.min(99, battery));
             devices.forceBattery(oldNo, pct);
-            steps.add(step("泵电量降至临界", true,
-                    oldNo + " 电量 " + (int) pct + "%（" + devices.find(oldNo).snapshot().get("state") + "），已上报 BATTERY_LOW"));
+            steps.add(step("拔电源 · 后备电池临界", true,
+                    oldNo + " 市电断开，电池 " + (int) pct + "%（" + devices.find(oldNo).snapshot().get("state") + "），已上报 BATTERY_LOW"));
 
             // 3. 共享池目录：挑"输液泵"
             CallResult catalog = http.get("/iot/deviceRental/catalog", nurse.token());
@@ -619,10 +621,10 @@ public class JourneyService {
                 rate = Math.max(1, oldPump.rateValue());
                 remaining = Math.max(1, oldPump.remainingValue());
             }
-            devices.swapOutInfusion(oldNo, "电量耗尽换机，护士拔管送充电桩");
+            devices.swapOutInfusion(oldNo, "电量低换机，拔管下机送设备科");
             devices.adoptInfusion(newNo, bedNo, rate, remaining);
             steps.add(step("旧机下机 / 新机接管", true,
-                    oldNo + " → CHARGING；" + newNo + " 在 " + bedNo + " 以 " + (int) rate + " ml/h 续输"));
+                    oldNo + " → IDLE（设备科插电待用）；" + newNo + " 在 " + bedNo + " 以 " + (int) rate + " ml/h 续输"));
 
             out.put("ok", true);
             out.put("orderId", orderId);
@@ -657,10 +659,7 @@ public class JourneyService {
 
     private double batteryOf(String deviceNo) {
         var d = devices.find(deviceNo);
-        if (d instanceof InfusionDevice pump) {
-            return pump.batteryLevel();
-        }
-        return 100;
+        return d == null || d.batteryPct() == null ? -1 : d.batteryPct();
     }
 
     private Map<String, Object> step(String name, boolean ok, String detail) {
@@ -748,6 +747,34 @@ public class JourneyService {
         }
     }
 
+    /** 设备实时快照（按类型过滤），看板与联调用。 */
+    public List<Map<String, Object>> deviceSnapshot(String type) {
+        List<Map<String, Object>> all = devices.snapshot();
+        if (type == null || type.isBlank()) {
+            return all;
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> d : all) {
+            if (type.equals(d.get("deviceType"))) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** 拔掉/接回市电：插电款设备演示"转运、插座松脱、停电"时用。 */
+    public Map<String, Object> setMains(String deviceId, boolean on) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ok = on
+                ? devices.plugIn(deviceId, "护士接回市电，电池回充")
+                : devices.unplug(deviceId, "护士拔掉市电（转运/插座松脱），转后备电池");
+        out.put("ok", ok);
+        out.put("device", deviceId);
+        out.put("mains", on);
+        out.put("battery", batteryOf(deviceId));
+        return out;
+    }
+
     /** 手工把某台泵"上电上岗"（设备科发放后备用泵第一次出数），不改 HIS 绑定。 */
     public Map<String, Object> adoptDevice(String deviceId, String bed, double rate, double remaining) {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -760,6 +787,36 @@ public class JourneyService {
             out.put("ok", false);
             out.put("message", e.getMessage());
         }
+        return out;
+    }
+
+    /** 电池款设备清单（电量 + 是否靠换电恢复），换电调度台/看板用。 */
+    public List<Map<String, Object>> batteryDevices() {
+        return devices.batteryDevices();
+    }
+
+    /** 演示用：把电池款设备的电量压到指定值，下一次上报就会触发换电提醒。 */
+    public Map<String, Object> forceBattery(String deviceId, double pct) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ok = devices.forceBatteryPct(deviceId, pct);
+        out.put("ok", ok);
+        out.put("device", deviceId);
+        out.put("battery", batteryOf(deviceId));
+        out.put("message", ok ? "" : "该设备没有电池或编号不存在");
+        return out;
+    }
+
+    /**
+     * 现场换电：护士/设备科到床边换电池（或换腕带），设备侧电量复位、继续工作，
+     * <b>绑定关系不动</b>——换电不是换机，HIS 里不会产生解绑/申领单据。
+     */
+    public Map<String, Object> replaceBattery(String deviceId, String operator) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ok = devices.replaceBattery(deviceId, operator == null ? "设备科" : operator);
+        out.put("ok", ok);
+        out.put("device", deviceId);
+        out.put("battery", batteryOf(deviceId));
+        out.put("message", ok ? "换电完成，设备继续在用" : "该设备不是电池款（插电款换电没有意义）");
         return out;
     }
 

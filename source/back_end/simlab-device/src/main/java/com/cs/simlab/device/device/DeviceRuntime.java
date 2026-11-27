@@ -47,6 +47,13 @@ public abstract class DeviceRuntime implements AutoCloseable {
     protected volatile Map<String, Object> metrics = Map.of();
     protected volatile long lastReportMillis = System.currentTimeMillis();
 
+    /**
+     * 供电方式：mains 插电 / mains_backup 插电+后备电池 / battery 电池（换电） / battery_dock 电池（回桩充电）。
+     * 它是设备的静态属性，落在台账/看板上，和"实时电量"一起看才能判断该不该派人去换电。
+     */
+    protected volatile String powerType = "mains";
+    protected volatile String powerTypeLabel = "插电";
+
     protected DeviceRuntime(DevicePlatformProperties props, ScheduledExecutorService scheduler, String type, String id, long intervalMs)
             throws MqttException {
         this.intervalMs = intervalMs;
@@ -325,9 +332,39 @@ public abstract class DeviceRuntime implements AutoCloseable {
         m.put("deviceId", id);
         m.put("deviceType", type);
         m.put("state", state);
+        m.put("powerType", powerType);
+        m.put("powerTypeLabel", powerTypeLabel);
+        Integer pct = batteryPct();
+        if (pct != null) {
+            m.put("battery", pct);
+        }
         m.put("metrics", metrics);
         m.put("lastReport", LocalDateTime.now().format(TS));
         return m;
+    }
+
+    /** 声明本设备的供电方式（子类构造时调用一次）。 */
+    protected void declarePower(String code, String label) {
+        this.powerType = code;
+        this.powerTypeLabel = label;
+    }
+
+    /** 电池款剩余电量（%）；插电款返回 null——插电款没有"电量耗尽"这回事。 */
+    public Integer batteryPct() {
+        return null;
+    }
+
+    /** 电池款是否靠"换电"恢复（信标、腕带是；机器人是回桩充电，不是换电）。 */
+    public boolean batteryReplaceable() {
+        return "battery".equals(powerType);
+    }
+
+    /**
+     * 现场换电/换标签：护士或设备科把新电池装上，设备侧电量复位、继续工作，绑定关系不动。
+     * 只有电池款实现；插电款返回 false（插电款没电是"插座/停电"问题，不是换电池）。
+     */
+    public synchronized boolean replaceBattery(String operator) {
+        return false;
     }
 
     @Override

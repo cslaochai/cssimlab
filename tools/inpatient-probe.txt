@@ -1,0 +1,28 @@
+BASE http://127.0.0.1:8081
+LOGIN admin(admin) -> ok eyJhbGciOiJIUzUx...
+LOGIN respdoc(luoherui) -> ok eyJhbGciOiJIUzUx...
+LOGIN doctor(wangyong) -> ok eyJhbGciOiJIUzUx...
+LOGIN cashier(fengxuejing) -> ok eyJhbGciOiJIUzUx...
+LOGIN nurse1(caitong) -> ok eyJhbGciOiJIUzUx...
+LOGIN nurse2(liming) -> ok eyJhbGciOiJIUzUx...
+LOGIN pharmacist(yangsufen) -> ok eyJhbGciOiJIUzUx...
+NET	respdoc	在院患者分页	GET /api/patient/inpatient/listPage?admitStatus=1&pageNum=1&pageSize=1	http=-1 biz=	HttpTimeoutException request timed out
+OK	respdoc	病区列表	GET /api/patient/inpatient/ward/list	http=200 biz=200	操作成功
+OK	respdoc	床位列表	GET /api/patient/inpatient/bed/list?wardId=1&bedStatus=1	http=200 biz=200	操作成功
+NET	respdoc	医嘱分页	GET /api/patient/inpatient/order/listPage?pageNum=1&pageSize=1	http=-1 biz=	HttpTimeoutException request timed out
+NET	respdoc	开立医嘱	POST /api/patient/inpatient/order/save	http=-1 biz=	HttpTimeoutException request timed out
+NET	nurse1	护士校对	POST /api/patient/inpatient/order/verify	http=-1 biz=	HttpTimeoutException request timed out
+NET	nurse1	待执行队列	GET /api/patient/inpatient/order/execPendingList?pageNum=1&pageSize=1	http=-1 biz=	HttpTimeoutException request timed out
+NET	nurse1	执行并计费	POST /api/patient/inpatient/order/exec/complete	http=-1 biz=	HttpTimeoutException request timed out
+NET	respdoc	带药开立	POST /api/patient/dischargeDrug/upsert	http=-1 biz=	HttpTimeoutException request timed out
+NET	pharmacist	带药发药	POST /api/patient/dischargeDrug/dispense	http=-1 biz=	HttpTimeoutException request timed out
+OK	cashier	预交金余额	GET /api/charge/inpatient/account/prepay/balance?admissionId=1	http=200 biz=200	操作成功
+NET	cashier	收预交金	POST /api/charge/inpatient/account/prepay/save	http=-1 biz=	HttpTimeoutException request timed out
+NET	cashier	住院日清单	GET /api/charge/inpatient/account/dailyBill?admissionId=1	http=-1 biz=	HttpTimeoutException request timed out
+REJECT	cashier	结算试算	GET /api/charge/inpatient/account/settlement/preview?admissionId=1	http=400 biz=400	缺少必填参数：settleMode
+NET	cashier	出院结算	POST /api/charge/inpatient/account/settlement/settle	http=-1 biz=	HttpTimeoutException request timed out
+NET	cashier	住院账务概览	GET /api/charge/inpatient/account/summary?admissionId=1	http=-1 biz=	HttpTimeoutException request timed out
+AUTH	cashier	欠费策略	GET /api/charge/inpatient/arrears/policy	http=403 biz=403	没有权限访问
+NET	respdoc	办理出院	POST /api/patient/inpatient/discharge	http=-1 biz=	HttpTimeoutException request timed out
+NET	respdoc	病案首页	GET /api/patient/inpatient/record/page?admissionId=1	http=-1 biz=	HttpTimeoutException request timed out
+NET	admin	DRG 报表	GET /api/report/drg/list?pageNum=1&pageSize=1	http=-1 biz=	HttpTimeoutException request timed out

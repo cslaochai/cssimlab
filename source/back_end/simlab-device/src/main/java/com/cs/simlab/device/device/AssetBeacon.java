@@ -42,6 +42,28 @@ public class AssetBeacon extends DeviceRuntime {
         this.battery = rnd.nextDouble(30, 99);
         this.rssi = -45 + rnd.nextInt(10);
         this.moveProb = probPerTick(props.getAssetMovePerHour(), false, props.getEventScale());
+        declarePower("battery", "电池·换电");
+    }
+
+    @Override
+    public Integer batteryPct() {
+        return (int) Math.round(battery);
+    }
+
+    /** 现场换电池：电量复位，继续定位，绑定关系不动。 */
+    @Override
+    public synchronized boolean replaceBattery(String operator) {
+        battery = 100;
+        lowBatteryNotified = false;
+        publishEvent("BATTERY_REPLACED",
+                (operator == null ? "" : operator + " ") + "已更换信标电池，电量恢复 100%", 1);
+        return true;
+    }
+
+    /** 演示用：把信标电量压到指定值，等下一次上报触发换电提醒。 */
+    public synchronized void setBattery(double pct) {
+        this.battery = Math.max(0, Math.min(100, pct));
+        this.lowBatteryNotified = false;
     }
 
     @Override

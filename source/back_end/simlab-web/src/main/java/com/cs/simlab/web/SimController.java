@@ -24,11 +24,14 @@ public class SimController {
 
     private final BizSimulationEngine engine;
     private final JourneyService journey;
+    private final InfusionService infusion;
     private final BizSimProperties props;
 
-    public SimController(BizSimulationEngine engine, JourneyService journey, BizSimProperties props) {
+    public SimController(BizSimulationEngine engine, JourneyService journey,
+                         InfusionService infusion, BizSimProperties props) {
         this.engine = engine;
         this.journey = journey;
+        this.infusion = infusion;
         this.props = props;
     }
 
@@ -301,6 +304,63 @@ public class SimController {
             out.put("code", 500);
             out.put("message", e.getMessage());
         }
+        return out;
+    }
+
+    /** 门诊输液室：跑一位患者的完整在院过程（建档→治疗单→入座→皮试→输注→巡视→结束→打卡缴费）。 */
+    @PostMapping("/infusion/once")
+    public Map<String, Object> infusionOnce(@RequestParam(defaultValue = "false") boolean skinTest,
+                                            @RequestParam(defaultValue = "3") int durationMinutes,
+                                            @RequestParam(defaultValue = "true") boolean treatment) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", infusion.once(skinTest, durationMinutes, treatment));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 门诊输液室常驻仿真：按到院间隔持续收人；minutes>0 时到点停止收人（在院患者继续走完）。 */
+    @PostMapping("/infusion/start")
+    public Map<String, Object> infusionStart(@RequestParam(required = false, defaultValue = "0") Integer minutes) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("message", "已启动");
+            out.put("data", infusion.start(minutes == null ? 0 : minutes));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    @PostMapping("/infusion/stop")
+    public Map<String, Object> infusionStop() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("message", "已停止收人（在院患者继续走完）");
+        out.put("data", infusion.stop());
+        return out;
+    }
+
+    @GetMapping("/infusion/status")
+    public Map<String, Object> infusionStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", infusion.status());
+        return out;
+    }
+
+    /** 只看输液室实时占用（HIS 看板口径）。 */
+    @GetMapping("/infusion/room")
+    public Map<String, Object> infusionRoom() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", infusion.roomSnapshot());
         return out;
     }
 

@@ -15,6 +15,10 @@ cs-platform:
   # producer = 造数上报；consumer = 只订阅打印（HIS 视角）
   role: producer
 
+  # 同一 broker 只允许一个生产者在跑。两个实例同时跑会让同一 deviceNo 出现两条时间轴：
+  # 载重一秒 0、一秒 10kg，空闲看着只剩一两秒。要故意双开调试就改成 false。
+  single-instance: true
+
   # 随机种子：0 = 每次不同；填正数可复现同一场"事故序列"
   seed: 0
 
@@ -96,7 +100,7 @@ cs-platform:
     uv:                       # 空气消毒机：运行时长、灯管寿命、滤网、房间有人
       count: 4
       interval-ms: 30000
-    robot:                    # 送药机器人：任务、位置、电量、载重
+    robot:                    # 送药机器人：任务单、位置、电量、载重（逐箱装/卸，3 秒一采样看得出阶梯）
       count: 2
       interval-ms: 3000
 
@@ -698,6 +702,56 @@ cs-sim:
   auto-mode: loop
   auto-concurrency: 4
   auto-minutes: 0
+
+  # 门诊输液室（M10）：一条持续在院的流，不是点一下就完。
+  # 到院间隔/输液时长都按真实口径配；想把 1~3 小时压成几分钟看周转，把 time-scale 调到 10。
+  infusion:
+    auto-start: false            # 随进程自动开输液室（配合上面的 auto-start 一起用）
+    nurse-dept-id: 19580005      # 输液室归口科室（治疗单由该科护士开，HIS 按科室数据范围校验）
+    nurse-username: luweibin     # 心血管内科护士：medtech:infusion:* + opd:treatmentStation:*
+    with-treatment: true         # 连「挂号→治疗申请→打卡计费→缴费」一起造；false 只造输液单
+    treatment-item-keyword: 静脉输液
+    treatment-item-id: 400003
+    arrival-min-seconds: 420     # 隔 7~14 分钟来一个（按 20 个座位、输液 1~3 小时估算的稳态节奏）
+    arrival-max-seconds: 840
+    duration-min-minutes: 60
+    duration-max-minutes: 180
+    time-scale: 1.0              # 1=真实时间；10=6~18 分钟输完，方便看座位周转
+    round-min-minutes: 15        # 巡视间隔
+    round-max-minutes: 30
+    skin-test-ratio: 0.12        # 青霉素类皮试比例；观察窗 15 分钟压不了，倍速>2 时自动跳过
+    skin-test-positive-ratio: 0.05
+    adverse-ratio: 0.02          # 输液反应
+    cancel-ratio: 0.02           # 中途停止/转留观
+    max-waiting: 8
+    max-seat-wait-minutes: 30
+    business-start: "08:00"
+    business-end: "21:00"
+    drugs:
+      - name: "0.9%氯化钠注射液 250ml + 注射用头孢曲松钠 2g"
+        skin-test: false
+        volume: 250
+        drip-rate: 60
+      - name: "5%葡萄糖注射液 250ml + 维生素C注射液 2g"
+        skin-test: false
+        volume: 250
+        drip-rate: 50
+      - name: "0.9%氯化钠注射液 100ml + 注射用青霉素钠 80万U"
+        skin-test: true
+        volume: 100
+        drip-rate: 45
+      - name: "复方氯化钠注射液 500ml"
+        skin-test: false
+        volume: 500
+        drip-rate: 70
+      - name: "0.9%氯化钠注射液 250ml + 注射用奥美拉唑钠 40mg"
+        skin-test: false
+        volume: 250
+        drip-rate: 55
+      - name: "甘露醇注射液 250ml"
+        skin-test: false
+        volume: 250
+        drip-rate: 80
 
 
 

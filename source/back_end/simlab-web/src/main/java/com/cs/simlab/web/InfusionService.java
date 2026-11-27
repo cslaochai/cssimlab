@@ -1,0 +1,368 @@
+package com.cs.simlab.web;
+
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.InfusionRunner;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * 门诊输液室（M10）常驻仿真：输液室不像挂号那样「点一下就完」，它是一条持续在院的流。
+ *
+ * <p>调度器按到院间隔收人（隔几分钟一个），先看输液室还有没有空座——满了就不再收，
+ * 避免在内存里堆一堆「已经建了档但永远坐不下」的假患者；收下的人各自一条虚拟线程，
+ * 真的等 1~3 小时输完、巡视、拔针、打卡、缴费。所有时间口径由 {@code cs-sim.infusion} 配。
+ */
+@Component
+public class InfusionService {
+
+    private static final Logger log = LoggerFactory.getLogger(InfusionService.class);
+    private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+    private final BizSimProperties props;
+    private final JourneyService journey;
+    private final JsonHttp http;
+
+    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+    private volatile boolean running;
+    private volatile Thread scheduler;
+    private volatile Instant startedAt;
+    private volatile Instant stopSchedulingAt;
+    /** 最近一次看板里的座位总数（判断「满座不再收人」） */
+    private volatile int seatTotal;
+    private volatile int seatFree;
+
+    private final LongAdder arrivals = new LongAdder();
+    private final LongAdder skippedFull = new LongAdder();
+    private final LongAdder completed = new LongAdder();
+    private final LongAdder cancelled = new LongAdder();
+    private final LongAdder skinPositive = new LongAdder();
+    private final LongAdder aborted = new LongAdder();
+    private final LongAdder rounds = new LongAdder();
+    private final LongAdder charged = new LongAdder();
+    private final LongAdder paid = new LongAdder();
+    private final LongAdder failed = new LongAdder();
+    private final LongAdder active = new LongAdder();
+
+    private final List<Map<String, Object>> recent = new CopyOnWriteArrayList<>();
+    private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
+    private volatile String boardError = "";
+
+    public InfusionService(BizSimProperties props, JourneyService journey) {
+        this.props = props;
+        this.journey = journey;
+        this.http = new JsonHttp(props.getBaseUrl());
+    }
+
+    // ── 生命周期 ────────────────────────────────────────────
+
+    /** 手动跑一位患者（演示/验收用）：同步返回整条轨迹，不等调度器。 */
+    public synchronized Map<String, Object> once(boolean skinTest, int durationMinutes, boolean withTreatment) {
+        ensureInit();
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        int minutes = durationMinutes > 0 ? durationMinutes : Math.max(1, cfg.getDurationMinMinutes());
+        InfusionRunner.Run run = new InfusionRunner(props, http, journey.masterData(), journey.pool())
+                .run(skinTest, minutes, withTreatment);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", run.success());
+        out.put("stage", run.stage());
+        out.put("reason", run.reason());
+        out.put("data", run.data());
+        out.put("steps", run.steps().stream().map(s -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("step", s.step());
+            m.put("ok", s.ok());
+            m.put("code", s.code());
+            if (!s.ok()) {
+                m.put("message", s.message());
+            }
+            m.put("ms", s.ms());
+            return m;
+        }).toList());
+        record(run);
+        return out;
+    }
+
+    public synchronized Map<String, Object> start(int minutes) {
+        if (running) {
+            return status();
+        }
+        ensureInit();
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        running = true;
+        startedAt = Instant.now();
+        stopSchedulingAt = minutes > 0 ? Instant.now().plus(Duration.ofMinutes(minutes)) : null;
+        scheduler = Thread.ofPlatform().name("infusion-scheduler").daemon(true).start(this::loop);
+        log.info("门诊输液仿真启动：到院 {}-{}s、输液 {}-{}min、倍速 {}、座位 {}（空 {}）",
+                cfg.getArrivalMinSeconds(), cfg.getArrivalMaxSeconds(),
+                cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes(), cfg.getTimeScale(),
+                seatTotal, seatFree);
+        return status();
+    }
+
+    public synchronized Map<String, Object> stop() {
+        running = false;
+        Thread s = scheduler;
+        if (s != null) {
+            s.interrupt();
+        }
+        log.info("门诊输液仿真停止收人（已在输液的患者继续走完，不打断在院过程）");
+        return status();
+    }
+
+    private void ensureInit() {
+        if (journey.pool() == null || journey.masterData() == null) {
+            log.info("门诊输液首次启动，先初始化岗位与号源池");
+            journey.init();
+        }
+    }
+
+    private void loop() {
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        try {
+            while (running) {
+                if (stopSchedulingAt != null && Instant.now().isAfter(stopSchedulingAt)) {
+                    log.info("门诊输液仿真到达设定时长，停止收人");
+                    running = false;
+                    break;
+                }
+                if (!inBusinessHours(cfg)) {
+                    sleepSeconds(60);
+                    continue;
+                }
+                // 满座就不收：真实输液室没座时患者在走廊等，这里不造「永远坐不下」的患者
+                refreshSeatSnapshot();
+                if (seatTotal > 0 && seatFree <= 0) {
+                    skippedFull.increment();
+                    sleepSeconds(30);
+                    continue;
+                }
+                arrivals.increment();
+                workers.submit(this::runOne);
+                double scale = Math.max(0.5, cfg.getTimeScale());
+                int min = Math.max(10, (int) (cfg.getArrivalMinSeconds() / scale));
+                int max = Math.max(min, (int) (cfg.getArrivalMaxSeconds() / scale));
+                sleepSeconds(ThreadLocalRandom.current().nextInt(min, max + 1));
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        log.info("门诊输液调度器退出");
+    }
+
+    private void runOne() {
+        active.increment();
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        int duration = ThreadLocalRandom.current().nextInt(
+                Math.min(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()),
+                Math.max(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()) + 1);
+        try {
+            InfusionRunner.Run run = new InfusionRunner(props, http, journey.masterData(), journey.pool())
+                    .run(false, duration, cfg.isWithTreatment());
+            record(run);
+        } catch (Exception e) {
+            failed.increment();
+            addFailure("-", "运行异常", e.getClass().getSimpleName() + ": " + e.getMessage());
+            log.warn("门诊输液患者运行异常：{}", e.getMessage());
+        } finally {
+            active.decrement();
+        }
+    }
+
+    private void record(InfusionRunner.Run run) {
+        Map<String, Object> data = run.data();
+        String status = String.valueOf(data.getOrDefault("status", "未知"));
+        if (run.success()) {
+            if (status.contains("已完成")) {
+                completed.increment();
+            } else if (status.contains("皮试阳性") || status.contains("取消")) {
+                cancelled.increment();
+            }
+            if ("阳性".equals(data.get("skinTestResult"))) {
+                skinPositive.increment();
+            }
+            if (Boolean.TRUE.equals(data.get("treatmentCharged"))) {
+                charged.increment();
+            }
+            Object r = data.get("rounds");
+            if (r instanceof Number n) {
+                rounds.add(n.longValue());
+            }
+            for (InfusionRunner.Step s : run.steps()) {
+                if (s.ok() && s.step().startsWith("缴")) {
+                    paid.increment();
+                }
+            }
+        } else {
+            aborted.increment();
+        }
+        // 失败步骤单独记：输液完成了但治疗费没记上，是「流程跑通、链路没通」，要看得到
+        for (InfusionRunner.Step s : run.steps()) {
+            if (!s.ok()) {
+                failed.increment();
+                addFailure(String.valueOf(data.getOrDefault("patientName", "-")), s.step(), s.message());
+            }
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("at", HHMM.format(LocalTime.now()));
+        m.put("patient", data.getOrDefault("patientName", "-"));
+        m.put("age", data.get("age"));
+        m.put("seat", data.getOrDefault("seatNo", "-"));
+        m.put("infusionNo", data.getOrDefault("infusionNo", "-"));
+        m.put("status", status);
+        m.put("drip", data.get("drugSummary"));
+        m.put("durationSec", data.get("durationSec"));
+        m.put("rounds", data.get("rounds"));
+        m.put("treatmentCharged", data.get("treatmentCharged"));
+        m.put("success", run.success());
+        if (!run.success() && run.reason() != null && !run.reason().isBlank()) {
+            m.put("reason", run.reason());
+        }
+        recent.add(0, m);
+        while (recent.size() > 40) {
+            recent.remove(recent.size() - 1);
+        }
+    }
+
+    private void addFailure(String patient, String step, String message) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("at", HHMM.format(LocalTime.now()));
+        m.put("patient", patient);
+        m.put("step", step);
+        m.put("message", message == null ? "" : message);
+        failures.add(0, m);
+        while (failures.size() > 30) {
+            failures.remove(failures.size() - 1);
+        }
+    }
+
+    // ── 看板 ────────────────────────────────────────────────
+
+    public Map<String, Object> status() {
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("running", running);
+        m.put("uptimeSec", startedAt == null ? 0
+                : Duration.between(startedAt, Instant.now()).getSeconds());
+        m.put("remainingSec", stopSchedulingAt == null ? -1
+                : Math.max(0, Duration.between(Instant.now(), stopSchedulingAt).getSeconds()));
+        m.put("activePatients", active.sum());
+        Map<String, Object> conf = new LinkedHashMap<>();
+        conf.put("arrivalSeconds", cfg.getArrivalMinSeconds() + "-" + cfg.getArrivalMaxSeconds());
+        conf.put("durationMinutes", cfg.getDurationMinMinutes() + "-" + cfg.getDurationMaxMinutes());
+        conf.put("timeScale", cfg.getTimeScale());
+        conf.put("roundMinutes", cfg.getRoundMinMinutes() + "-" + cfg.getRoundMaxMinutes());
+        conf.put("skinTestRatio", cfg.getSkinTestRatio());
+        conf.put("withTreatment", cfg.isWithTreatment());
+        conf.put("business", cfg.getBusinessStart() + "-" + cfg.getBusinessEnd());
+        conf.put("nurseDeptId", cfg.getNurseDeptId());
+        m.put("config", conf);
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("arrivals", arrivals.sum());
+        metrics.put("skippedFull", skippedFull.sum());
+        metrics.put("completed", completed.sum());
+        metrics.put("cancelled", cancelled.sum());
+        metrics.put("skinPositive", skinPositive.sum());
+        metrics.put("aborted", aborted.sum());
+        metrics.put("rounds", rounds.sum());
+        metrics.put("treatmentCharged", charged.sum());
+        metrics.put("payments", paid.sum());
+        metrics.put("failures", failed.sum());
+        m.put("metrics", metrics);
+        m.put("room", roomSnapshot());
+        m.put("patients", List.copyOf(recent));
+        m.put("failures", List.copyOf(failures));
+        m.put("boardError", boardError);
+        return m;
+    }
+
+    /** 输液室实时占用（HIS 看板口径），顺带刷新座位快照给调度器用。 */
+    public Map<String, Object> roomSnapshot() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (journey.pool() == null) {
+            out.put("error", "岗位未初始化");
+            return out;
+        }
+        var nurse = nurseSession();
+        if (nurse == null) {
+            out.put("error", "缺输液护士岗位（10014）");
+            return out;
+        }
+        CallResult r = http.get("/medicaltech/infusionRoom/board", nurse.token());
+        if (r.bizCode() != 200) {
+            boardError = r.bizCode() + " " + r.message();
+            out.put("error", boardError);
+            return out;
+        }
+        boardError = "";
+        JsonNode d = r.data();
+        int total = 0, free = 0, occupied = 0, disabled = 0;
+        JsonNode seats = d.path("seats");
+        if (seats.isArray()) {
+            for (JsonNode s : seats) {
+                total++;
+                int st = s.path("seatStatus").asInt(0);
+                if (st == 1) free++;
+                else if (st == 2) occupied++;
+                else disabled++;
+            }
+        }
+        seatTotal = total;
+        seatFree = free;
+        out.put("total", total);
+        out.put("free", free);
+        out.put("occupied", occupied);
+        out.put("disabled", disabled);
+        out.put("pendingSkinTest", d.path("pendingTest").asInt(0));
+        out.put("waiting", d.path("waiting").asInt(0));
+        out.put("infusing", d.path("infusing").asInt(0));
+        out.put("finished", d.path("finished").asInt(0));
+        out.put("cancelled", d.path("cancelled").asInt(0));
+        return out;
+    }
+
+    private void refreshSeatSnapshot() {
+        try {
+            roomSnapshot();
+        } catch (Exception e) {
+            log.debug("刷新输液室占用失败：{}", e.getMessage());
+        }
+    }
+
+    private com.cs.simlab.biz.journey.RoleSession nurseSession() {
+        BizSimProperties.Infusion cfg = props.getInfusion();
+        for (var s : journey.pool().all("nurse")) {
+            if (cfg.getNurseDeptId() != null && s.deptId() == cfg.getNurseDeptId()) {
+                return s;
+            }
+        }
+        return journey.pool().one("nurse");
+    }
+
+    private boolean inBusinessHours(BizSimProperties.Infusion cfg) {
+        LocalTime now = LocalTime.now();
+        LocalTime from = LocalTime.parse(cfg.getBusinessStart());
+        LocalTime to = LocalTime.parse(cfg.getBusinessEnd());
+        return !now.isBefore(from) && !now.isAfter(to);
+    }
+
+    private void sleepSeconds(int sec) throws InterruptedException {
+        Thread.sleep(Math.max(1, sec) * 1000L);
+    }
+}

@@ -85,6 +85,12 @@ public class DevicePlatformEngine {
             log.info("role={}，本次不启动设备模拟", props.getRole());
             return;
         }
+        if (props.isSingleInstance() && !acquireProducerLock()) {
+            log.error("broker {} 上已有另一个 SimLab 生产者在跑——同一批 deviceNo 会被两条时间轴交替上报"
+                    + "（载重一秒 0、一秒 10kg，空闲只剩一两秒，就是这个造成的）。本次不启动设备模拟，请只保留一个实例。",
+                    props.getBroker());
+            return;
+        }
         // 每台设备一个定时任务、回调里只做轻量发布，线程数按设备量给够
         scheduler = Executors.newScheduledThreadPool(16, r -> {
             Thread t = new Thread(r, "cs-platform-scheduler");
@@ -531,6 +537,49 @@ public class DevicePlatformEngine {
         if (scheduler != null) {
             scheduler.shutdownNow();
         }
+        releaseProducerLock();
+    }
+
+    /** 单实例锁：同一 broker 上只能有一个生产者在跑，否则同一 deviceNo 会被两条时间轴交替上报。 */
+    private java.nio.channels.FileLock instanceLock;
+    private java.nio.channels.FileChannel instanceChannel;
+
+    private boolean acquireProducerLock() {
+        String key = (props.getBroker() + "|" + props.getTopicPrefix()).replaceAll("[^a-zA-Z0-9]", "_");
+        java.io.File f = new java.io.File(System.getProperty("java.io.tmpdir"), "cs-simlab-producer-" + key + ".lock");
+        try {
+            instanceChannel = java.nio.channels.FileChannel.open(f.toPath(),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+            instanceLock = instanceChannel.tryLock();
+            if (instanceLock == null) {
+                instanceChannel.close();
+                instanceChannel = null;
+                return false;
+            }
+            instanceChannel.write(java.nio.ByteBuffer.wrap(
+                    ("broker=" + props.getBroker() + " pid=" + ProcessHandle.current().pid() + " port="
+                            + System.getProperty("server.port", "?")).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            instanceChannel.force(true);
+            return true;
+        } catch (Exception e) {
+            // 拿不到锁文件（权限、临时目录不可写）时不阻断启动，只记一笔
+            log.warn("单实例锁不可用：{}，本次按单实例自行运行", e.getMessage());
+            return true;
+        }
+    }
+
+    private void releaseProducerLock() {
+        try {
+            if (instanceLock != null && instanceLock.isValid()) {
+                instanceLock.release();
+            }
+            if (instanceChannel != null) {
+                instanceChannel.close();
+            }
+        } catch (Exception ignored) {
+        }
+        instanceLock = null;
+        instanceChannel = null;
     }
 }
 

@@ -68,6 +68,17 @@ public class BizSimProperties {
     /** 门诊链路的主数据与造号参数（排班、诊室、收费项目）。 */
     private Journey journey = new Journey();
 
+    /** 门诊输液室（M10）仿真参数：到院节奏、输液时长、座位占用。 */
+    private Infusion infusion = new Infusion();
+
+    public Infusion getInfusion() {
+        return infusion;
+    }
+
+    public void setInfusion(Infusion infusion) {
+        this.infusion = infusion;
+    }
+
     public List<Account> getAccounts() {
         return accounts;
     }
@@ -487,6 +498,135 @@ public class BizSimProperties {
 
         public void setInspectionItemId(Long inspectionItemId) {
             this.inspectionItemId = inspectionItemId;
+        }
+    }
+
+    /**
+     * 门诊输液室（M10）仿真参数。
+     *
+     * <p>真实门诊输液是「护士站一直在收人」：隔几分钟来一个，坐下输 1~3 小时，中途巡视几次，
+     * 拔针后座位立刻被下一位占用。这里按这个节奏跑，座位数由 HIS 台账决定（biz_infusion_seat），
+     * 座位满了就在候座队列里等——不是硬塞。
+     */
+    public static class Infusion {
+        /** 随进程自动开门诊输液（默认关：先让门诊主链路跑起来，输液室按需启动）。 */
+        private boolean autoStart = false;
+        /** 输液室归属科室：治疗单由该科护士开立，HIS 按科室数据范围校验。 */
+        private Long nurseDeptId = 19580005L;
+        /** 开治疗单/执行打卡的护士账号（角色 10014，需 opd:treatmentStation:* 与 medtech:infusion:*）。 */
+        private String nurseUsername = "luweibin";
+        /** 治疗项目关键字：按「静脉输液(每组)」解析项目 ID，不写死价表主键。 */
+        private String treatmentItemKeyword = "静脉输液";
+        private Long treatmentItemId = 400003L;
+        /** 是否连治疗申请与治疗费一起造：关掉就只造输液单（不需要挂号）。 */
+        private boolean withTreatment = true;
+
+        /** 到院间隔（秒，区间随机）；按 time-scale 等比压缩。 */
+        private int arrivalMinSeconds = 420;
+        private int arrivalMaxSeconds = 840;
+        /** 单次输液时长（分钟，区间随机）。 */
+        private int durationMinMinutes = 60;
+        private int durationMaxMinutes = 180;
+        /**
+         * 时间倍速：1=真实时间；10=输液 1~3 小时压缩成 6~18 分钟。
+         * 皮试观察窗是 HIS 服务端按真实时钟卡的（15 分钟），倍速 >2 时自动跳过皮试。
+         */
+        private double timeScale = 1.0;
+        /** 巡视间隔（分钟，区间随机），按倍速压缩。 */
+        private int roundMinMinutes = 15;
+        private int roundMaxMinutes = 30;
+        /** 需要皮试的比例（青霉素类药）；皮试阳性比例（阳性自动取消并释放座位）。 */
+        private double skinTestRatio = 0.12;
+        private double skinTestPositiveRatio = 0.05;
+        /** 不良反应、中途取消（转住院/患者要求停止）的发生比例。 */
+        private double adverseRatio = 0.02;
+        private double cancelRatio = 0.02;
+        /** 同时候座上限：座位满了还继续收人会把内存里的队列堆成山，超过就先不收。 */
+        private int maxWaiting = 8;
+        /** 等空座的最长时间（分钟）：超时放弃本次收治，避免患者线程挂死。 */
+        private int maxSeatWaitMinutes = 30;
+        /** 门诊时段：夜间不造门诊输液号（急诊输液不在 M10 范围）。 */
+        private String businessStart = "08:00";
+        private String businessEnd = "21:00";
+        /** 输液药品池：名称、是否皮试、液体量(ml)、滴速(滴/分)。 */
+        private List<Drug> drugs = new ArrayList<>(List.of(
+                new Drug("0.9%氯化钠注射液 250ml + 注射用头孢曲松钠 2g", false, 250, 60),
+                new Drug("5%葡萄糖注射液 250ml + 维生素C注射液 2g", false, 250, 50),
+                new Drug("0.9%氯化钠注射液 100ml + 注射用青霉素钠 80万U", true, 100, 45),
+                new Drug("复方氯化钠注射液 500ml", false, 500, 70),
+                new Drug("0.9%氯化钠注射液 250ml + 注射用奥美拉唑钠 40mg", false, 250, 55),
+                new Drug("甘露醇注射液 250ml", false, 250, 80)));
+
+        public boolean isAutoStart() { return autoStart; }
+        public void setAutoStart(boolean autoStart) { this.autoStart = autoStart; }
+        public Long getNurseDeptId() { return nurseDeptId; }
+        public void setNurseDeptId(Long nurseDeptId) { this.nurseDeptId = nurseDeptId; }
+        public String getNurseUsername() { return nurseUsername; }
+        public void setNurseUsername(String nurseUsername) { this.nurseUsername = nurseUsername; }
+        public String getTreatmentItemKeyword() { return treatmentItemKeyword; }
+        public void setTreatmentItemKeyword(String treatmentItemKeyword) { this.treatmentItemKeyword = treatmentItemKeyword; }
+        public Long getTreatmentItemId() { return treatmentItemId; }
+        public void setTreatmentItemId(Long treatmentItemId) { this.treatmentItemId = treatmentItemId; }
+        public boolean isWithTreatment() { return withTreatment; }
+        public void setWithTreatment(boolean withTreatment) { this.withTreatment = withTreatment; }
+        public int getArrivalMinSeconds() { return arrivalMinSeconds; }
+        public void setArrivalMinSeconds(int arrivalMinSeconds) { this.arrivalMinSeconds = arrivalMinSeconds; }
+        public int getArrivalMaxSeconds() { return arrivalMaxSeconds; }
+        public void setArrivalMaxSeconds(int arrivalMaxSeconds) { this.arrivalMaxSeconds = arrivalMaxSeconds; }
+        public int getDurationMinMinutes() { return durationMinMinutes; }
+        public void setDurationMinMinutes(int durationMinMinutes) { this.durationMinMinutes = durationMinMinutes; }
+        public int getDurationMaxMinutes() { return durationMaxMinutes; }
+        public void setDurationMaxMinutes(int durationMaxMinutes) { this.durationMaxMinutes = durationMaxMinutes; }
+        public double getTimeScale() { return timeScale; }
+        public void setTimeScale(double timeScale) { this.timeScale = timeScale; }
+        public int getRoundMinMinutes() { return roundMinMinutes; }
+        public void setRoundMinMinutes(int roundMinMinutes) { this.roundMinMinutes = roundMinMinutes; }
+        public int getRoundMaxMinutes() { return roundMaxMinutes; }
+        public void setRoundMaxMinutes(int roundMaxMinutes) { this.roundMaxMinutes = roundMaxMinutes; }
+        public double getSkinTestRatio() { return skinTestRatio; }
+        public void setSkinTestRatio(double skinTestRatio) { this.skinTestRatio = skinTestRatio; }
+        public double getSkinTestPositiveRatio() { return skinTestPositiveRatio; }
+        public void setSkinTestPositiveRatio(double skinTestPositiveRatio) { this.skinTestPositiveRatio = skinTestPositiveRatio; }
+        public double getAdverseRatio() { return adverseRatio; }
+        public void setAdverseRatio(double adverseRatio) { this.adverseRatio = adverseRatio; }
+        public double getCancelRatio() { return cancelRatio; }
+        public void setCancelRatio(double cancelRatio) { this.cancelRatio = cancelRatio; }
+        public int getMaxWaiting() { return maxWaiting; }
+        public void setMaxWaiting(int maxWaiting) { this.maxWaiting = maxWaiting; }
+        public int getMaxSeatWaitMinutes() { return maxSeatWaitMinutes; }
+        public void setMaxSeatWaitMinutes(int maxSeatWaitMinutes) { this.maxSeatWaitMinutes = maxSeatWaitMinutes; }
+        public String getBusinessStart() { return businessStart; }
+        public void setBusinessStart(String businessStart) { this.businessStart = businessStart; }
+        public String getBusinessEnd() { return businessEnd; }
+        public void setBusinessEnd(String businessEnd) { this.businessEnd = businessEnd; }
+        public List<Drug> getDrugs() { return drugs; }
+        public void setDrugs(List<Drug> drugs) { this.drugs = drugs; }
+
+        /** 一条输液医嘱摘要：写成 HIS 输液单上的「输注内容」。 */
+        public static class Drug {
+            private String name;
+            private boolean skinTest;
+            private int volume;
+            private int dripRate;
+
+            public Drug() {
+            }
+
+            public Drug(String name, boolean skinTest, int volume, int dripRate) {
+                this.name = name;
+                this.skinTest = skinTest;
+                this.volume = volume;
+                this.dripRate = dripRate;
+            }
+
+            public String getName() { return name; }
+            public void setName(String name) { this.name = name; }
+            public boolean isSkinTest() { return skinTest; }
+            public void setSkinTest(boolean skinTest) { this.skinTest = skinTest; }
+            public int getVolume() { return volume; }
+            public void setVolume(int volume) { this.volume = volume; }
+            public int getDripRate() { return dripRate; }
+            public void setDripRate(int dripRate) { this.dripRate = dripRate; }
         }
     }
 

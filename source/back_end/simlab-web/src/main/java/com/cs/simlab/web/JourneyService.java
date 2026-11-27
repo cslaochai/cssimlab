@@ -906,6 +906,11 @@ public class JourneyService {
         return pool;
     }
 
+    /** 号源/药品/项目主数据缓存：门诊输液要按科室取号、按关键字解析治疗项目，共用一份。 */
+    public MasterDataService masterData() {
+        return master;
+    }
+
     public synchronized void stop() {
         if (!running) {
             return;

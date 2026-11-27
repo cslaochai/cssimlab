@@ -23,6 +23,13 @@ public class DevicePlatformProperties {
     /** producer = 造数上报；consumer = 只订阅打印（模拟 HIS 视角）。 */
     private String role = "producer";
 
+    /**
+     * 单实例开关：同一 broker 上只允许一个生产者在跑。
+     * 两个实例同时跑会把同一批 deviceNo 的两条时间轴交替写进 HIS——载重一秒 0、一秒 10kg，
+     * 空闲时间看起来只剩一两秒。调试要故意双开时把它关掉。
+     */
+    private boolean singleInstance = true;
+
     private int coldchainCount = 6;
     private int infusionCount = 10;
     private int assetCount = 12;
@@ -168,6 +175,14 @@ public class DevicePlatformProperties {
 
     public String getRole() {
         return role;
+    }
+
+    public boolean isSingleInstance() {
+        return singleInstance;
+    }
+
+    public void setSingleInstance(boolean singleInstance) {
+        this.singleInstance = singleInstance;
     }
 
     public void setRole(String role) {

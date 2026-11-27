@@ -184,6 +184,7 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `scenario-dir` | 外部剧本目录，留空用 jar 内 `scenarios/*.yaml` |
 | `accounts` | 门诊链路各岗位账号（收费员、分诊护士、医生、药剂师、检验/检查技师等） |
 | `journey.*` | 门诊全链路：科室/医生/诊室、号源、费用、节奏、签名 PIN、备药水位 |
+| `infusion.*` | 门诊输液室：到院间隔、输液时长/倍速、巡视间隔、皮试/反应比例、药品池、归口科室与护士 |
 | `auto-start` / `auto-mode` / `auto-concurrency` / `auto-minutes` | 随进程自动起流量：`loop` 常驻造数 / `steady` 日内曲线 / `burst` 压测 |
 
 ## 业务仿真
@@ -222,6 +223,33 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 ```
 
 默认按门诊节奏跑（相邻患者间隔 180~600 秒，08:00–17:00 接诊），要压容量再显式调 `concurrency`。当天号源不足时自动补排班、加号；药房库存低于安全线时自动入库补货；签名证书与 PIN 在启动时统一处理（`CertSeeder`）。
+
+### 门诊输液室（M10）
+
+门诊输液不是「一条请求」，是一次持续在院的护理过程。这里按真实输液室的节奏常驻：
+
+```
+建档(收费员) → 挂号(前台导诊) → 缴挂号费 → 开治疗单(护士，静脉输液每组) → 入座(占实体座位)
+→ [皮试 15 分钟观察窗] → 开始输注 → 每 15~30 分钟巡视 → 结束/不良反应/中途取消
+→ 治疗打卡计费 → 缴治疗费 → 座位释放给下一位
+```
+
+- **到达节奏**：默认 7~14 分钟来一个（20 张座位、单次输 1~3 小时，稳态刚好坐满）；输液室没有空座就不再收人，不把患者堆在内存里。业务时段 08:00–21:00。
+- **座位**：直接用 HIS 台账里的 20 张（成人区 12 / 儿童区 4 / 隔离区 4），成人先占成人区，儿童先占儿童区；隔离区只留给隔离患者。
+- **时间**：`cs-sim.infusion.time-scale=1` 是真实时间；演示周转调到 10，1~3 小时压成 6~18 分钟。皮试观察窗是 HIS 服务端按真实时钟卡的，压不了——倍速 >2 时自动跳过皮试。
+- **号源**：治疗单必须挂在开单护士所在科室（10014 是本科室数据范围），默认心血管内科。这个科天天满号，门诊链路的号源缓存里根本看不到它，所以输液室直接查排班主表并按科室加号 50 个，再取最近一段。
+- **计费**：治疗费不是开单时收，而是「打卡即记账」——输完执行打卡后出账，再由收费员收款；中途取消/皮试阳性会把未执行的治疗次数一并取消。
+
+启动/演示：
+
+```bash
+# 跑一位（1 分钟输完，带完整治疗单与收费），看每一步耗时与返回码
+curl -X POST 'http://localhost:18082/api/sim/infusion/once?durationMinutes=1&treatment=true'
+# 常驻：按配置节奏一直收人（minutes=0 表示不设结束时间）
+curl -X POST 'http://localhost:18082/api/sim/infusion/start'
+curl 'http://localhost:18082/api/sim/infusion/status'
+curl -X POST 'http://localhost:18082/api/sim/infusion/stop'
+```
 
 ### 边角用例
 
@@ -270,6 +298,10 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 | `POST` | `/api/sim/journey/once` | 跑一次门诊全链路，返回每一站结果 |
 | `POST` | `/api/sim/journey/start` / `stop` | 门诊链路常驻起停 |
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
+| `POST` | `/api/sim/infusion/once` | 跑一位门诊输液患者（`skinTest`、`durationMinutes`、`treatment`） |
+| `POST` | `/api/sim/infusion/start` / `stop` | 输液室常驻起停（stop 只停收人，在院患者继续走完） |
+| `GET` | `/api/sim/infusion/status` | 输液室状态：配置、指标、HIS 座位占用、最近患者与失败步骤 |
+| `GET` | `/api/sim/infusion/room` | 只看输液室实时占用（座位/皮试待判/候座/在输/已结束） |
 | `POST` | `/api/sim/device/swap/run` | 换泵动线（`pump` 指定、`battery` 压电量）：拔电源→申请→审批→发放→旧泵下机 |
 | `POST` | `/api/sim/device/power` | 拔掉/接回市电（`device`、`mains`），插电款设备演示转备用电池 |
 | `GET` | `/api/sim/device/list` | 设备实时快照（`type` 过滤），含 `powerType` 与 `battery` |

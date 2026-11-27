@@ -31,12 +31,15 @@ public class BizAutoStarter implements ApplicationRunner {
     private final BizSimulationEngine engine;
     private final BizSimProperties props;
     private final JourneyService journey;
+    private final InfusionService infusion;
     private ScheduledExecutorService retry;
 
-    public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey) {
+    public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
+                          InfusionService infusion) {
         this.engine = engine;
         this.props = props;
         this.journey = journey;
+        this.infusion = infusion;
     }
 
     @Override
@@ -75,6 +78,15 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 allOk = false;
                 log.warn("门诊链路自动启动未成功：{}，60 秒后重试", e.getMessage());
+            }
+        }
+        if (props.getInfusion().isAutoStart() && !infusion.status().get("running").equals(true)) {
+            try {
+                infusion.start(0);
+                log.info("门诊输液仿真已自动启动");
+            } catch (Exception e) {
+                allOk = false;
+                log.warn("门诊输液自动启动未成功：{}，60 秒后重试", e.getMessage());
             }
         }
         if (allOk) {

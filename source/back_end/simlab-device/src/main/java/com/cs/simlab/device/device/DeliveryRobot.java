@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.eclipse.paho.client.mqttv3.MqttException;
 
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -17,6 +18,10 @@ import java.util.concurrent.ScheduledExecutorService;
  * 一趟配送 6~10 分钟，其中两三分钟耗在梯口和轿厢里。所以这里把"任务单"和"电梯排队"
  * 当成一等公民：任务从哪来、送什么、几号箱、谁签收、上几楼、排队多久、被拖长了多少，
  * 全部落进事件，HIS 侧看得到、算得出。
+ * <p>
+ * 载重按"箱"算，不按"单"直接赋值：药房取货是一箱一箱扫码装车的（每箱 6~9 秒），
+ * 到护士站也是逐箱核对签收（每箱 4~6 秒）。所以车上的载重是从 0 阶梯涨到本单总重，
+ * 途中恒定，卸货时再阶梯落回 0——绝不会出现"上一秒 0、下一秒 10 公斤"的跳变。
  * <p>
  * 电量按"时间 × 载重"折算：空载行进一个速率，每多 1kg 再加一点，跑得远自然跑得久、耗得多。
  */
@@ -31,15 +36,22 @@ public class DeliveryRobot extends DeviceRuntime {
     private static final double[] LEG_METERS = {60, 15, 15, 45};
     private static final double SPEED_MPS = 1.0;
 
-    /** 装货半分钟，护士站签收 20 秒。 */
-    private static final long LOAD_MS = 30_000;
-    private static final long SIGN_MS = 20_000;
+    /** 装货节拍：药房每取一箱要扫码、核对、放入对应仓位，约 6~9 秒；最后一箱装完关门落锁 3 秒。 */
+    private static final long LOAD_STEP_MS = 7_000;
+    private static final long LOAD_SETTLE_MS = 3_000;
+    /** 签收节拍：护士逐箱核对品名数量并签字，每箱 4~6 秒。 */
+    private static final long SIGN_STEP_MS = 5_000;
 
     /** 电梯：开关门+启停 20 秒，每过一层 8 秒；排队另外算。 */
     private static final long ELEVATOR_BASE_SEC = 20;
     private static final long ELEVATOR_SEC_PER_FLOOR = 8;
     /** 每层楼按 6 米"等效水平距离"计入里程与耗电。 */
     private static final double METERS_PER_FLOOR = 6;
+
+    /** 单箱重量区间（kg）：封闭药箱、无菌器械包每箱都在 2.4~3.6kg 之间，一单 1~4 箱。 */
+    private static final double BOX_KG_MIN = 2.4;
+    private static final double BOX_KG_MAX = 3.6;
+    private static final int BOX_COUNT_MAX = 4;
 
     /**
      * 任务品类：真实医院物流机器人最高频的就是这几类。封闭药箱单趟 3~12kg，
@@ -65,7 +77,19 @@ public class DeliveryRobot extends DeviceRuntime {
     private final String homeArea;
     private int node;
     private double battery = 85;
+
+    /** 车上货物重量：只反映"此刻真正在车上的货"，装一箱涨一箱，卸一箱落一箱。 */
     private double loadKg;
+    /** 本单货物总重（装齐后的重量）。 */
+    private double tripLoadKg;
+    /** 单箱基准重量。 */
+    private double boxKg;
+    /** 本单箱数、当前在车上的箱数。 */
+    private int boxCount;
+    private int boxesOnboard;
+    /** 下一箱装/卸的到点时间。 */
+    private long boxClock;
+
     private String taskState = "IDLE";
     private double odometer;
 
@@ -87,6 +111,8 @@ public class DeliveryRobot extends DeviceRuntime {
     private long stageDeadline;
     private long nextHopAt;
     private long elevatorStartAt;
+    /** 暂停前的阶段，恢复时原地续跑。 */
+    private String resumeState;
 
     public DeliveryRobot(DevicePlatformProperties props, ScheduledExecutorService scheduler, String id,
                          String homeArea, long intervalMs) throws MqttException {
@@ -94,7 +120,7 @@ public class DeliveryRobot extends DeviceRuntime {
         this.homeArea = homeArea;
         this.node = 0;
         this.route = routeOf(6);
-        this.stageDeadline = System.currentTimeMillis() + 5_000;
+        this.stageDeadline = System.currentTimeMillis() + 8_000;
         declarePower("battery_dock", "电池·回桩充电");
     }
 
@@ -131,10 +157,19 @@ public class DeliveryRobot extends DeviceRuntime {
                 }
             }
             case "LOADING" -> {
-                if (now >= stageDeadline) {
-                    taskState = "DELIVERING";
-                    node = 0;
-                    nextHopAt = now + hopMs(node);
+                // 逐箱装车：每 6~9 秒落一箱，载重阶梯上升
+                if (now >= boxClock) {
+                    boxesOnboard = Math.min(boxCount, boxesOnboard + 1);
+                    loadKg = onboardKg();
+                    boxClock = now + stepJitter(LOAD_STEP_MS, 3_000);
+                    if (boxesOnboard >= boxCount) {
+                        publishEvent("CARGO_LOADED", String.format(
+                                "任务单 %s 装车完成｜%d 箱 %s｜载重 %.1fkg｜关门落锁，准备发车",
+                                orderNo, boxCount, goods.type(), loadKg), 1);
+                        taskState = "DELIVERING";
+                        node = 0;
+                        nextHopAt = now + LOAD_SETTLE_MS + hopMs(0);
+                    }
                 }
             }
             case "DELIVERING" -> {
@@ -165,8 +200,9 @@ public class DeliveryRobot extends DeviceRuntime {
                 advance(LEG_METERS[Math.min(Math.max(node - 1, 0), LEG_METERS.length - 1)]);
                 nextHopAt = now + hopMs(node);
                 if (node >= route.length - 1) {
+                    // 到站：逐箱核对签收，载重阶梯回落
                     taskState = "SIGNING";
-                    stageDeadline = now + SIGN_MS;
+                    boxClock = now + stepJitter(SIGN_STEP_MS, 2_000);
                 }
             }
             case "WAITING_ELEVATOR" -> {
@@ -180,9 +216,17 @@ public class DeliveryRobot extends DeviceRuntime {
                 }
             }
             case "SIGNING" -> {
-                if (now >= stageDeadline) {
-                    finishTask(now);
+                if (now >= boxClock) {
+                    boxesOnboard = Math.max(0, boxesOnboard - 1);
+                    loadKg = onboardKg();
+                    boxClock = now + stepJitter(SIGN_STEP_MS, 2_000);
+                    if (boxesOnboard == 0) {
+                        finishTask(now);
+                    }
                 }
+            }
+            case "PAUSED" -> {
+                // 暂停就是暂停：不推进任务，也不顺手开新单
             }
             case "RETURNING" -> {
                 if (now >= nextHopAt) {
@@ -195,6 +239,7 @@ public class DeliveryRobot extends DeviceRuntime {
                         taskState = "IDLE";
                         stageDeadline = now + idleMs();
                         loadKg = 0;
+                        boxesOnboard = 0;
                         route = routeOf(6);
                     }
                 }
@@ -218,6 +263,17 @@ public class DeliveryRobot extends DeviceRuntime {
         odometer = round1(odometer + meters);
     }
 
+    /** 车上货物重量：0 箱为 0；装满为本单总重；中途按单箱基准重量折算。 */
+    private double onboardKg() {
+        if (boxesOnboard <= 0) {
+            return 0;
+        }
+        if (boxesOnboard >= boxCount) {
+            return round1(tripLoadKg);
+        }
+        return round1(boxKg * boxesOnboard);
+    }
+
     // ================= 任务单 =================
 
     private void startTask(long now) {
@@ -227,13 +283,21 @@ public class DeliveryRobot extends DeviceRuntime {
         orderNo = "T" + LocalDate.now().format(DAY) + "-" + String.format("%03d", ++taskSeq);
         boxNo = "BX-" + orderNo.substring(1);
         signer = signerOf(destFloor);
-        loadKg = round1(rnd.nextDouble(goods.kgMin(), goods.kgMax()));
+
+        // 一单拆成 1~4 箱，按单箱 2.4~3.6kg 折算箱数；总重不变，只是"装车过程"更真实
+        tripLoadKg = round1(rnd.nextDouble(goods.kgMin(), goods.kgMax()));
+        boxKg = round1(BOX_KG_MIN + rnd.nextDouble() * (BOX_KG_MAX - BOX_KG_MIN));
+        boxCount = Math.min(BOX_COUNT_MAX, Math.max(1, (int) Math.ceil(tripLoadKg / boxKg)));
+        boxKg = round1(tripLoadKg / boxCount);
+        boxesOnboard = 0;
+        loadKg = 0;
+
         taskStartAt = now;
         odometerAtStart = odometer;
         elevatorWaitedMs = 0;
         node = 0;
         taskState = "LOADING";
-        stageDeadline = now + LOAD_MS;
+        boxClock = now + stepJitter(LOAD_STEP_MS, 3_000);
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("orderNo", orderNo);
@@ -242,15 +306,16 @@ public class DeliveryRobot extends DeviceRuntime {
         data.put("from", BASE_LABEL + " " + goods.from());
         data.put("to", destFloor + "F 护士站");
         data.put("boxNo", boxNo);
+        data.put("boxCount", boxCount);
         data.put("dispatcher", goods.dispatcher());
         data.put("signer", signer);
-        data.put("loadKg", loadKg);
+        data.put("loadKg", tripLoadKg);
         data.put("route", String.join(" → ", route));
 
         publishEvent("TASK_START", String.format(
-                "任务单 %s 已生成｜%s %s → %dF 护士站｜%s %s｜药箱 %s｜下单人 %s｜载重 %.1fkg｜待签收 %s",
-                orderNo, BASE_LABEL, goods.from(), destFloor, goods.type(), goods.item(),
-                boxNo, goods.dispatcher(), loadKg, signer), 1, data);
+                "任务单 %s 已生成｜%s %s → %dF 护士站｜%s %s｜%d 箱 药箱 %s｜下单人 %s｜本单货物 %.1fkg｜待签收 %s｜药房开始装车",
+                orderNo, BASE_LABEL, goods.from(), destFloor, goods.type(), goods.item(), boxCount,
+                boxNo, goods.dispatcher(), tripLoadKg, signer), 1, data);
     }
 
     private void finishTask(long now) {
@@ -260,11 +325,13 @@ public class DeliveryRobot extends DeviceRuntime {
         node = route.length - 1;
         nextHopAt = now + hopMs(node);
         loadKg = 0;
+        boxesOnboard = 0;
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("orderNo", orderNo);
         data.put("signer", signer);
         data.put("boxNo", boxNo);
+        data.put("boxCount", boxCount);
         data.put("totalSec", totalSec);
         data.put("elevatorSec", elevatorWaitedMs / 1000);
         data.put("queueSec", elevatorQueueMs / 1000);
@@ -272,8 +339,8 @@ public class DeliveryRobot extends DeviceRuntime {
         data.put("odometerM", meters);
 
         publishEvent("TASK_COMPLETE", String.format(
-                "任务单 %s 已签收｜签收人 %s｜全程 %s（其中乘梯 %s：排队 %d 秒 + 运行 %d 秒）｜里程 %.0f 米",
-                orderNo, signer, duration(totalSec), duration(elevatorWaitedMs / 1000),
+                "任务单 %s 已签收｜签收人 %s｜%d 箱逐箱核对完毕｜全程 %s（其中乘梯 %s：排队 %d 秒 + 运行 %d 秒）｜里程 %.0f 米",
+                orderNo, signer, boxCount, duration(totalSec), duration(elevatorWaitedMs / 1000),
                 elevatorQueueMs / 1000, elevatorRideMs / 1000, meters), 1, data);
     }
 
@@ -308,8 +375,14 @@ public class DeliveryRobot extends DeviceRuntime {
 
         if (battery < 20) {
             publishEvent("BATTERY_LOW", String.format("剩余电量 %.0f%%，自动返航充电", battery), 2);
+            if (boxesOnboard > 0) {
+                // 车上有货不能直接回桩：先就近卸到药房暂存，再回充
+                publishEvent("CARGO_UNLOAD", String.format(
+                        "任务单 %s 车上仍有 %d 箱 %.1fkg，已转交药房暂存后回桩", orderNo, boxesOnboard, loadKg), 2);
+            }
             taskState = "CHARGING";
             loadKg = 0;
+            boxesOnboard = 0;
             node = 0;
             route = routeOf(6);
         }
@@ -323,8 +396,37 @@ public class DeliveryRobot extends DeviceRuntime {
         return (long) (LEG_METERS[leg] / SPEED_MPS * 1000 * (0.9 + rnd.nextDouble() * 0.2));
     }
 
+    /** 装/卸一箱的节拍：基准 + 0~jitter 秒的随机（找仓位、扫码慢、护士正在接电话）。 */
+    private long stepJitter(long baseMs, long jitterMs) {
+        return baseMs + (long) (rnd.nextDouble() * jitterMs);
+    }
+
+    /**
+     * 任务间隔：不是"跑完立刻接下一单"，真实调度是按病区补药节奏来的。
+     * <p>
+     * 白天发药高峰（7:30~11:30、13:30~17:30）两趟之间 8~16 分钟；
+     * 平峰（11:30~13:30、17:30~21:00）12~25 分钟；
+     * 夜里（21:00~7:30）只有急送和标本，30~60 分钟一趟。
+     * 单台车白天每小时约 2~3 单，两台车一天 60~80 单——和一家 12 层病区的实际量对得上。
+     */
     private long idleMs() {
-        return 120_000 + rnd.nextInt(181) * 1000L;
+        int hour = LocalTime.now().getHour();
+        int minute = LocalTime.now().getMinute();
+        int hm = hour * 60 + minute;
+
+        boolean peak = (hm >= 450 && hm < 690) || (hm >= 810 && hm < 1050);   // 7:30-11:30 / 13:30-17:30
+        boolean night = hm >= 1260 || hm < 450;                                // 21:00-7:30
+        if (night) {
+            return minutes(30, 60);
+        }
+        if (peak) {
+            return minutes(8, 16);
+        }
+        return minutes(12, 25);
+    }
+
+    private long minutes(int min, int max) {
+        return (min + rnd.nextInt(max - min + 1)) * 60_000L;
     }
 
     /** 梯口排队：大部分一两分钟内，交班/换药高峰能压到三五分钟。 */
@@ -356,13 +458,24 @@ public class DeliveryRobot extends DeviceRuntime {
     }
 
     private void publishTick() {
-        updateState(battery < 20 ? "ALARM" : ("IDLE".equals(taskState) ? "IDLE" : "RUNNING"));
+        String uiState = battery < 20
+                ? "ALARM"
+                : switch (taskState) {
+                    case "IDLE" -> "IDLE";
+                    case "PAUSED" -> "PAUSED";
+                    default -> "RUNNING";
+                };
+        updateState(uiState);
 
         Map<String, Object> values = new LinkedHashMap<>();
         values.put("state", taskState);
         values.put("location", route[Math.max(0, Math.min(node, route.length - 1))]);
         values.put("battery", (int) Math.round(battery));
+        // 载重是"此刻车上的货"，装一箱涨、卸一箱落；IDLE / 充电 / 返程恒为 0
         values.put("loadKg", loadKg);
+        values.put("tripLoadKg", tripLoadKg);
+        values.put("boxCount", boxCount);
+        values.put("boxesOnboard", boxesOnboard);
         values.put("odometerM", odometer);
         publishTelemetry(values, battery < 20 ? "BATTERY_LOW" : null, battery < 20 ? 2 : null);
     }
@@ -375,17 +488,33 @@ public class DeliveryRobot extends DeviceRuntime {
         long now = System.currentTimeMillis();
         switch (cmd) {
             case "PAUSE" -> {
+                // 记住暂停在哪个阶段，恢复时原地接着跑（装货装一半就接着装，签收签一半就接着签）
+                resumeState = taskState;
                 taskState = "PAUSED";
                 publishStatus("PAUSED");
                 publishAck(payload.path("requestId").asText(null), true, "已暂停");
             }
             case "RESUME" -> {
-                taskState = node >= route.length - 1 ? "RETURNING" : "DELIVERING";
-                nextHopAt = now + hopMs(node);
+                String back = (resumeState == null || "PAUSED".equals(resumeState) || "IDLE".equals(resumeState))
+                        ? (node >= route.length - 1 ? "RETURNING" : "DELIVERING")
+                        : resumeState;
+                taskState = back;
+                switch (back) {
+                    case "LOADING" -> boxClock = now + stepJitter(LOAD_STEP_MS, 3_000);
+                    case "SIGNING" -> boxClock = now + stepJitter(SIGN_STEP_MS, 2_000);
+                    case "WAITING_ELEVATOR" -> stageDeadline = now + elevatorQueueMs + elevatorRideMs;
+                    default -> nextHopAt = now + hopMs(node);
+                }
+                resumeState = null;
                 publishStatus("RUNNING");
                 publishAck(payload.path("requestId").asText(null), true, "继续配送");
             }
             case "GO_HOME" -> {
+                if (boxesOnboard > 0) {
+                    publishAck(payload.path("requestId").asText(null), false,
+                            "车上有 " + boxesOnboard + " 箱货物，需先完成签收才能回桩");
+                    return;
+                }
                 taskState = "RETURNING";
                 nextHopAt = now + hopMs(node);
                 publishAck(payload.path("requestId").asText(null), true, "返回出发点");

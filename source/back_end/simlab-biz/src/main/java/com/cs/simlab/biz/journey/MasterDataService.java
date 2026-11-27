@@ -225,6 +225,40 @@ public final class MasterDataService {
         return slots.size();
     }
 
+    /**
+     * 指定科室的可用号段：门诊输液这类「固定归口科室」的治疗单必须挂在本科室就诊上，
+     * 否则护士开单会被 HIS 的科室数据范围拒（10014 是 data_scope=3）。
+     */
+    public SlotInfo nextSlotForDept(long deptId) {
+        List<SlotInfo> match = new ArrayList<>();
+        for (SlotInfo s : slots) {
+            if (s.deptId() == deptId) {
+                match.add(s);
+            }
+        }
+        if (match.isEmpty()) {
+            return null;
+        }
+        LocalTime now = LocalTime.now();
+        List<SlotInfo> near = new ArrayList<>();
+        for (SlotInfo s : match) {
+            if (s.slotTime().isBlank()) {
+                continue;
+            }
+            try {
+                String t = s.slotTime().length() > 5 ? s.slotTime().substring(0, 5) : s.slotTime();
+                LocalTime at = LocalTime.parse(t);
+                if (Math.abs(java.time.Duration.between(now, at).toMinutes()) <= 120) {
+                    near.add(s);
+                }
+            } catch (Exception ignored) {
+                // 号段时间脏了不影响挂号，退回轮转取
+            }
+        }
+        List<SlotInfo> use = near.isEmpty() ? match : near;
+        return use.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(use.size()));
+    }
+
     public Drug drug(RoleSession admin) {
         if (drug != null) {
             return drug;

@@ -127,9 +127,13 @@ public class InfusionService {
     }
 
     private void ensureInit() {
-        if (journey.pool() == null || journey.masterData() == null) {
+        // HIS 不在线时 init 会「成功」但岗位池是空的；只判 pool!=null 会把这种半初始化当成就绪，
+        // 后面每一次都报「缺收费员」。这里按实际岗位判断，缺了强制重建一次。
+        boolean missing = journey.pool() == null || journey.masterData() == null
+                || journey.pool().one("cashier") == null || nurseSession() == null;
+        if (missing) {
             log.info("门诊输液首次启动，先初始化岗位与号源池");
-            journey.init();
+            journey.init(true);
         }
     }
 

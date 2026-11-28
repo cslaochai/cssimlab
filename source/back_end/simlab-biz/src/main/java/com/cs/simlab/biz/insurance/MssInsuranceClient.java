@@ -1,0 +1,245 @@
+package com.cs.simlab.biz.insurance;
+
+import com.cs.simlab.biz.auth.Sm2Encryptor;
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.math.BigDecimal;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * 医保局端（CSMIS）参保开户，兼一个内存台账给看板看。
+ *
+ * <p>HIS 只存费别和医保号，个人账户余额在医保局端，所以「给患者建医保账户」这件事
+ * 只能落在医保侧：先参保登记（同时开个账），再回写 HIS 的费别/医保号。
+ * 之后 HIS 挂号、收费走 2301 时，医保侧才认这个人、才扣得动个账。
+ *
+ * <p>参保查询（/insure/person/query）要求国密报文信封，这里改用管理端 listPage 判断是否已参保，
+ * 避免为了一个「在不在」去铺整套 SM2/SM4 网关加密。
+ */
+public class MssInsuranceClient {
+
+    private static final Logger log = LoggerFactory.getLogger(MssInsuranceClient.class);
+    private static final String EMPLOYEE = "城镇职工医保";
+    private static final String RESIDENT = "城乡居民医保";
+    private static final long TOKEN_TTL_MS = 30 * 60 * 1000L;
+    private static final long TOTAL_TTL_MS = 30 * 1000L;
+    private static final int RECENT_LIMIT = 30;
+    private static final DateTimeFormatter HHMMSS = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+    private final BizSimProperties.Insurance cfg;
+    private final JsonHttp http;
+    private volatile String token;
+    private volatile long tokenAt;
+    private volatile long totalCache;
+    private volatile long totalAt;
+
+    /** 看板台账：进程内最近 30 笔开户，不做持久化——造数进程重启就该从零算。 */
+    private final Deque<Map<String, Object>> recent = new ArrayDeque<>();
+    private int enrolled;
+    private int failed;
+    private int employeeCount;
+    private int residentCount;
+    private BigDecimal balanceSum = BigDecimal.ZERO;
+    private String lastError = "";
+    private String lastAt = "";
+
+    public MssInsuranceClient(BizSimProperties.Insurance cfg) {
+        this.cfg = cfg;
+        this.http = new JsonHttp(cfg.getBaseUrl());
+    }
+
+    /**
+     * 确保这个人在医保侧有参保档案。
+     *
+     * @return HIS 的费别名（城镇职工医保/城乡居民医保）；医保侧不可用时返回 null，调用方按自费造
+     */
+    public synchronized String ensureInsured(String idCard, String name, int gender, int age) {
+        if (!cfg.isEnabled() || idCard == null || idCard.isBlank() || name == null) {
+            return null;
+        }
+        String t = token();
+        if (t == null) {
+            return miss(idCard, name, "医保局端登录失败");
+        }
+        try {
+            JsonNode exist = findPerson(t, idCard);
+            if (exist != null) {
+                String type = typeName(exist.path("insuranceType").asText(""));
+                record(idCard, name, type, decimal(exist.path("accountBalance")), "已有档案", true);
+                return type;
+            }
+            boolean employee = age >= 18 && (age >= 60 || ThreadLocalRandom.current().nextDouble() < cfg.getEmployeeRatio());
+            String insuranceType = employee ? "2" : "3";
+            BigDecimal balance = employee
+                    ? BigDecimal.valueOf(ThreadLocalRandom.current().nextInt(
+                            cfg.getEmployeeAccountMin(), cfg.getEmployeeAccountMax() + 1))
+                    : BigDecimal.ZERO;
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("idCard", idCard);
+            body.put("insuranceNo", idCard);
+            body.put("name", name);
+            body.put("gender", String.valueOf(gender));
+            body.put("insuranceType", insuranceType);
+            body.put("personStatus", 1);
+            body.put("accountBalance", balance);
+            body.put("region", cfg.getRegion());
+            body.put("statusRemark", "SimLab 仿真患者同步开户");
+            CallResult saved = http.post("/insure/person/save", t, body.toString());
+            if (saved.bizCode() != 200) {
+                log.warn("参保登记失败 {} {}：{}", idCard, name, saved.message());
+                return miss(idCard, name, saved.message());
+            }
+            String type = employee ? EMPLOYEE : RESIDENT;
+            record(idCard, name, type, balance, "新开户", true);
+            return type;
+        } catch (Exception e) {
+            // 医保侧挂了不能把门诊链路带死，按自费继续跑，日志里能看出是哪一步没成
+            log.warn("参保登记异常 {} {}：{}", idCard, name, e.getMessage());
+            return miss(idCard, name, e.getMessage());
+        }
+    }
+
+    /** 看板数据：今日开户、险种分布、个账合计、最近开户明细。 */
+    public synchronized Map<String, Object> board() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", cfg.isEnabled());
+        out.put("baseUrl", cfg.getBaseUrl());
+        out.put("enrolled", enrolled);
+        out.put("failed", failed);
+        out.put("employee", employeeCount);
+        out.put("resident", residentCount);
+        out.put("balanceSum", balanceSum);
+        out.put("lastAt", lastAt);
+        out.put("lastError", lastError);
+        out.put("totalInsured", totalInsured());
+        out.put("recent", new ArrayList<>(recent));
+        return out;
+    }
+
+    /** 医保在册参保人数（csmis 管理端总数，30 秒缓存，别让看板每 2 秒打一次库）。 */
+    public long totalInsured() {
+        long now = System.currentTimeMillis();
+        if (now - totalAt < TOTAL_TTL_MS) {
+            return totalCache;
+        }
+        String t = token();
+        if (t == null) {
+            return totalCache;
+        }
+        CallResult r = http.get("/insure/person/listPage?pageNum=1&pageSize=1", t);
+        if (r.bizCode() == 200) {
+            totalCache = r.data().path("total").asLong(0);
+            totalAt = now;
+        }
+        return totalCache;
+    }
+
+    /** 医保侧是否已有这个人；已存在时返回档案（含险种、个账余额）。 */
+    private JsonNode findPerson(String t, String idCard) {
+        CallResult r = http.get("/insure/person/listPage?pageNum=1&pageSize=5&keyword="
+                + java.net.URLEncoder.encode(idCard, java.nio.charset.StandardCharsets.UTF_8), t);
+        if (r.bizCode() != 200) {
+            return null;
+        }
+        for (JsonNode row : r.data().path("records")) {
+            if (idCard.equals(row.path("idCard").asText(""))) {
+                return row;
+            }
+        }
+        return null;
+    }
+
+    private String miss(String idCard, String name, String why) {
+        record(idCard, name, "", BigDecimal.ZERO, "失败：" + why, false);
+        return null;
+    }
+
+    private void record(String idCard, String name, String type, BigDecimal balance, String note, boolean ok) {
+        lastAt = LocalTime.now().format(HHMMSS);
+        if (ok) {
+            enrolled++;
+            if (EMPLOYEE.equals(type)) {
+                employeeCount++;
+            } else if (RESIDENT.equals(type)) {
+                residentCount++;
+            }
+            balanceSum = balanceSum.add(balance == null ? BigDecimal.ZERO : balance);
+        } else {
+            failed++;
+            lastError = note;
+        }
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("time", lastAt);
+        row.put("name", name);
+        row.put("idCard", mask(idCard));
+        row.put("insuranceType", type);
+        row.put("balance", balance);
+        row.put("note", note);
+        row.put("ok", ok);
+        recent.addFirst(row);
+        while (recent.size() > RECENT_LIMIT) {
+            recent.removeLast();
+        }
+    }
+
+    private String mask(String idCard) {
+        if (idCard == null || idCard.length() < 10) {
+            return idCard;
+        }
+        return idCard.substring(0, 6) + "********" + idCard.substring(idCard.length() - 4);
+    }
+
+    private BigDecimal decimal(JsonNode node) {
+        return node == null || node.isMissingNode() || node.isNull()
+                ? BigDecimal.ZERO : new BigDecimal(node.asText("0"));
+    }
+
+    private String typeName(String code) {
+        return switch (code) {
+            case "2" -> EMPLOYEE;
+            case "3" -> RESIDENT;
+            default -> "";
+        };
+    }
+
+    private String token() {
+        if (token != null && System.currentTimeMillis() - tokenAt < TOKEN_TTL_MS) {
+            return token;
+        }
+        try {
+            CallResult pk = http.get("/auth/publicKey", null);
+            if (pk.bizCode() != 200) {
+                return null;
+            }
+            String publicKey = pk.data().path("publicKey").asText("");
+            ObjectNode login = http.mapper().createObjectNode();
+            login.put("username", cfg.getUsername());
+            login.put("password", Sm2Encryptor.encryptHex(cfg.getPassword(), publicKey));
+            CallResult r = http.post("/auth/login", null, login.toString());
+            if (r.bizCode() != 200) {
+                log.warn("医保局端登录失败：{}", r.message());
+                return null;
+            }
+            token = r.data().path("token").asText("");
+            tokenAt = System.currentTimeMillis();
+            return token;
+        } catch (Exception e) {
+            log.warn("医保局端登录异常：{}", e.getMessage());
+            return null;
+        }
+    }
+}

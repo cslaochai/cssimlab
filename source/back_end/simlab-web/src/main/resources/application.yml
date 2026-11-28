@@ -130,6 +130,19 @@ cs-sim:
   # 只有需要「同一医院不同角色各造各的数据」时才手工指定。
   posts: []
 
+  # 医保局端（csmis）对接：新患者建档前先参保开户，再回写费别/医保号。
+  # HIS 不存个账余额，账户在医保侧；不开户的话挂号/收费走 2301 医保侧认不到人。
+  # 历史患者批量补档用 tools/insurance_onboard.py seed（接口回身份证是脱敏的，脚本走只读库补明文）。
+  insurance:
+    enabled: true
+    base-url: http://localhost:8090/mss
+    username: admin
+    password: admin123
+    employee-ratio: 0.65
+    employee-account-min: 1500
+    employee-account-max: 8000
+    region: 长沙市
+
   # 变量池：键名 = 剧本里的 ${变量名}，引擎按池轮转取，保证每条资源被均匀使用。
   # 以下值要从测试库取真实存在的 ID，留空则该步骤会被跳过（不会报错，但也不会有流量）：
   #   patientId     患者主键（biz_patient.id），要求已建卡

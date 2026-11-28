@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -34,14 +35,17 @@ public final class JourneyRunner {
     private final MasterDataService master;
     private final RolePool pool;
     private final MetricsRegistry metrics;
+    /** 医保局端开户；关掉或不配就是纯自费造数。 */
+    private final MssInsuranceClient insurance;
 
     public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
-                         RolePool pool, MetricsRegistry metrics) {
+                         RolePool pool, MetricsRegistry metrics, MssInsuranceClient insurance) {
         this.props = props;
         this.http = http;
         this.master = master;
         this.pool = pool;
         this.metrics = metrics;
+        this.insurance = insurance;
     }
 
     /** 一步的执行记录，端到端调试时直接打在响应里。 */
@@ -94,6 +98,19 @@ public final class JourneyRunner {
         p.put("occupation", persona.occupation());
         p.put("cardType", 1);
         p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+
+        // 先在医保局端参保开户：HIS 只存费别和医保号，个账余额在医保侧，
+        // 没有参保档案，挂号/收费走 2301 时医保侧认不到人，个账一分都扣不动。
+        int age = persona.birthDate() == null ? 30
+                : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
+        String insType = insurance == null ? null
+                : insurance.ensureInsured(s.idCard, s.patientName, s.gender, age);
+        boolean insured = insType != null;
+        if (insured) {
+            p.put("medicalInsuranceType", insType);
+            p.put("medicalInsuranceNo", s.idCard);
+        }
+
         CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
         if (!ok(created)) {
             return fail(s, "建档", created.message());
@@ -160,7 +177,7 @@ public final class JourneyRunner {
 
         // ③ 缴挂号费（不缴则签到被拒）
         dwell("pay");           // 挂号后走到收费窗口排队
-        if (!payEncounter(cashier, s.registId, s.billId, 1)) {
+        if (!payEncounter(cashier, s.registId, s.billId, 1, insured)) {
             return fail(s, "缴挂号费", lastPayReason);
         }
         s.stage = "缴挂号费";
@@ -244,7 +261,7 @@ public final class JourneyRunner {
         s.stage = "结诊";
 
         // ⑧ 缴诊疗费
-        if (!payEncounter(cashier, s.registId, 0, 2)) {
+        if (!payEncounter(cashier, s.registId, 0, 2, insured)) {
             // 0 元单（只开了不收钱的处置）不算失败
             if (!lastPayReason.startsWith("NO_FEE")) {
                 return fail(s, "缴诊疗费", lastPayReason);
@@ -440,7 +457,7 @@ public final class JourneyRunner {
      * <p>billType 只是兜底路径用：挂号时后端可能已经出好账单（billId 随挂号返回），
      * 这种情况下直接付那张单，不再重复结算。
      */
-    private boolean payEncounter(RoleSession cashier, long encounterId, long knownBillId, int billType) {
+    private boolean payEncounter(RoleSession cashier, long encounterId, long knownBillId, int billType, boolean insured) {
         if (cashier == null) {
             lastPayReason = "缺收费员账号";
             return false;
@@ -505,6 +522,18 @@ public final class JourneyRunner {
                 return true;
             }
         }
+        if (insured && payable.signum() > 0) {
+            // 结诊出账固定按自费（HIS 的口径：收费台结算时再做医保 split）。
+            // 挂号费那张单挂号时已自动 2207，settlementMode=2，不能重复结算。
+            CallResult pre = http.get("/charge/settlementBill/getDetailById?id=" + billId, cashier.token());
+            int mode = pre.bizCode() == 200 ? pre.data().path("settlementMode").asInt(1) : 1;
+            if (mode != 2) {
+                BigDecimal after = insuranceSplit(cashier, billId);
+                if (after != null) {
+                    payable = after;
+                }
+            }
+        }
         if (billId <= 0 || payable.signum() <= 0) {
             lastPayReason = "NO_FEE:账单应缴为 0";
             return true;
@@ -522,6 +551,32 @@ public final class JourneyRunner {
             return false;
         }
         return true;
+    }
+
+    /**
+     * 收费台把一张自费待付账单转成医保结算：2206 试算 → 2207 正式结算（扣个账/记统筹）
+     * → 返回剩余现金应缴。失败就保持原应缴金额，患者全额自付，不把缴费链路判死。
+     */
+    private BigDecimal insuranceSplit(RoleSession cashier, long billId) {
+        CallResult pre = http.get("/charge/insurance/preSettle?billId=" + billId, cashier.token());
+        record("医保预结算", pre);
+        if (!ok(pre)) {
+            lastPayReason = "医保预结算未通过，按自费收：" + pre.message();
+            log.warn("账单 {} 医保预结算失败：{}", billId, pre.message());
+            return null;
+        }
+        CallResult formal = http.get("/charge/insurance/formalSettle?billId=" + billId, cashier.token());
+        record("医保结算", formal);
+        if (!ok(formal)) {
+            lastPayReason = "医保正式结算未通过，按自费收：" + formal.message();
+            log.warn("账单 {} 医保正式结算失败：{}", billId, formal.message());
+            return null;
+        }
+        CallResult detail = http.get("/charge/settlementBill/getDetailById?id=" + billId, cashier.token());
+        if (!ok(detail)) {
+            return null;
+        }
+        return new BigDecimal(detail.data().path("payableAmount").asText("0"));
     }
 
     /** 按就诊标识查一张还没收齐的账单（1-待支付 / 2-部分支付）。 */

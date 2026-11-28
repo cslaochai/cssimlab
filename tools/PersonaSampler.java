@@ -15,7 +15,7 @@ public class PersonaSampler {
 
     public static void main(String[] args) {
         Random r = new Random(20261127L);
-        int n = 2000;
+        int n = args.length > 0 ? Integer.parseInt(args[0]) : 3000;
         int badCheck = 0;
         int badParity = 0;
         Set<String> ids = new HashSet<>();
@@ -23,6 +23,7 @@ public class PersonaSampler {
         Set<String> addrs = new HashSet<>();
         Set<String> surnames = new HashSet<>();
         Map<String, Integer> provinces = new HashMap<>();
+        Map<String, Integer> nameCount = new HashMap<>();
         for (int i = 0; i < n; i++) {
             Persona p = PersonaFactory.next(r);
             if (!checkOk(p.idCard())) {
@@ -35,12 +36,18 @@ public class PersonaSampler {
             names.add(p.name());
             addrs.add(p.address());
             surnames.add(p.name().substring(0, 1));
+            nameCount.merge(p.name(), 1, Integer::sum);
             String prov = provinceOf(p.address());
             provinces.merge(prov, 1, Integer::sum);
         }
         System.out.println("样本 " + n + "；身份证重复 " + (n - ids.size()) + "；校验位错 " + badCheck
                 + "；性别奇偶错 " + badParity);
         System.out.println("不同姓名 " + names.size() + "；不同姓氏 " + surnames.size() + "；不同住址 " + addrs.size());
+        nameCount.entrySet().stream()
+                .filter(e -> e.getValue() > 1)
+                .sorted((a, b) -> b.getValue() - a.getValue())
+                .limit(8)
+                .forEach(e -> System.out.println("  重复 " + e.getKey() + " × " + e.getValue()));
         System.out.println("省份分布：" + provinces);
         System.out.println();
         for (int i = 0; i < 40; i++) {

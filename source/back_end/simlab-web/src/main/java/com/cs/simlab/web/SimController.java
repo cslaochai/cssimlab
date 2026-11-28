@@ -38,6 +38,34 @@ public class SimController {
         this.props = props;
     }
 
+    /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
+    @GetMapping("/insurance/board")
+    public Map<String, Object> insuranceBoard() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.insuranceBoard());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 手动给一个人办医保：造新人 → 医保局端参保开户 → HIS 建档带费别（只建档不挂号）。 */
+    @PostMapping("/insurance/enroll")
+    public Map<String, Object> insuranceEnroll() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.enrollOnePerson());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 门诊链路：跑一次，返回每一站的结果，用来定位到底是哪一步不通。 */
     @PostMapping("/journey/once")
     public Map<String, Object> journeyOnce() {
@@ -414,6 +442,20 @@ public class SimController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("code", 200);
         out.put("data", robotDispatch.status());
+        return out;
+    }
+
+    /** 调度 KPI 快照：状态分布、时长/排队/里程均值与中位值、按车分组完成效率，供看板对照算法版本。 */
+    @GetMapping("/robotDispatch/metrics")
+    public Map<String, Object> robotDispatchMetrics() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", robotDispatch.metrics());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
         return out;
     }
 

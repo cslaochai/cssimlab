@@ -7,6 +7,8 @@ import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -60,6 +62,8 @@ public class JourneyService {
 
     private volatile RolePool pool;
     private volatile MasterDataService master;
+    /** 医保局端参保开户：新患者建档前先在 CSMIS 落档案，否则个账刷不动。 */
+    private final MssInsuranceClient insurance;
     /** 启动时从 HIS 解析出的出诊矩阵（拉不到退回 yml）。 */
     private volatile List<com.cs.simlab.biz.config.BizSimProperties.Journey.Dept> rosterDepts;
     private volatile JourneyRunner runner;
@@ -92,6 +96,7 @@ public class JourneyService {
         this.devices = devices;
         this.http = new JsonHttp(props.getBaseUrl());
         this.auth = new AuthClient(http);
+        this.insurance = new MssInsuranceClient(props.getInsurance());
     }
 
     /** 登录各岗位、刷号源。失败不抛出：看板会显示缺哪个岗位。 */
@@ -115,7 +120,7 @@ public class JourneyService {
         master.setRosterDepts(rosterDepts);
         master.refreshSlots(pool.one("admin"), pool.one("scheduler"), pool.one("outpatient"), pool.registrar());
         ensureDoctorCerts();
-        runner = new JourneyRunner(props, http, master, pool, metrics);
+        runner = new JourneyRunner(props, http, master, pool, metrics, insurance);
         poolDate = java.time.LocalDate.now();
         log.info("门诊链路就绪：岗位 {}，号源 {} 个", pool.snapshot(), master.slotCount());
     }
@@ -137,8 +142,7 @@ public class JourneyService {
         }
     }
 
-    /** 医生签名不可用时审方/发药/检验记账必然失败：没证书的先建密钥对，再统一提交 CA。 */
-    private void ensureDoctorCerts() {
+    /** 医生签名不可用时审方/发药/检验记账必然失败：没证书的先建密钥对，再统一提交 CA。 */    private void ensureDoctorCerts() {
         BizSimProperties.Journey cfg = props.getJourney();
         // CA 端由真实审核员/操作员账号完成审批与签发：CA 对外 API 没有 approve/issue，
         // 只提交申请的话单子永远停在 PENDING，证书不生效，审方/发药/检验记账全部 500。
@@ -210,6 +214,60 @@ public class JourneyService {
             out.add(prev);
         }
         return out;
+    }
+
+    /**
+     * 给一个人办医保：造新人 → 医保局端参保开户（开个账）→ HIS 建档带回费别/医保号。
+     *
+     * <p>只建档不挂号。人先「在医保系统里存在」，之后按门诊动线来挂号收费时，
+     * HIS 出账走 2301，医保侧认得到这个人，才能扣个账、记统筹。
+     */
+    public synchronized Map<String, Object> enrollOnePerson() {
+        init();
+        RoleSession cashier = pool.one("cashier");
+        if (cashier == null) {
+            throw new IllegalStateException("收费员岗位未登录，先点一次「按门诊节奏运行」");
+        }
+        Persona persona = PersonaFactory.next();
+        int age = java.time.Period.between(persona.birthDate(), java.time.LocalDate.now()).getYears();
+        String insType = insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("patientName", persona.name());
+        out.put("idCard", persona.idCard().substring(0, 6) + "********"
+                + persona.idCard().substring(persona.idCard().length() - 4));
+        out.put("insuranceType", insType == null ? "自费" : insType);
+        if (insType == null) {
+            out.put("ok", false);
+            out.put("message", "医保侧开户失败，本次未建档");
+            return out;
+        }
+
+        com.fasterxml.jackson.databind.node.ObjectNode p = http.mapper().createObjectNode();
+        p.put("patientName", persona.name());
+        p.put("gender", persona.gender());
+        p.put("idCard", persona.idCard());
+        p.put("birthDate", persona.birthDate().toString());
+        p.put("phone", persona.phone());
+        p.put("address", persona.address());
+        p.put("nation", "汉族");
+        p.put("maritalStatus", persona.maritalStatus());
+        p.put("bloodType", "");
+        p.put("occupation", persona.occupation());
+        p.put("cardType", "1");
+        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+        p.put("medicalInsuranceType", insType);
+        p.put("medicalInsuranceNo", persona.idCard());
+        com.cs.simlab.common.http.CallResult r = http.post("/patient/patientUpsert", cashier.token(), p.toString());
+        out.put("ok", r.bizCode() == 200);
+        out.put("patientNo", r.data().path("patientNo").asText(""));
+        out.put("message", r.bizCode() == 200 ? "参保开户并已建档" : r.message());
+        return out;
+    }
+
+    /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
+    public Map<String, Object> insuranceBoard() {
+        return insurance.board();
     }
 
     public synchronized Map<String, Object> once() {

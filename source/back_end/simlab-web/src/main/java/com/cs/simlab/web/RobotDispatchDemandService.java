@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -190,18 +191,9 @@ public class RobotDispatchDemandService {
         lastFleetSize = fleet;
         int threshold = (int) Math.ceil(Math.max(1, fleet) * cfg.getBacklogRatio());
 
-        ObjectNode body = http.mapper().createObjectNode();
-        body.put("pageNum", 1);
-        body.put("pageSize", 200);
-        CallResult r = postWithRelogin("/iot/robotDispatch/listPage", body.toString());
-        if (!r.transportOk() || r.bizCode() != 200) {
-            boardError = "在途单查询失败：" + r.bizCode() + " " + r.message();
-            return false;
-        }
-        boardError = "";
-        JsonNode records = r.data().path("records");
+        JsonNode records = fetchOrders();
         int inFlight = 0;
-        if (records.isArray()) {
+        if (records != null && records.isArray()) {
             for (JsonNode n : records) {
                 int st = n.path("status").asInt(0);
                 if (st == 1 || st == 2 || st == 3) {
@@ -211,6 +203,21 @@ public class RobotDispatchDemandService {
         }
         lastInFlight = inFlight;
         return inFlight >= threshold;
+    }
+
+    /** 拉取 HIS 任务单列表（最近 500 条）；接口异常时记 boardError 并返回 null，不抛断补单循环。 */
+    private JsonNode fetchOrders() {
+        ensureLogin();
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("pageNum", 1);
+        body.put("pageSize", 500);
+        CallResult r = postWithRelogin("/iot/robotDispatch/listPage", body.toString());
+        if (!r.transportOk() || r.bizCode() != 200) {
+            boardError = "任务单查询失败：" + r.bizCode() + " " + r.message();
+            return null;
+        }
+        boardError = "";
+        return r.data().path("records");
     }
 
     private int fleetSize() {
@@ -280,6 +287,156 @@ public class RobotDispatchDemandService {
         m.put("failures", List.copyOf(failures));
         m.put("boardError", boardError);
         return m;
+    }
+
+    // ── KPI 聚合（评估层：同一批订单跑两版选车算法，用这组指标对照） ──
+
+    /** 单据状态码 → 标签，与 HIS RobotDispatchStatusEnum 口径一致。 */
+    private static final Map<Integer, String> STATUS_LABEL = Map.of(
+            1, "待调度", 2, "已派单", 3, "配送中", 4, "已签收", 5, "已取消", 6, "异常");
+
+    /**
+     * 调度 KPI 快照：状态分布、已完成单的时长/排队/里程均值与中位值、按车分组的完成效率。
+     * 数据源是 HIS 任务单列表（totalSec/queueSec/rideSec/odometerM 由 TASK_COMPLETE 事件回写），
+     * 仿真器不另起一份统计口径；HIS 不可达时只返回 error，不抛异常。
+     */
+    public synchronized Map<String, Object> metrics() {
+        ensureLogin();
+        Map<String, Object> m = new LinkedHashMap<>();
+        JsonNode records = fetchOrders();
+        if (records == null || !records.isArray()) {
+            m.put("error", boardError);
+            return m;
+        }
+
+        Map<String, Integer> statusCounts = new LinkedHashMap<>();
+        STATUS_LABEL.forEach((k, v) -> statusCounts.put(v, 0));
+        int completed = 0, cancelled = 0, abnormal = 0, urgent = 0;
+        List<Integer> totalSecs = new ArrayList<>();
+        List<Integer> queueSecs = new ArrayList<>();
+        List<Integer> rideSecs = new ArrayList<>();
+        List<Double> odometers = new ArrayList<>();
+        // robotNo → [完成单数, 时长累计秒, 排队累计秒]
+        Map<String, int[]> robotTrips = new LinkedHashMap<>();
+        Map<String, Double> robotMeters = new LinkedHashMap<>();
+
+        for (JsonNode n : records) {
+            int st = n.path("status").asInt(0);
+            statusCounts.merge(STATUS_LABEL.getOrDefault(st, "未知"), 1, Integer::sum);
+            if (n.path("priority").asInt(1) == 3) {
+                urgent++;
+            }
+            if (st != 4) {
+                if (st == 5) {
+                    cancelled++;
+                } else if (st == 6) {
+                    abnormal++;
+                }
+                continue;
+            }
+            completed++;
+            addPositive(totalSecs, n, "totalSec");
+            addPositive(queueSecs, n, "queueSec");
+            addPositive(rideSecs, n, "rideSec");
+            double meters = n.path("odometerM").asDouble(0);
+            if (meters > 0) {
+                odometers.add(meters);
+            }
+            String robot = n.path("robotNo").asText("");
+            if (!robot.isBlank()) {
+                int[] agg = robotTrips.computeIfAbsent(robot, k -> new int[3]);
+                agg[0]++;
+                agg[1] += n.path("totalSec").asInt(0);
+                agg[2] += n.path("queueSec").asInt(0);
+                robotMeters.merge(robot, meters, Double::sum);
+            }
+        }
+
+        m.put("total", records.size());
+        m.put("statusCounts", statusCounts);
+        m.put("completed", completed);
+        m.put("cancelled", cancelled);
+        m.put("abnormal", abnormal);
+        m.put("urgent", urgent);
+        m.put("urgentRatio", records.size() == 0 ? 0d
+                : Math.round(urgent * 1000.0 / records.size()) / 10.0);
+        m.put("avgTotalSec", avgInt(totalSecs));
+        m.put("medianTotalSec", medianInt(totalSecs));
+        m.put("avgQueueSec", avgInt(queueSecs));
+        m.put("avgRideSec", avgInt(rideSecs));
+        m.put("avgOdometerM", avgDouble(odometers));
+        m.put("totalOdometerM", round1(odometers.stream().mapToDouble(Double::doubleValue).sum()));
+
+        List<Map<String, Object>> byRobot = new ArrayList<>();
+        for (Map.Entry<String, int[]> e : robotTrips.entrySet()) {
+            Map<String, Object> r = new LinkedHashMap<>();
+            int[] agg = e.getValue();
+            r.put("robotNo", e.getKey());
+            r.put("completed", agg[0]);
+            r.put("avgTotalSec", agg[0] == 0 ? 0 : Math.round(agg[1] * 1.0 / agg[0]));
+            r.put("avgQueueSec", agg[0] == 0 ? 0 : Math.round(agg[2] * 1.0 / agg[0]));
+            r.put("totalOdometerM", round1(robotMeters.getOrDefault(e.getKey(), 0d)));
+            byRobot.add(r);
+        }
+        byRobot.sort((a, b) -> String.valueOf(a.get("robotNo")).compareTo(String.valueOf(b.get("robotNo"))));
+        m.put("byRobot", byRobot);
+
+        // 最近单据明细：列表本身已按优先级、创建时间倒序，取前 15 条给看板表格。
+        List<Map<String, Object>> recentOrders = new ArrayList<>();
+        int limit = Math.min(15, records.size());
+        for (int i = 0; i < limit; i++) {
+            JsonNode n = records.get(i);
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("orderNo", n.path("orderNo").asText(""));
+            r.put("sourceDeptName", n.path("sourceDeptName").asText(""));
+            r.put("goodsName", n.path("goodsName").asText(""));
+            r.put("fromStation", n.path("fromStation").asText(""));
+            r.put("toStation", n.path("toStation").asText(""));
+            r.put("priorityLabel", n.path("priorityLabel").asText(""));
+            r.put("statusLabel", n.path("statusLabel").asText(""));
+            r.put("robotNo", n.path("robotNo").asText(""));
+            r.put("boxCount", n.path("boxCount").asInt(0));
+            r.put("loadKg", n.path("loadKg").asDouble(0));
+            r.put("totalSec", n.path("totalSec").asInt(0));
+            r.put("createTime", n.path("createTime").asText(""));
+            recentOrders.add(r);
+        }
+        m.put("recentOrders", recentOrders);
+
+        m.put("fleetSize", lastFleetSize);
+        m.put("inFlight", lastInFlight);
+        Map<String, Object> gen = new LinkedHashMap<>();
+        gen.put("created", created.sum());
+        gen.put("failed", failed.sum());
+        gen.put("skippedBacklog", skippedBacklog.sum());
+        m.put("generator", gen);
+        m.put("error", boardError);
+        return m;
+    }
+
+    private static void addPositive(List<Integer> list, JsonNode n, String field) {
+        int v = n.path(field).asInt(0);
+        if (v > 0) {
+            list.add(v);
+        }
+    }
+
+    private static double avgInt(List<Integer> xs) {
+        return xs.isEmpty() ? 0d : Math.round(xs.stream().mapToInt(Integer::intValue).average().orElse(0) * 10) / 10.0;
+    }
+
+    private static double avgDouble(List<Double> xs) {
+        return xs.isEmpty() ? 0d : Math.round(xs.stream().mapToDouble(Double::doubleValue).average().orElse(0) * 10) / 10.0;
+    }
+
+    private static int medianInt(List<Integer> xs) {
+        if (xs.isEmpty()) {
+            return 0;
+        }
+        List<Integer> sorted = new ArrayList<>(xs);
+        java.util.Collections.sort(sorted);
+        int mid = sorted.size() / 2;
+        return sorted.size() % 2 == 1 ? sorted.get(mid) : (sorted.get(mid - 1) + sorted.get(mid)) / 2;
     }
 
     private void addFailure(String goods, String step, String message) {

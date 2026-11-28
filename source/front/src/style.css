@@ -1,0 +1,334 @@
+@import "tailwindcss";
+
+@theme {
+    --font-sans: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+}
+
+/* ============================================================
+   设计令牌（与 HIS 前端同一套医院蓝口径，便于两套页面并排演示）
+   主色：医疗蓝 #1269B5  辅色：青绿 #0E9488
+   ============================================================ */
+:root {
+    --el-color-primary: #1269B5;
+    --el-color-primary-light-3: #4A92C9;
+    --el-color-primary-light-5: #79ABDB;
+    --el-color-primary-light-7: #A7C5EC;
+    --el-color-primary-light-8: #BCD3F2;
+    --el-color-primary-light-9: #E8F1FA;
+    --el-color-primary-dark-2: #0E528F;
+
+    --sim-primary: #1269B5;
+    --sim-primary-deep: #0B4F8A;
+    --sim-teal: #0E9488;
+    --sim-bg: #F2F7FB;
+    --sim-card-border: #E3ECF5;
+    --sim-shadow-sm: 0 1px 3px rgba(11, 79, 138, 0.06), 0 1px 2px rgba(11, 79, 138, 0.04);
+    --sim-shadow-md: 0 4px 14px rgba(11, 79, 138, 0.08), 0 2px 4px rgba(11, 79, 138, 0.04);
+    --sim-radius: 10px;
+    --sim-header-bg: var(--sim-primary-deep);
+    --sim-sidebar-bg: #0A3D6B;
+
+    --el-border-radius-base: 6px;
+    --el-border-radius-small: 4px;
+
+    --sim-header-h: 64px;
+    --sim-page-pad: 12px;
+    --sim-page-h: calc(100vh - var(--sim-header-h) - var(--sim-page-pad) * 2);
+}
+
+html,
+body {
+    font-family: var(--font-sans);
+    margin: 0;
+    padding: 0;
+    background-color: var(--sim-bg);
+    -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #C3D6E8;
+    border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #9FBEDB;
+}
+
+/* ---------- 顶栏 / 侧栏骨架 ---------- */
+.sim-header {
+    background: var(--sim-header-bg);
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.10), 0 2px 10px rgba(6, 45, 84, 0.16);
+}
+
+.sim-sidebar {
+    height: calc(100vh - var(--sim-header-h));
+    background: var(--sim-sidebar-bg);
+    box-shadow: 2px 0 10px rgba(6, 45, 84, 0.16);
+}
+
+/* ---------- Element Plus 组件精修 ---------- */
+.el-card {
+    border: 1px solid var(--sim-card-border);
+    border-radius: var(--sim-radius);
+    box-shadow: var(--sim-shadow-sm);
+}
+
+.el-card__header {
+    border-bottom: 1px solid var(--sim-card-border);
+    background: linear-gradient(180deg, #FAFDFF, #F4F9FD);
+    border-radius: var(--sim-radius) var(--sim-radius) 0 0;
+    font-weight: 600;
+    color: #134B77;
+}
+
+.el-table {
+    --el-table-header-bg-color: #EAF3FB;
+    --el-table-header-text-color: #10517F;
+    --el-table-row-hover-bg-color: #F0F7FD;
+    --el-table-border-color: #E4EEF7;
+    border-radius: 8px;
+}
+
+.el-table th.el-table__cell {
+    font-weight: 600;
+    letter-spacing: 0.3px;
+}
+
+.el-button--primary {
+    background: linear-gradient(135deg, #1B77C4, #1269B5);
+    border: none;
+}
+
+.el-button--primary:hover,
+.el-button--primary:focus {
+    background: linear-gradient(135deg, #2B86D2, #1B77C4);
+}
+
+.el-button--primary:active {
+    background: #0E528F;
+}
+
+/* ---------- 看板统计卡 ---------- */
+.stat-card {
+    background: #fff;
+    border: 1px solid var(--sim-card-border);
+    border-radius: var(--sim-radius);
+    box-shadow: var(--sim-shadow-sm);
+    padding: 14px 16px;
+}
+
+.stat-card .stat-k {
+    font-size: 12px;
+    color: #6B8299;
+    margin-bottom: 6px;
+}
+
+.stat-card .stat-v {
+    font-size: 24px;
+    font-weight: 700;
+    color: #134B77;
+    font-variant-numeric: tabular-nums;
+}
+
+.stat-card .stat-f {
+    margin-top: 4px;
+    font-size: 12px;
+    color: #8AA2B8;
+}
+
+/* ---------- 车队设备卡 ---------- */
+.robot-card {
+    background: #fff;
+    border: 1px solid var(--sim-card-border);
+    border-radius: var(--sim-radius);
+    box-shadow: var(--sim-shadow-sm);
+    padding: 12px 14px;
+}
+
+.robot-card.alarm {
+    border-color: #F5B5B5;
+    box-shadow: 0 0 0 1px rgba(200, 30, 30, 0.12);
+}
+
+.robot-card .robot-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.robot-card .robot-id {
+    font-weight: 700;
+    color: #134B77;
+}
+
+.robot-meta {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px 12px;
+    font-size: 12px;
+}
+
+.robot-meta .meta-k {
+    color: #8AA2B8;
+    font-size: 11px;
+}
+
+.text-bad {
+    color: #C81E1E;
+}
+
+.text-warn {
+    color: #D97706;
+}
+
+.text-ok {
+    color: #16A34A;
+}
+
+/* ---------- 页面标题 ---------- */
+.page-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.page-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    color: #134B77;
+}
+
+.page-head .page-sub {
+    margin-top: 3px;
+    font-size: 12px;
+    color: #6B8299;
+}
+
+/* ---------- 状态徽标 ---------- */
+.dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+}
+
+.dot-run { background: #16A34A; }
+.dot-stop { background: #9FB4C7; }
+.dot-alarm { background: #C81E1E; }
+
+/* ---------- 漏斗 / 分布条 ---------- */
+.funnel-row {
+    display: grid;
+    grid-template-columns: 90px 1fr 56px;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 0;
+    font-size: 13px;
+}
+
+.funnel-row .funnel-label {
+    color: #4A6478;
+}
+
+.funnel-row .funnel-bar {
+    height: 10px;
+    border-radius: 5px;
+    background: #EAF3FB;
+    overflow: hidden;
+}
+
+.funnel-row .funnel-fill {
+    height: 100%;
+    border-radius: 5px;
+    background: linear-gradient(90deg, #1B77C4, #4A92C9);
+}
+
+.funnel-row .funnel-val {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: #134B77;
+    font-weight: 600;
+}
+
+/* ---------- 通用键值网格 ---------- */
+.kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px 14px;
+    font-size: 13px;
+}
+
+.kv-grid .kv-k {
+    font-size: 11px;
+    color: #8AA2B8;
+    margin-bottom: 2px;
+}
+
+.kv-grid .kv-v {
+    color: #134B77;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 链路跳转卡 ---------- */
+.chain-card {
+    background: #fff;
+    border: 1px solid var(--sim-card-border);
+    border-radius: var(--sim-radius);
+    box-shadow: var(--sim-shadow-sm);
+    padding: 14px 16px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.chain-card:hover {
+    border-color: #A7C5EC;
+    box-shadow: var(--sim-shadow-md);
+}
+
+.chain-card .chain-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.chain-card .chain-title {
+    font-weight: 600;
+    color: #134B77;
+}
+
+.chain-card .chain-link {
+    margin-left: auto;
+    font-size: 12px;
+    color: #1269B5;
+}
+
+/* ---------- 指标块 ---------- */
+.metric-inline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    font-size: 12px;
+    color: #4A6478;
+}
+
+.metric-inline b {
+    color: #134B77;
+    font-variant-numeric: tabular-nums;
+}

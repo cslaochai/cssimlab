@@ -74,6 +74,20 @@ public class BizSimProperties {
     /** 物流机器人需求发生器：按节奏向 HIS 建配送单，由 HIS 调度派车，机器人只接下行单。 */
     private RobotDispatch robotDispatch = new RobotDispatch();
 
+    /**
+     * 医保局端（CSMIS）对接：新建的患者先在医保侧做参保登记开户，再回写 HIS 费别/医保号。
+     * 关掉就是纯自费造数（原来的行为）。
+     */
+    private Insurance insurance = new Insurance();
+
+    public Insurance getInsurance() {
+        return insurance;
+    }
+
+    public void setInsurance(Insurance insurance) {
+        this.insurance = insurance;
+    }
+
     public Infusion getInfusion() {
         return infusion;
     }
@@ -509,6 +523,93 @@ public class BizSimProperties {
 
         public void setInspectionItemId(Long inspectionItemId) {
             this.inspectionItemId = inspectionItemId;
+        }
+    }
+
+    /**
+     * 医保局端（CSMIS）对接参数。
+     *
+     * <p>医保个人账户在医保局端，HIS 只存「费别 + 医保号」，所以新患者要能刷个账，
+     * 必须先在医保侧有参保档案。这里连的是 csmis 管理端（明文接口 + 国密口令登录）。
+     */
+    public static class Insurance {
+        /** 总开关：关掉就退回纯自费造数。 */
+        private boolean enabled = true;
+        /** 医保局端地址（csmis 的 /mss context-path）。 */
+        private String baseUrl = "http://localhost:8090/mss";
+        /** 参保登记用的医保经办账号。 */
+        private String username = "admin";
+        private String password = "admin123";
+        /** 职工医保占比，剩下的按居民医保登记（居民个账为 0，只有统筹）。 */
+        private double employeeRatio = 0.65;
+        /** 职工个账开户初始余额区间（元）；居民恒为 0。 */
+        private int employeeAccountMin = 1500;
+        private int employeeAccountMax = 8000;
+        /** 参保地。 */
+        private String region = "长沙市";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getBaseUrl() {
+            return baseUrl;
+        }
+
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+
+        public String getPassword() {
+            return password;
+        }
+
+        public void setPassword(String password) {
+            this.password = password;
+        }
+
+        public double getEmployeeRatio() {
+            return employeeRatio;
+        }
+
+        public void setEmployeeRatio(double employeeRatio) {
+            this.employeeRatio = employeeRatio;
+        }
+
+        public int getEmployeeAccountMin() {
+            return employeeAccountMin;
+        }
+
+        public void setEmployeeAccountMin(int employeeAccountMin) {
+            this.employeeAccountMin = employeeAccountMin;
+        }
+
+        public int getEmployeeAccountMax() {
+            return employeeAccountMax;
+        }
+
+        public void setEmployeeAccountMax(int employeeAccountMax) {
+            this.employeeAccountMax = employeeAccountMax;
+        }
+
+        public String getRegion() {
+            return region;
+        }
+
+        public void setRegion(String region) {
+            this.region = region;
         }
     }
 

@@ -46,6 +46,13 @@
   .mon-vitals .f { font-size:10px; color:var(--dim); }
   .mon-wave { width:100%; height:128px; background:#0c1116; border-radius:6px; display:block; }
   .bad { color:var(--bad); }
+  .cards.c6 { grid-template-columns:repeat(6,1fr); }
+  .rb-state { display:inline-block; padding:1px 9px; border-radius:10px; font-size:11px; }
+  .rb-meta { display:grid; grid-template-columns:repeat(2,1fr); gap:6px 10px; margin-top:8px; font-size:12px; }
+  .rb-meta .f { color:var(--dim); font-size:10px; }
+  .rb-dist { font-size:12px; color:var(--dim); margin-top:10px; }
+  .rb-dist b { color:var(--txt); font-weight:500; }
+  @media (max-width:1100px){ .cards.c6{grid-template-columns:repeat(3,1fr);} }
 </style>
 </head>
 <body>
@@ -70,6 +77,52 @@
   </div>
 
   <div class="panel">
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2 style="margin-bottom:4px">物流机器人调度 · 需求发生器与车队</h2>
+        <div class="foot" id="rb-sub">正在读取调度状态…</div>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="rbStart()">启动补单</button>
+        <button class="danger" onclick="rbStop()">停止补单</button>
+      </div>
+    </div>
+    <div class="adv">
+      <div class="row" id="rb-conf"></div>
+    </div>
+
+    <div class="cards c6" style="margin:12px 0">
+      <div class="card"><div class="k">在途单</div><div class="v" id="rb-inflight">—</div><div class="f" id="rb-fleet">车队 — 台</div></div>
+      <div class="card"><div class="k">已签收</div><div class="v ok" id="rb-completed">—</div><div class="f" id="rb-rate">完成率 —</div></div>
+      <div class="card"><div class="k">平均配送时长</div><div class="v" id="rb-avg-total">—</div><div class="f" id="rb-median">中位 —</div></div>
+      <div class="card"><div class="k">平均电梯排队</div><div class="v" id="rb-avg-queue">—</div><div class="f" id="rb-avg-ride">乘梯 —</div></div>
+      <div class="card"><div class="k">累计里程</div><div class="v" id="rb-mileage">—</div><div class="f" id="rb-avg-mileage">单均 —</div></div>
+      <div class="card"><div class="k">急送占比</div><div class="v" id="rb-urgent">—</div><div class="f" id="rb-abnormal">取消/异常 —</div></div>
+    </div>
+    <div class="rb-dist" id="rb-dist"></div>
+
+    <div class="mon-grid" id="rb-fleet" style="margin:14px 0"><div class="foot">暂无机器人数据</div></div>
+
+    <div class="row" style="gap:16px; align-items:flex-start; flex-wrap:wrap">
+      <div style="flex:2; min-width:420px">
+        <h2>最近配送单</h2>
+        <table>
+          <thead><tr><th>单号</th><th>站点</th><th>货物</th><th>路线</th><th>优先级</th><th>状态</th><th>车辆</th><th>时长</th></tr></thead>
+          <tbody id="rb-orders"><tr><td colspan="8" class="foot">暂无单据</td></tr></tbody>
+        </table>
+      </div>
+      <div style="flex:1; min-width:280px">
+        <h2>按车完成效率</h2>
+        <table>
+          <thead><tr><th>车辆</th><th>完成</th><th>均时长</th><th>均排队</th><th>里程</th></tr></thead>
+          <tbody id="rb-robots"><tr><td colspan="5" class="foot">暂无已完成单据</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="foot" id="rb-error"></div>
+  </div>
+
+  <div class="panel">
     <h2>床旁监护 · 生命体征与波形（ECG / 脉搏波 / 呼吸）</h2>
     <div class="mon-grid" id="mon-grid"><div class="foot">暂无监护仪数据</div></div>
     <div class="foot">波形来自监护仪 /wave 通道：绿=II 导联心电，青=血氧脉搏波，黄=胸阻抗呼吸；数值越界按临床阈值标红。</div>
@@ -83,6 +136,34 @@
       <div class="card"><div class="k">全程完成</div><div class="v ok" id="c-ok">—</div><div class="f" id="c-rate">—</div></div>
       <div class="card"><div class="k">号源池</div><div class="v" id="c-slots">—</div><div class="f">可挂号的号段</div></div>
       <div class="card"><div class="k">节奏</div><div class="v" id="c-pace" style="font-size:15px">—</div><div class="f" id="c-biz">—</div></div>
+    </div>
+  </div>
+
+  <div class="panel" id="ins-panel">
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2 style="margin-bottom:4px">医保参保开户 · 对接医保局端 CSMIS</h2>
+        <div class="foot" id="ins-sub">正在读取开户台账…</div>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="insEnroll()">给一个人开户</button>
+      </div>
+    </div>
+    <div class="cards c6" style="margin:12px 0">
+      <div class="card"><div class="k">今日开户</div><div class="v ok" id="ins-enrolled">—</div><div class="f" id="ins-last">最近 —</div></div>
+      <div class="card"><div class="k">城镇职工</div><div class="v" id="ins-employee">—</div><div class="f">个账 1500~8000</div></div>
+      <div class="card"><div class="k">城乡居民</div><div class="v" id="ins-resident">—</div><div class="f">无个账，按统筹报</div></div>
+      <div class="card"><div class="k">个账入账合计</div><div class="v" id="ins-balance">—</div><div class="f">本次进程内新开户</div></div>
+      <div class="card"><div class="k">医保在册</div><div class="v" id="ins-total">—</div><div class="f">CSMIS 参保人总数</div></div>
+      <div class="card"><div class="k">开户失败</div><div class="v" id="ins-failed">—</div><div class="f" id="ins-error">—</div></div>
+    </div>
+    <table>
+      <thead><tr><th>时间</th><th>姓名</th><th>身份证</th><th>险种</th><th>个账余额</th><th>结果</th></tr></thead>
+      <tbody id="ins-recent"><tr><td colspan="6" class="foot">暂无开户记录</td></tr></tbody>
+    </table>
+    <div class="foot">
+      这一步扮演的是医保经办：先给人在 CSMIS 参保登记（同时开个人账户），开户成功后才在 HIS 建档并回写费别/医保号。
+      门诊动线里每来一个新患者都会先走一次；这里也可以手动点名开一个。之后患者来收费，HIS 出账走 2301，医保侧才扣得动个账、记统筹。
     </div>
   </div>
 
@@ -201,6 +282,7 @@ async function refresh() {
     $('sub').textContent = '连接仿真服务失败：' + e;
   }
   renderMonitors();
+  refreshRobot();
 }
 
 function render(s) {
@@ -254,8 +336,195 @@ async function stop() {
   refresh();
 }
 
+// ── 物流机器人调度看板 ──────────────────────────────────────
+
+const RB_STATE_LABEL = {
+  IDLE: '空闲', LOADING: '装车中', DELIVERING: '配送中', WAITING_ELEVATOR: '等电梯',
+  SIGNING: '签收中', RETURNING: '返程中', CHARGING: '充电中', PAUSED: '已暂停',
+  ALARM: '告警', OFFLINE: '离线', RUNNING: '运行中'
+};
+
+function rbStateLabel(s) { return RB_STATE_LABEL[s] || s || '—'; }
+function rbStateColor(s) {
+  if (s === 'IDLE') return 'var(--ok)';
+  if (s === 'CHARGING') return 'var(--warn)';
+  if (s === 'ALARM') return 'var(--bad)';
+  if (s === 'OFFLINE') return 'var(--dim)';
+  return 'var(--acc)';
+}
+function fmtSec(s) {
+  s = Number(s) || 0;
+  if (s <= 0) return '—';
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  return m > 0 ? m + '分' + r + '秒' : r + '秒';
+}
+
+async function refreshRobot() {
+  let status = null, metrics = null, fleet = [];
+  try { const j = await (await fetch('/api/sim/robotDispatch/status')).json(); status = j.data; } catch (e) {}
+  try { const j = await (await fetch('/api/sim/robotDispatch/metrics')).json(); metrics = j.data; } catch (e) {}
+  try { const j = await (await fetch('/api/sim/device/list?type=robot')).json(); fleet = j.data || []; } catch (e) {}
+  renderRobotStatus(status);
+  renderRobotMetrics(metrics);
+  renderRobotFleet(fleet);
+}
+
+function renderRobotStatus(s) {
+  if (!s) { $('rb-sub').textContent = '调度状态读取失败'; return; }
+  const up = s.running ? `已运行 ${Math.floor((s.uptimeSec || 0) / 60)} 分钟` : '发生器未启动';
+  $('rb-sub').innerHTML = `<span class="state" style="background:${s.running ? 'var(--ok)' : 'var(--dim)'}"></span>`
+    + `${s.running ? '补单中' : '空闲'} · ${up} · 在途 ${s.inFlight ?? '—'} / 车队 ${s.fleetSize ?? '—'} 台`;
+  const c = s.config || {};
+  const g = s.metrics || {};
+  $('rb-conf').innerHTML = [
+    `间隔 ${c.intervalSeconds || '—'} 秒`,
+    `积压水位 ×${c.backlogRatio ?? '—'}`,
+    `夜间急送比例 ${Math.round((c.nightUrgentRatio || 0) * 100)}%`,
+    `线路 ${c.trips ?? '—'} 条`,
+    `已建单 <b>${fmt(g.created)}</b>`,
+    `建单失败 <b class="${g.failed ? 'bad' : ''}">${fmt(g.failed)}</b>`,
+    `积压跳过 <b>${fmt(g.skippedBacklog)}</b>`
+  ].map(x => `<span class="foot">${x}</span>`).join('');
+}
+
+function renderRobotMetrics(m) {
+  if (!m) { $('rb-error').textContent = 'KPI 读取失败（HIS 是否在线）'; return; }
+  $('rb-error').textContent = m.error || '';
+  $('rb-inflight').textContent = m.inFlight ?? '—';
+  $('rb-fleet').textContent = `车队 ${m.fleetSize ?? '—'} 台`;
+  $('rb-completed').textContent = fmt(m.completed);
+  const rate = m.total ? Math.round(m.completed * 100 / m.total) : 0;
+  $('rb-rate').textContent = `完成率 ${m.total ? rate + '%' : '—'}`;
+  $('rb-avg-total').textContent = fmtSec(m.avgTotalSec);
+  $('rb-median').textContent = `中位 ${fmtSec(m.medianTotalSec)}`;
+  $('rb-avg-queue').textContent = fmtSec(m.avgQueueSec);
+  $('rb-avg-ride').textContent = `乘梯 ${fmtSec(m.avgRideSec)}`;
+  $('rb-mileage').textContent = `${Math.round(m.totalOdometerM || 0)} m`;
+  $('rb-avg-mileage').textContent = `单均 ${Math.round(m.avgOdometerM || 0)} m`;
+  $('rb-urgent').textContent = `${m.urgentRatio ?? 0}%`;
+  $('rb-abnormal').textContent = `取消 ${m.cancelled || 0} / 异常 ${m.abnormal || 0}`;
+
+  const sc = m.statusCounts || {};
+  $('rb-dist').innerHTML = Object.entries(sc).map(([k, v]) => `${k} <b>${v}</b>`).join(' · ');
+
+  const orders = m.recentOrders || [];
+  $('rb-orders').innerHTML = orders.length ? orders.map(o => {
+    const stCls = o.statusLabel === '已签收' ? 'ok' : (o.statusLabel === '已取消' || o.statusLabel === '异常') ? 'bad' : '';
+    return `<tr>
+      <td class="num">${(o.orderNo || '').slice(-6)}</td>
+      <td>${o.sourceDeptName || '—'}</td>
+      <td>${o.goodsName || '—'}</td>
+      <td>${o.fromStation || '—'} → ${o.toStation || '—'}</td>
+      <td>${o.priorityLabel || '—'}</td>
+      <td class="${stCls}">${o.statusLabel || '—'}</td>
+      <td>${o.robotNo || '—'}</td>
+      <td class="num">${fmtSec(o.totalSec)}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="8" class="foot">暂无单据</td></tr>';
+
+  const bots = m.byRobot || [];
+  $('rb-robots').innerHTML = bots.length ? bots.map(b => `<tr>
+    <td>${b.robotNo}</td>
+    <td class="num">${b.completed}</td>
+    <td class="num">${fmtSec(b.avgTotalSec)}</td>
+    <td class="num">${fmtSec(b.avgQueueSec)}</td>
+    <td class="num">${Math.round(b.totalOdometerM || 0)} m</td>
+  </tr>`).join('') : '<tr><td colspan="5" class="foot">暂无已完成单据</td></tr>';
+}
+
+function renderRobotFleet(fleet) {
+  if (!fleet.length) { $('rb-fleet').innerHTML = '<div class="foot">暂无机器人数据</div>'; return; }
+  $('rb-fleet').innerHTML = fleet.map(d => {
+    const m = d.metrics || {};
+    const raw = m.state || d.state;
+    const color = rbStateColor(raw);
+    const batt = d.battery ?? m.battery;
+    const battCls = batt == null ? '' : (batt < 30 ? 'rb-batt-low' : batt < 50 ? 'rb-batt-mid' : '');
+    const boxes = m.boxesOnboard ?? 0;
+    const boxAll = m.boxCount ?? 0;
+    return `<div class="mon-card ${raw === 'ALARM' ? 'alarm' : ''}">
+      <div class="mon-head">
+        <span class="state" style="background:${color}"></span>
+        <span class="mon-id">${d.deviceId}</span>
+        <span class="rb-state" style="color:${color}">${rbStateLabel(raw)}</span>
+        <span class="mon-state ${battCls}">电量 ${batt == null ? '—' : batt + '%'}</span>
+      </div>
+      <div class="rb-meta">
+        <div><div class="f">位置</div><div>${m.location || '—'}</div></div>
+        <div><div class="f">载重</div><div>${Number(m.loadKg || 0).toFixed(1)} kg · 箱 ${boxes}/${boxAll}</div></div>
+        <div><div class="f">里程</div><div>${Math.round(m.odometerM || 0)} m</div></div>
+        <div><div class="f">任务优先级</div><div>${m.priority || '—'}</div></div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function rbStart() {
+  await fetch('/api/sim/robotDispatch/start?minutes=0', { method: 'POST' });
+  refreshRobot();
+}
+
+async function rbStop() {
+  await fetch('/api/sim/robotDispatch/stop', { method: 'POST' });
+  refreshRobot();
+}
+
+// ── 医保参保开户 ────────────────────────────────────────────
+
+function money(v) {
+  const n = Number(v);
+  return v == null || Number.isNaN(n) ? '—' : n.toFixed(2) + ' 元';
+}
+
+async function refreshInsurance() {
+  let b = null;
+  try { const j = await (await fetch('/api/sim/insurance/board')).json(); b = j.data; } catch (e) {}
+  renderInsurance(b);
+}
+
+function renderInsurance(b) {
+  if (!b) { $('ins-sub').textContent = '开户台账读取失败'; return; }
+  $('ins-sub').textContent = b.enabled
+    ? `医保局端 ${b.baseUrl} · ${b.lastError ? '最近失败：' + b.lastError : '链路正常'}`
+    : '参保开户已关闭（cs-sim.insurance.enabled=false）';
+  $('ins-enrolled').textContent = fmt(b.enrolled);
+  $('ins-employee').textContent = fmt(b.employee);
+  $('ins-resident').textContent = fmt(b.resident);
+  $('ins-balance').textContent = money(b.balanceSum);
+  $('ins-total').textContent = fmt(b.totalInsured);
+  $('ins-failed').textContent = fmt(b.failed);
+  $('ins-failed').className = 'v' + (b.failed ? ' bad' : '');
+  $('ins-error').textContent = b.lastError || '—';
+  $('ins-last').textContent = b.lastAt ? `最近 ${b.lastAt}` : '尚未开户';
+
+  const rows = b.recent || [];
+  $('ins-recent').innerHTML = rows.length ? rows.map(r => `<tr>
+    <td class="num">${r.time || '—'}</td>
+    <td>${r.name || '—'}</td>
+    <td class="num">${r.idCard || '—'}</td>
+    <td>${r.insuranceType || '—'}</td>
+    <td class="num">${money(r.balance)}</td>
+    <td class="${r.ok ? '' : 'bad'}">${r.note || (r.ok ? '成功' : '失败')}</td>
+  </tr>`).join('') : '<tr><td colspan="6" class="foot">暂无开户记录</td></tr>';
+}
+
+async function insEnroll() {
+  $('ins-sub').textContent = '正在造人、医保参保开户、HIS 建档…';
+  try {
+    const j = await (await fetch('/api/sim/insurance/enroll', { method: 'POST' })).json();
+    $('ins-sub').textContent = j.code === 200
+      ? `${j.data.patientName || ''} ${j.data.insuranceType || ''} · ${j.data.message || ''}`
+      : '开户失败：' + (j.message || '');
+  } catch (e) {
+    $('ins-sub').textContent = '开户请求失败（仿真进程是否在跑？）';
+  }
+  refreshInsurance();
+}
+
 refresh();
 setInterval(refresh, 2000);
+refreshInsurance();
+setInterval(refreshInsurance, 5000);
 </script>
 </body>
 </html>

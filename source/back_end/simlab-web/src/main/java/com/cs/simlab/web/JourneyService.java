@@ -5,6 +5,7 @@ import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.JourneyRunner;
 import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
+import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.VisitSession;
@@ -73,6 +74,8 @@ public class JourneyService {
     private volatile JourneyRunner runner;
     /** 闭环定义：启动后第一次访问时加载，改 YAML 重启即生效（不做热加载，闭环不是配置中心）。 */
     private volatile List<LoopSpec> loops;
+    /** 药房库存水位巡检器；首次巡检时按当时的岗位池建一次。 */
+    private volatile PharmacyStockSweeper stockSweeper;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -239,7 +242,7 @@ public class JourneyService {
         }
         Persona persona = PersonaFactory.next();
         int age = java.time.Period.between(persona.birthDate(), java.time.LocalDate.now()).getYears();
-        String insType = insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age);
+        String insType = insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age, true);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("patientName", persona.name());
@@ -455,7 +458,7 @@ public class JourneyService {
         com.cs.simlab.biz.journey.CertSeeder seeder =
                 new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin(), caApprover);
         com.cs.simlab.biz.journey.InpatientDayScenarios day =
-                new com.cs.simlab.biz.journey.InpatientDayScenarios(http, pool, seeder, cfg.getSignPin());
+                new com.cs.simlab.biz.journey.InpatientDayScenarios(http, pool, seeder, cfg.getSignPin(), insurance);
 
         java.util.List<Map<String, Object>> runs = new ArrayList<>();
         int ok = 0;
@@ -1051,6 +1054,71 @@ public class JourneyService {
         } catch (Exception e) {
             log.warn("绑定同步失败：{}", e.getMessage());
             return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
+     * 药房库存水位巡检：把药房在架品种的可用量与安全线比一遍，低于线的从药库调拨补齐。
+     *
+     * <p>链路里的备药只认「这张处方要用的一味药」，没被开到的品种掉到零也不会有人管；
+     * 这一条定时跑，补货走真实调拨三步，留痕里能看到每个品种补了多少。
+     * 异常一律吞掉并记 warn——巡检挂了不能连累门诊链路。
+     */
+    public Map<String, Object> sweepPharmacyStock() {
+        RolePool current = this.pool;
+        if (current == null) {
+            // 首次巡检时进程可能还没被看板 init 过，就地登录一次岗位
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        PharmacyStockSweeper sweeper = this.stockSweeper;
+        if (sweeper == null) {
+            sweeper = new PharmacyStockSweeper(props, http, current);
+            this.stockSweeper = sweeper;
+        }
+        try {
+            PharmacyStockSweeper.Report report = sweeper.sweep();
+            recordStockWatch(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("belowLine", report.belowLine());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            return m;
+        } catch (Exception e) {
+            log.warn("库存水位巡检失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 巡检结果写留痕：观察台按实例看，补了哪几个品种、补到多少，都落在环节里。 */
+    private void recordStockWatch(PharmacyStockSweeper.Report report) {
+        if (persist == null || !report.moved()) {
+            return;
+        }
+        try {
+            int failed = (int) report.actions().stream().filter(a -> !a.ok()).count();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "PHARMACY_STOCK", "药房库存水位巡检", null, null, null, null, null, null,
+                    "库存巡检", null, "PHARMACY_STOCK:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (PharmacyStockSweeper.Action a : report.actions()) {
+                steps.add(new SimPersistService.StepRecord(
+                        a.drugName(), "pharmacist", "/pharmacy/drugTransfer", null, null,
+                        a.ok(), null,
+                        "安全线 " + a.line() + "，可用 " + a.before() + "，申请 " + a.request() + "：" + a.result()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "库存巡检", failed == 0 ? null : failed + " 个品种未补上", null,
+                    "低于安全线 " + report.belowLine() + " 个，本轮处置 " + report.actions().size() + " 个");
+            persist.bumpDaily("PHARMACY_STOCK", "total", 1, null);
+            persist.bumpDaily("PHARMACY_STOCK", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 库存巡检留痕失败: {}", e.getMessage());
         }
     }
 

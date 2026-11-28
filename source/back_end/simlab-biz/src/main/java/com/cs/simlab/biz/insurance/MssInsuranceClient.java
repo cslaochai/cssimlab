@@ -67,7 +67,15 @@ public class MssInsuranceClient {
      *
      * @return HIS 的费别名（城镇职工医保/城乡居民医保）；医保侧不可用时返回 null，调用方按自费造
      */
-    public synchronized String ensureInsured(String idCard, String name, int gender, int age) {
+    public String ensureInsured(String idCard, String name, int gender, int age) {
+        return ensureInsured(idCard, name, gender, age, false);
+    }
+
+    /**
+     * @param forceEnroll true = 跳过参保概率随机，强制走开户（专用开户入口用）；
+     *                    false = 按 insuredRatio 随机，未抽中按自费建档
+     */
+    public synchronized String ensureInsured(String idCard, String name, int gender, int age, boolean forceEnroll) {
         if (!cfg.isEnabled() || idCard == null || idCard.isBlank() || name == null) {
             return null;
         }
@@ -79,8 +87,12 @@ public class MssInsuranceClient {
             JsonNode exist = findPerson(t, idCard);
             if (exist != null) {
                 String type = typeName(exist.path("insuranceType").asText(""));
-                record(idCard, name, type, decimal(exist.path("accountBalance")), "已有档案", true);
+                record(idCard, name, type, decimal(exist.path("accountBalance")), "已有档案", true, false);
                 return type;
+            }
+            // 新患者按参保概率随机：未抽中的按自费建档，不在医保侧开户，也不计入开户失败。
+            if (!forceEnroll && ThreadLocalRandom.current().nextDouble() >= cfg.getInsuredRatio()) {
+                return selfPay(idCard, name);
             }
             boolean employee = age >= 18 && (age >= 60 || ThreadLocalRandom.current().nextDouble() < cfg.getEmployeeRatio());
             String insuranceType = employee ? "2" : "3";
@@ -104,7 +116,7 @@ public class MssInsuranceClient {
                 return miss(idCard, name, saved.message());
             }
             String type = employee ? EMPLOYEE : RESIDENT;
-            record(idCard, name, type, balance, "新开户", true);
+            record(idCard, name, type, balance, "新开户", true, false);
             return type;
         } catch (Exception e) {
             // 医保侧挂了不能把门诊链路带死，按自费继续跑，日志里能看出是哪一步没成
@@ -164,11 +176,18 @@ public class MssInsuranceClient {
     }
 
     private String miss(String idCard, String name, String why) {
-        record(idCard, name, "", BigDecimal.ZERO, "失败：" + why, false);
+        record(idCard, name, "", BigDecimal.ZERO, "失败：" + why, false, true);
         return null;
     }
 
-    private void record(String idCard, String name, String type, BigDecimal balance, String note, boolean ok) {
+    /** 随机未抽中参保：按自费建档，台账留痕但不计入开户失败。 */
+    private String selfPay(String idCard, String name) {
+        record(idCard, name, "", BigDecimal.ZERO, "随机自费，未参保", false, false);
+        return null;
+    }
+
+    private void record(String idCard, String name, String type, BigDecimal balance, String note,
+                        boolean ok, boolean failure) {
         lastAt = LocalTime.now().format(HHMMSS);
         if (ok) {
             enrolled++;
@@ -178,7 +197,7 @@ public class MssInsuranceClient {
                 residentCount++;
             }
             balanceSum = balanceSum.add(balance == null ? BigDecimal.ZERO : balance);
-        } else {
+        } else if (failure) {
             failed++;
             lastError = note;
         }
@@ -190,6 +209,7 @@ public class MssInsuranceClient {
         row.put("balance", balance);
         row.put("note", note);
         row.put("ok", ok);
+        row.put("selfPay", !ok && !failure);
         recent.addFirst(row);
         while (recent.size() > RECENT_LIMIT) {
             recent.removeLast();

@@ -529,15 +529,36 @@ public final class SettlementScenarios {
         if (admin == null) {
             return "FAIL:缺管理员账号";
         }
+        // HIS 的批量入组不传 ids 时按 s.id DESC 取 50 条；种子首页的 id 是 897…（8.9e18），
+        // 比新造首页的雪花 id（2.1e18）大，新首页永远挤不进这 50 条 —— 看板上 DRG 结果
+        // 一直停在老数据，就是这么来的。所以这里显式把「还没入组」的首页 id 带上。
+        List<Long> ids = ungroupedSummaryIds(admin);
         ObjectNode batch = http.mapper().createObjectNode();
+        batch.put("version", "3.0");
+        if (!ids.isEmpty()) {
+            var arr = batch.putArray("summaryIds");
+            for (Long id : ids) {
+                arr.add(id);
+            }
+        }
         CallResult r = http.post("/report/drg/simulateBatch", admin.token(), batch.toString());
         if (r.bizCode() != 200) {
             return "FAIL:DRG 批量模拟失败：" + r.message();
         }
-        ObjectNode page = http.mapper().createObjectNode();
-        page.put("pageNum", 1);
-        page.put("pageSize", 20);
-        CallResult list = http.post("/report/drg/result/listPage", admin.token(), page.toString());
+        if (!ids.isEmpty()) {
+            CallResult proof = http.post("/report/drg/result/listPage", admin.token(), pageQuery(200).toString());
+            boolean covered = false;
+            for (var n : proof.data().path("records")) {
+                if (ids.contains(n.path("summaryId").asLong())) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                return "FAIL:显式送进去的 " + ids.size() + " 份首页一份都没落结果";
+            }
+        }
+        CallResult list = http.post("/report/drg/result/listPage", admin.token(), pageQuery(20).toString());
         if (list.bizCode() != 200 || list.data().path("records").isEmpty()) {
             return "FAIL:模拟结果没有落库（" + list.message() + "）";
         }
@@ -547,11 +568,44 @@ public final class SettlementScenarios {
         if (repeat.bizCode() != 200) {
             return "FAIL:重跑 DRG 批量模拟失败：" + repeat.message();
         }
-        CallResult after = http.post("/report/drg/result/listPage", admin.token(), page.toString());
+        CallResult after = http.post("/report/drg/result/listPage", admin.token(), pageQuery(20).toString());
         if (after.data().path("total").asLong() > list.data().path("total").asLong()) {
             return "FAIL:重跑新增了结果行（" + before + " → " + after.data().path("records").size() + "）";
         }
         return null;
+    }
+
+    /** 结果分页入参（pageNum/pageSize 两个字段，DIP 那边同名）。 */
+    private ObjectNode pageQuery(int size) {
+        ObjectNode page = http.mapper().createObjectNode();
+        page.put("pageNum", 1);
+        page.put("pageSize", size);
+        return page;
+    }
+
+    /**
+     * 还没入过组的病案首页 id：列表接口按 id 倒序返回，只取前 200 条，
+     * 只挑 simDrgCode 为空的行，最多 60 条，避免一次把上百份首页塞进同步事务。
+     */
+    private List<Long> ungroupedSummaryIds(RoleSession admin) {
+        List<Long> ids = new ArrayList<>();
+        CallResult sl = http.get("/report/drg/summary/list?limit=200&version=3.0", admin.token());
+        if (sl.bizCode() != 200) {
+            return ids;
+        }
+        for (var n : sl.data().path("rows")) {
+            if (!n.path("simDrgCode").isMissingNode() && !n.path("simDrgCode").isNull()) {
+                continue;
+            }
+            long id = n.path("summaryId").asLong();
+            if (id > 0) {
+                ids.add(id);
+            }
+            if (ids.size() >= 60) {
+                break;
+            }
+        }
+        return ids;
     }
 
     private String medpaySettle() {
@@ -916,7 +970,19 @@ public final class SettlementScenarios {
         diag.put("admitCondition", 1);
         diag.put("ccLevel", "NONE");
         diag.put("diagnosisBasis", "仿真：头颅 CT 提示基底节区出血");
-        http.post("/patient/inpatient/summary/save", p.doctorToken, sum.toString());
+        // 建首页那一路只把「入院诊断」拷成主诊断；入院时没填诊断编码，首页的
+        // main_diagnosis_code 就是空，DRG 会整行跳过。所以再保存一次走更新路径，
+        // 更新路径按 diagType=1 的诊断回写主诊断编码/名称。
+        // 病案首页保存挂的是 ipd:inpatient:add，只授给护士/护士长（连超管都没有）；
+        // 病区医生和管理员一律 403，所以首页用护士长账号写，出院仍由医生办。
+        RoleSession head = pool.one("headnurse");
+        if (head == null) {
+            head = pool.one("nurse");
+        }
+        String summaryToken = head != null ? head.token() : p.doctorToken;
+        CallResult s1 = http.post("/patient/inpatient/summary/save", summaryToken, sum.toString());
+        String summaryErr = s1.bizCode() == 200 ? null : "病案首页保存失败 " + s1.bizCode() + " " + s1.message();
+        http.post("/patient/inpatient/summary/save", summaryToken, sum.toString());
         ObjectNode dis = http.mapper().createObjectNode();
         dis.put("admissionId", p.admissionId);
         dis.put("dischargeTime", LocalDateTime.now().format(TS));
@@ -925,7 +991,10 @@ public final class SettlementScenarios {
         dis.put("dischargeDiagnosis", "社区获得性肺炎（好转）");
         dis.put("dischargeSummary", "仿真：抗感染治疗后体温正常，准予出院。");
         CallResult d = http.post("/patient/inpatient/discharge", p.doctorToken, dis.toString());
-        return d.bizCode() == 200 ? null : "出院失败 " + d.bizCode() + " " + d.message();
+        if (d.bizCode() != 200) {
+            return "出院失败 " + d.bizCode() + " " + d.message();
+        }
+        return summaryErr;
     }
 
     private RoleSession doc() {

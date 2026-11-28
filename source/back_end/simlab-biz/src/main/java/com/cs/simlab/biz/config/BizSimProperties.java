@@ -256,6 +256,24 @@ public class BizSimProperties {
         /** 药房备药：可用库存低于该值就补一批，补多少由 restockQuantity 决定。 */
         private int stockMin = 20;
         private int restockQuantity = 200;
+        /**
+         * 药房库存水位巡检：每轮把药房在架品种的可用量与安全线比一遍，低于线的自动从药库调拨。
+         * <p>链路里的备药只照顾「这张处方要用的一味药」，跑了半天没被开到的品种掉到零也没人管，
+         * 这一条补的正是那个空档。
+         */
+        private boolean stockWatch = true;
+        /** 巡检间隔（分钟）。 */
+        private int stockWatchMinutes = 5;
+        /** 药房安全线（最小库存单位）。真实医院按品种设高低储，这里先给一个全院默认值。 */
+        private int stockSafeLine = 20;
+        /** 补货目标 = 安全线 × 倍数（默认 3 倍），避免补完刚好又压线、下一轮再补。 */
+        private int stockTargetFactor = 3;
+        /** 一轮最多处置几个品种：一次把药库搬空、留痕刷屏都不好看。 */
+        private int stockWatchMaxPerSweep = 5;
+        /** 同一品种补货冷却（分钟）：防止来回刷调拨单。 */
+        private int stockWatchCooldownMinutes = 30;
+        /** 按品种名覆盖安全线，例如「维生素C片: 50」。 */
+        private java.util.Map<String, Integer> stockWatchLines = new java.util.LinkedHashMap<>();
 
         /** 进程起来自动开启门诊链路（默认开）：排班、挂号、接诊不断档，不用上看板点。 */
         private boolean autoStart = true;
@@ -422,6 +440,62 @@ public class BizSimProperties {
             this.restockQuantity = restockQuantity;
         }
 
+        public boolean isStockWatch() {
+            return stockWatch;
+        }
+
+        public void setStockWatch(boolean stockWatch) {
+            this.stockWatch = stockWatch;
+        }
+
+        public int getStockWatchMinutes() {
+            return stockWatchMinutes;
+        }
+
+        public void setStockWatchMinutes(int stockWatchMinutes) {
+            this.stockWatchMinutes = stockWatchMinutes;
+        }
+
+        public int getStockSafeLine() {
+            return stockSafeLine;
+        }
+
+        public void setStockSafeLine(int stockSafeLine) {
+            this.stockSafeLine = stockSafeLine;
+        }
+
+        public int getStockTargetFactor() {
+            return stockTargetFactor;
+        }
+
+        public void setStockTargetFactor(int stockTargetFactor) {
+            this.stockTargetFactor = stockTargetFactor;
+        }
+
+        public int getStockWatchMaxPerSweep() {
+            return stockWatchMaxPerSweep;
+        }
+
+        public void setStockWatchMaxPerSweep(int stockWatchMaxPerSweep) {
+            this.stockWatchMaxPerSweep = stockWatchMaxPerSweep;
+        }
+
+        public int getStockWatchCooldownMinutes() {
+            return stockWatchCooldownMinutes;
+        }
+
+        public void setStockWatchCooldownMinutes(int stockWatchCooldownMinutes) {
+            this.stockWatchCooldownMinutes = stockWatchCooldownMinutes;
+        }
+
+        public java.util.Map<String, Integer> getStockWatchLines() {
+            return stockWatchLines;
+        }
+
+        public void setStockWatchLines(java.util.Map<String, Integer> stockWatchLines) {
+            this.stockWatchLines = stockWatchLines;
+        }
+
         public Long getDrugId() {
             return drugId;
         }
@@ -551,7 +625,12 @@ public class BizSimProperties {
         /** 参保登记用的医保经办账号。 */
         private String username = "admin";
         private String password = "admin123";
-        /** 职工医保占比，剩下的按居民医保登记（居民个账为 0，只有统筹）。 */
+        /**
+         * 新患者随机参保概率（0~1）：抽中的才在医保侧开户并回写 HIS 费别/医保号，
+         * 未抽中的按自费建档、不在医保侧建账户。真实人群本就有一部分无医保。
+         */
+        private double insuredRatio = 0.70;
+        /** 职工医保占比（仅在已决定参保的人里拆分），剩下的按居民医保登记（居民个账为 0，只有统筹）。 */
         private double employeeRatio = 0.65;
         /** 职工个账开户初始余额区间（元）；居民恒为 0。 */
         private int employeeAccountMin = 1500;
@@ -589,6 +668,14 @@ public class BizSimProperties {
 
         public void setPassword(String password) {
             this.password = password;
+        }
+
+        public double getInsuredRatio() {
+            return insuredRatio;
+        }
+
+        public void setInsuredRatio(double insuredRatio) {
+            this.insuredRatio = insuredRatio;
         }
 
         public double getEmployeeRatio() {

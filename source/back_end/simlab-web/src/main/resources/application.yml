@@ -166,6 +166,9 @@ cs-sim:
     base-url: http://localhost:8090/mss
     username: admin
     password: admin123
+    # 新患者随机参保概率（0~1）：抽中才在医保侧开户，未抽中按自费建档、不建医保账户。
+    insured-ratio: 0.70
+    # 已参保者里职工医保占比，其余按居民医保登记（居民个账为 0，只有统筹）。
     employee-ratio: 0.65
     employee-account-min: 1500
     employee-account-max: 8000
@@ -212,6 +215,8 @@ cs-sim:
       username: wangyong       # 心血管内科 医生（异常用例兜底用；排班矩阵里的医生按科室单独登录）
     - role: pharmacist
       username: yangsufen      # 门诊西药房 药剂师
+    - role: warehouse
+      username: qujianguo      # 药库 药库管理员（建调拨单/建库存批，收发仍由药剂师确认）
     - role: respdoc
       username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
     - role: clinical
@@ -293,6 +298,18 @@ cs-sim:
     # 药房备药：可用库存低于 stock-min 就入库 restock-quantity 个
     stock-min: 20
     restock-quantity: 200
+    # 药房库存水位巡检：链路备药只管「这张处方用到的那味药」，
+    # 没被开到的品种掉到零没人管，所以每 5 分钟按品种扫一遍安全线。
+    # 低于安全线就从药库调拨（建单→发出→接收，走真实接口），药库也不够先给药库补一批。
+    stock-watch: true
+    stock-watch-minutes: 5
+    stock-safe-line: 20          # 药房安全线（最小库存单位），全院默认值
+    stock-target-factor: 3       # 补到 安全线 × 3，避免补完刚好又压线
+    stock-watch-max-per-sweep: 5 # 一轮最多处置 5 个品种，别把药库一次搬空
+    stock-watch-cooldown-minutes: 30
+    # 按品种覆盖安全线（真实医院按品规设高低储，这里先只给默认值）
+    # stock-watch-lines:
+    #   维生素C片: 50
     # 医生签名 PIN（不能是系统初始口令 123456，HIS 会拒签）
     sign-pin: "246813"
     previous-sign-pin: ""
@@ -802,9 +819,12 @@ cs-sim:
   # 设备层机器人只接 HIS 下行单，不再自产任务。24 小时常驻，夜间急送占比自动抬高。
   robot-dispatch:
     auto-start: true
-    interval-min-seconds: 90
-    interval-max-seconds: 240
-    backlog-ratio: 1.0          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例
+    # 建单节奏按车队产能倒推，不是拍脑袋：一趟 350s 配送 + 约 100s 空载返程 ≈ 450s 占用，
+    # 10 台车满负荷约 1 单/45s。原来 90~240s（均值 165s）只有 27% 利用率，车大部分在待命；
+    # 35~70s（均值 52s）对应约 85%，高峰排 1~2 单在待调度队列，接近真实病区高峰的补货节奏。
+    interval-min-seconds: 35
+    interval-max-seconds: 70
+    backlog-ratio: 1.5          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例；1.5=10 台最多排 15 单
     night-urgent-ratio: 0.5     # 夜间把常规单升级为急送的概率
     # 线路池按站点编码配（HIS biz_robot_station.station_code）；楼层、来源类型、总重由 HIS 推导
     trips:

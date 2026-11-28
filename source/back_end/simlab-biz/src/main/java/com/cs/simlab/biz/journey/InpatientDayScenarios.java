@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -53,12 +54,15 @@ public final class InpatientDayScenarios {
     private final RolePool pool;
     private final CertSeeder certSeeder;
     private final String signPin;
+    private final MssInsuranceClient insurance;
 
-    public InpatientDayScenarios(JsonHttp http, RolePool pool, CertSeeder certSeeder, String signPin) {
+    public InpatientDayScenarios(JsonHttp http, RolePool pool, CertSeeder certSeeder, String signPin,
+                                 MssInsuranceClient insurance) {
         this.http = http;
         this.pool = pool;
         this.certSeeder = certSeeder;
         this.signPin = signPin == null || signPin.isBlank() ? "246813" : signPin;
+        this.insurance = insurance;
     }
 
     public Map<String, Object> run() {
@@ -181,7 +185,8 @@ public final class InpatientDayScenarios {
         Map<String, Object> bill = billOf(cashier, admissionId, admitAt.toLocalDate(), now.toLocalDate(), steps);
 
         // ── 8. 结算 → 出院 → 床位释放 ──
-        boolean discharged = settleAndDischarge(cashier, registrar, doctor, admissionId, wardId, bedId, now, steps);
+        boolean discharged = settleAndDischarge(cashier, registrar, doctor, persona, admissionId,
+                wardId, bedId, now, steps);
 
         out.put("success", discharged);
         out.put("assessmentCount", assessCount);
@@ -216,6 +221,11 @@ public final class InpatientDayScenarios {
 
     private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
         var persona = PersonaFactory.next();
+        // 先在医保局端按概率随机参保：抽中才开户并回写费别/医保号，未抽中按自费建档。
+        int age = persona.birthDate() == null ? 30
+                : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
+        String insType = insurance == null ? null
+                : insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
         p.put("gender", persona.gender());
@@ -229,8 +239,13 @@ public final class InpatientDayScenarios {
         p.put("occupation", persona.occupation());
         p.put("cardType", 1);
         p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+        if (insType != null) {
+            p.put("medicalInsuranceType", insType);
+            p.put("medicalInsuranceNo", persona.idCard());
+        }
         CallResult created = http.post("/patient/patientUpsert", cashier.token(), p.toString());
         Map<String, Object> st = step("建档（门诊患者档案）", "POST /patient/patientUpsert", created);
+        st.put("insuranceType", insType == null ? "自费" : insType);
         steps.add(st);
         if (created.bizCode() != 200) {
             return null;
@@ -239,6 +254,8 @@ public final class InpatientDayScenarios {
         card.name = persona.name();
         card.patientId = created.data().path("id").asLong();
         card.patientNo = created.data().path("patientNo").asText("");
+        card.insuranceType = insType;
+        card.insured = insType != null;
         return card;
     }
 
@@ -503,16 +520,25 @@ public final class InpatientDayScenarios {
     }
 
     private boolean settleAndDischarge(RoleSession cashier, RoleSession registrar, RoleSession doctor,
-                                       long admissionId, long wardId, long bedId, LocalDateTime now,
-                                       List<Map<String, Object>> steps) {
+                                       PersonaCard persona, long admissionId, long wardId, long bedId,
+                                       LocalDateTime now, List<Map<String, Object>> steps) {
         ObjectNode settle = http.mapper().createObjectNode();
         settle.put("admissionId", admissionId);
-        settle.put("settleMode", 1);
+        // 参保患者按医保方式出账，自费患者按自费；医保核验不过时后端会自行降级自费，不拦单。
+        settle.put("settleMode", persona.insured ? 2 : 1);
         settle.put("remark", "仿真：出院前一次性结清");
         CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
         Map<String, Object> sst = step("住院结算（出院前结清）",
                 "POST /charge/inpatient/account/settlement/settle", s);
         steps.add(sst);
+
+        // 参保患者出账后走 2206 试算 → 2207 正式结算，回写统筹/个账/自付拆分；失败保持自费，不把出院链路判死。
+        if (persona.insured && s.bizCode() == 200) {
+            long billId = s.data().path("id").asLong(0);
+            if (billId > 0) {
+                insuranceSplit(cashier, billId, steps);
+            }
+        }
 
         ObjectNode dis = http.mapper().createObjectNode();
         dis.put("admissionId", admissionId);
@@ -527,6 +553,20 @@ public final class InpatientDayScenarios {
         dst.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
         steps.add(dst);
         return d.bizCode() == 200;
+    }
+
+    /**
+     * 医保结算拆分：2206 试算 → 2207 正式结算（扣个账/记统筹），回写账单三段拆分。
+     * 任一步失败都保持自费原价，不阻断出院；步骤明细里能看到是哪一步没成。
+     */
+    private void insuranceSplit(RoleSession cashier, long billId, List<Map<String, Object>> steps) {
+        CallResult pre = http.get("/charge/insurance/preSettle?billId=" + billId, cashier.token());
+        steps.add(step("医保预结算（2206）", "GET /charge/insurance/preSettle", pre));
+        if (pre.bizCode() != 200) {
+            return;
+        }
+        CallResult formal = http.get("/charge/insurance/formalSettle?billId=" + billId, cashier.token());
+        steps.add(step("医保正式结算（2207）", "GET /charge/insurance/formalSettle", formal));
     }
 
     // ── 量表 ───────────────────────────────────────────────
@@ -615,6 +655,8 @@ public final class InpatientDayScenarios {
         String name = "";
         long patientId;
         String patientNo = "";
+        boolean insured;
+        String insuranceType;
     }
 
     private JsonNode wardWithFreeBed(RoleSession doctor, long preferDeptId) {

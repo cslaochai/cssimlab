@@ -504,7 +504,7 @@ function renderInsurance(b) {
     <td class="num">${r.idCard || '—'}</td>
     <td>${r.insuranceType || '—'}</td>
     <td class="num">${money(r.balance)}</td>
-    <td class="${r.ok ? '' : 'bad'}">${r.note || (r.ok ? '成功' : '失败')}</td>
+    <td class="${r.ok || r.selfPay ? '' : 'bad'}">${r.note || (r.ok ? '成功' : '失败')}</td>
   </tr>`).join('') : '<tr><td colspan="6" class="foot">暂无开户记录</td></tr>';
 }
 

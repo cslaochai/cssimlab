@@ -35,6 +35,7 @@ public final class RolePool {
             Map.entry("doctor4", "10013"),
             Map.entry("respdoc", "10013"),
             Map.entry("pharmacist", "10016"),
+            Map.entry("warehouse", "10047"),
             Map.entry("clinical", "10024"),
             Map.entry("itadmin", "10043"),
             Map.entry("lab", "10022"),

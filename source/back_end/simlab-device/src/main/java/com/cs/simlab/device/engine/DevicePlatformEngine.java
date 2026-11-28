@@ -1,6 +1,7 @@
 package com.cs.simlab.device.engine;
 
 import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.event.DeviceEventSink;
 import com.cs.simlab.device.device.AirDisinfector;
 import com.cs.simlab.device.device.AssetBeacon;
 import com.cs.simlab.device.device.BabyTag;
@@ -11,6 +12,7 @@ import com.cs.simlab.device.device.DeviceRuntime;
 import com.cs.simlab.device.device.DialysisMachine;
 import com.cs.simlab.device.device.EnvironmentSensor;
 import com.cs.simlab.device.device.GasTerminal;
+import com.cs.simlab.device.device.ImagingScanner;
 import com.cs.simlab.device.device.InfusionDevice;
 import com.cs.simlab.device.device.PatientMonitor;
 import com.cs.simlab.device.device.SmartCabinet;
@@ -67,6 +69,9 @@ public class DevicePlatformEngine {
 
     private final DevicePlatformProperties props;
     private final ObjectProvider<DeviceRosterProvider> rosterProvider;
+    private final ObjectProvider<DeviceEventSink> eventSinkProvider;
+    /** 启动解析到的留痕回调；未装配时为 null，设备事件只走 MQTT。 */
+    private DeviceEventSink eventSink;
     private final List<DeviceRuntime> devices = new CopyOnWriteArrayList<>();
     /** 由 HIS 台账建起来的设备编号；反向对账只对这些负责，兜底造出来的设备不在此列。 */
     private final Set<String> rosterManaged = ConcurrentHashMap.newKeySet();
@@ -78,9 +83,11 @@ public class DevicePlatformEngine {
     private final Random rnd;
 
     public DevicePlatformEngine(DevicePlatformProperties props,
-                                ObjectProvider<DeviceRosterProvider> rosterProvider) {
+                                ObjectProvider<DeviceRosterProvider> rosterProvider,
+                                ObjectProvider<DeviceEventSink> eventSinkProvider) {
         this.props = props;
         this.rosterProvider = rosterProvider;
+        this.eventSinkProvider = eventSinkProvider;
         this.rnd = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
     }
 
@@ -96,6 +103,8 @@ public class DevicePlatformEngine {
                     props.getBroker());
             return;
         }
+        eventSink = eventSinkProvider.getIfAvailable();
+
         // 每台设备一个定时任务、回调里只做轻量发布，线程数按设备量给够
         scheduler = Executors.newScheduledThreadPool(16, r -> {
             Thread t = new Thread(r, "cs-platform-scheduler");
@@ -126,6 +135,7 @@ public class DevicePlatformEngine {
             }
             // 设备串行建连要十几秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
             connectAll();
+            devices.forEach(this::wireSink);
             scheduleTicks();
         } catch (Exception e) {
             log.error("设备模拟器启动失败：{}", e.getMessage(), e);
@@ -203,7 +213,10 @@ public class DevicePlatformEngine {
                     }
                     case "robot" -> devices.add(new DeliveryRobot(props, scheduler, String.format("RBT-%02d", n),
                             "中心药房", spec.getIntervalMs()));
-                    default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot）", type);
+                    case "ct", "mri", "dr", "ultrasound" -> devices.add(new ImagingScanner(props, scheduler,
+                            type, String.format(imagingPrefix(type) + "-%02d", n), imagingRoom(type, i),
+                            spec.getIntervalMs()));
+                    default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot/ct/mri/dr/ultrasound）", type);
                 }
             }
         }
@@ -277,6 +290,8 @@ public class DevicePlatformEngine {
                     orElse(e.location(), e.deptName()), extraInterval("uv", 30_000));
             case "robot" -> new DeliveryRobot(props, scheduler, no,
                     orElse(e.location(), e.deptName()), extraInterval("robot", 3_000));
+            case "ct", "mri", "dr", "ultrasound" -> new ImagingScanner(props, scheduler, type, no,
+                    orElse(e.location(), e.deptName()), extraInterval(type, 8_000));
             default -> {
                 log.warn("未知设备类型 {}（{}），跳过", type, no);
                 yield null;
@@ -319,6 +334,7 @@ public class DevicePlatformEngine {
                     continue;
                 }
                 devices.add(d);
+                wireSink(d);
                 rosterManaged.add(e.deviceNo());
                 scheduler.execute(() -> {
                     try {
@@ -379,6 +395,24 @@ public class DevicePlatformEngine {
         return fallback;
     }
 
+    private static String imagingPrefix(String type) {
+        return switch (type) {
+            case "ct" -> "CT";
+            case "mri" -> "MRI";
+            case "dr" -> "DR";
+            default -> "US";
+        };
+    }
+
+    private static String imagingRoom(String type, int i) {
+        return switch (type) {
+            case "ct" -> "CT室" + (i % 2 + 1);
+            case "mri" -> "MRI室";
+            case "dr" -> "DR室" + (i % 2 + 1);
+            default -> "超声诊室" + (i % 2 + 1);
+        };
+    }
+
     private static String floorOf(String location) {
         if (location == null) {
             return "3F";
@@ -426,6 +460,13 @@ public class DevicePlatformEngine {
         return list;
     }
 
+    /** 把留痕回调接到单台设备；未装配回调时为空操作。 */
+    private void wireSink(DeviceRuntime d) {
+        if (eventSink != null) {
+            d.setEventSink(eventSink);
+        }
+    }
+
     /** 按设备编号取运行时（换机/换绑时要用）。 */
     public DeviceRuntime find(String deviceId) {
         for (DeviceRuntime d : devices) {
@@ -456,6 +497,7 @@ public class DevicePlatformEngine {
         InfusionDevice pump = new InfusionDevice(props, scheduler, deviceId, bed, rate, remaining);
         pump.setBattery(100);
         devices.add(pump);
+        wireSink(pump);
         scheduler.execute(() -> {
             try {
                 pump.connect();

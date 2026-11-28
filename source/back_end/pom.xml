@@ -25,6 +25,8 @@
         <!-- SM2 口令加密（登录必须走国密，明文后端直接拒收） -->
         <bouncycastle.version>1.78.1</bouncycastle.version>
         <hutool.version>5.8.26</hutool.version>
+        <!-- ORM：与 HIS 后端同一版本线；Spring Boot 3 必须用 spring-boot3-starter（Jakarta 命名空间） -->
+        <mybatis-plus.version>3.5.6</mybatis-plus.version>
     </properties>
 
     <!-- 四块拼图，只有一个能启动：
@@ -56,6 +58,11 @@
                 <groupId>com.cs.platform</groupId>
                 <artifactId>simlab-device</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.baomidou</groupId>
+                <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+                <version>${mybatis-plus.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.bouncycastle</groupId>

@@ -81,8 +81,16 @@ const navGroups = [
     ],
   },
   {
+    title: '影像设备',
+    items: [{ path: '/imaging', label: 'CT / MRI / DR / 超声', icon: 'Picture' }],
+  },
+  {
     title: '设备仿真',
     items: [{ path: '/devices', label: '设备遥测总览', icon: 'Cpu' }],
+  },
+  {
+    title: '留痕追溯',
+    items: [{ path: '/trace', label: '链路追溯', icon: 'Document' }],
   },
 ]
 

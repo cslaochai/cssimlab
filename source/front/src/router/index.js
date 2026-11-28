@@ -30,10 +30,22 @@ const routes = [
         meta: { title: '机器人调度' },
       },
       {
+        path: 'imaging',
+        name: 'Imaging',
+        component: () => import('@/views/imaging/ImagingView.vue'),
+        meta: { title: '影像设备' },
+      },
+      {
         path: 'devices',
         name: 'Devices',
         component: () => import('@/views/devices/DevicesView.vue'),
         meta: { title: '设备遥测总览' },
+      },
+      {
+        path: 'trace',
+        name: 'Trace',
+        component: () => import('@/views/trace/TraceView.vue'),
+        meta: { title: '留痕追溯' },
       },
     ],
   },

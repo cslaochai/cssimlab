@@ -1,9 +1,11 @@
 package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.InfusionProgressSink;
 import com.cs.simlab.biz.journey.InfusionRunner;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
+import com.cs.simlab.persist.SimPersistService;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +40,7 @@ public class InfusionService {
     private final BizSimProperties props;
     private final JourneyService journey;
     private final JsonHttp http;
+    private final SimPersistService persist;
 
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private volatile boolean running;
@@ -64,10 +67,11 @@ public class InfusionService {
     private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
     private volatile String boardError = "";
 
-    public InfusionService(BizSimProperties props, JourneyService journey) {
+    public InfusionService(BizSimProperties props, JourneyService journey, SimPersistService persist) {
         this.props = props;
         this.journey = journey;
         this.http = new JsonHttp(props.getBaseUrl());
+        this.persist = persist;
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -77,8 +81,9 @@ public class InfusionService {
         ensureInit();
         BizSimProperties.Infusion cfg = props.getInfusion();
         int minutes = durationMinutes > 0 ? durationMinutes : Math.max(1, cfg.getDurationMinMinutes());
-        InfusionRunner.Run run = new InfusionRunner(props, http, journey.masterData(), journey.pool())
-                .run(skinTest, minutes, withTreatment);
+        InfusionRunner runner = new InfusionRunner(props, http, journey.masterData(), journey.pool());
+        runner.setSink(newPersistSink());
+        InfusionRunner.Run run = runner.run(skinTest, minutes, withTreatment);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", run.success());
         out.put("stage", run.stage());
@@ -177,8 +182,9 @@ public class InfusionService {
                 Math.min(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()),
                 Math.max(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()) + 1);
         try {
-            InfusionRunner.Run run = new InfusionRunner(props, http, journey.masterData(), journey.pool())
-                    .run(false, duration, cfg.isWithTreatment());
+            InfusionRunner runner = new InfusionRunner(props, http, journey.masterData(), journey.pool());
+            runner.setSink(newPersistSink());
+            InfusionRunner.Run run = runner.run(false, duration, cfg.isWithTreatment());
             record(run);
         } catch (Exception e) {
             failed.increment();
@@ -241,6 +247,97 @@ public class InfusionService {
         recent.add(0, m);
         while (recent.size() > 40) {
             recent.remove(recent.size() - 1);
+        }
+        persistRun(run, data, status);
+    }
+
+    /**
+     * 输液过程进度留痕回调：入座/皮试/输注/巡视/换水提醒/结束各阶段实时落库，
+     * 实例由回调首次推进时创建，后续只更新进度与追加环节事件。
+     */
+    private InfusionProgressSink newPersistSink() {
+        java.util.concurrent.atomic.AtomicReference<Long> instId = new java.util.concurrent.atomic.AtomicReference<>();
+        return (stage, nextAction, data, step) -> {
+            if (persist == null) {
+                return;
+            }
+            try {
+                String patient = String.valueOf(data.getOrDefault("patientName", "-"));
+                String infusionNo = String.valueOf(data.getOrDefault("infusionNo", ""));
+                String idem = "INFUSION:" + (infusionNo.isBlank() ? patient : infusionNo);
+                String detailJson = http.mapper().writeValueAsString(data);
+                Long id = instId.get();
+                if (id == null) {
+                    id = persist.startInstance(new SimPersistService.InstanceCreate(
+                            "INFUSION", patient, null, patient, null, "门诊输液室", null,
+                            infusionNo, stage, nextAction, idem, detailJson));
+                    instId.set(id);
+                } else {
+                    persist.updateProgress(id, stage, nextAction, detailJson);
+                }
+                if (step != null) {
+                    persist.addStep(id, new SimPersistService.StepRecord(step.step(), "护士", null, null,
+                            step.code(), step.ok(), step.ms(), step.message()));
+                }
+            } catch (Exception e) {
+                log.warn("[simlab-persist] 输液进度留痕失败: {}", e.getMessage());
+            }
+        };
+    }
+
+    /** 一位输液患者收尾：把回调建好的实例置为终态并计当日聚合；早期失败则兜底补建。 */
+    private void persistRun(InfusionRunner.Run run, Map<String, Object> data, String status) {
+        if (persist == null) {
+            return;
+        }
+        try {
+            String patient = String.valueOf(data.getOrDefault("patientName", "-"));
+            String infusionNo = String.valueOf(data.getOrDefault("infusionNo", ""));
+            String detailJson = http.mapper().writeValueAsString(data);
+
+            String endStatus;
+            if (run.success()) {
+                endStatus = (status.contains("皮试阳性") || status.contains("取消")) ? "CANCELLED" : "SUCCESS";
+            } else {
+                endStatus = "ABORTED";
+            }
+            Object dur = data.get("durationSec");
+            Integer totalSec = dur instanceof Number n ? n.intValue() : null;
+
+            Long instanceId = null;
+            if (!infusionNo.isBlank()) {
+                var row = persist.findByRefNo("INFUSION", infusionNo);
+                if (row != null) {
+                    instanceId = row.getId();
+                }
+            }
+            if (instanceId == null) {
+                // 建档/入座前就失败，进度回调没建上实例：兜底补一条直接结束
+                String idem = "INFUSION:" + (infusionNo.isBlank() ? patient : infusionNo);
+                instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                        "INFUSION", patient, null, patient, null, "门诊输液室", null,
+                        infusionNo, run.stage(), null, idem, detailJson));
+                java.util.List<SimPersistService.StepRecord> steps = new java.util.ArrayList<>();
+                long totalMs = 0;
+                for (InfusionRunner.Step s : run.steps()) {
+                    steps.add(new SimPersistService.StepRecord(s.step(), "护士", null, null,
+                            s.code(), s.ok(), s.ms(), s.message()));
+                    totalMs += s.ms();
+                }
+                persist.appendSteps(instanceId, steps);
+                if (totalSec == null) {
+                    totalSec = (int) (totalMs / 1000);
+                }
+            }
+            persist.finishInstance(instanceId, endStatus, run.stage(), run.reason(), totalSec, detailJson);
+            persist.bumpDaily("INFUSION", "total", 1, null);
+            persist.bumpDaily("INFUSION", switch (endStatus) {
+                case "SUCCESS" -> "ok";
+                case "CANCELLED" -> "cancelled";
+                default -> "aborted";
+            }, 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 输液实例收尾留痕失败: {}", e.getMessage());
         }
     }
 

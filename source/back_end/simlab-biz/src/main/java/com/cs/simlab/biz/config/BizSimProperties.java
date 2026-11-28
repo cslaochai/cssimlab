@@ -74,6 +74,9 @@ public class BizSimProperties {
     /** 物流机器人需求发生器：按节奏向 HIS 建配送单，由 HIS 调度派车，机器人只接下行单。 */
     private RobotDispatch robotDispatch = new RobotDispatch();
 
+    /** 检查仿真：接收 HIS 缴费/签到下发的检查单，排队延时后生成所见结论并回调 HIS。 */
+    private InspectionSim inspectionSim = new InspectionSim();
+
     /**
      * 医保局端（CSMIS）对接：新建的患者先在医保侧做参保登记开户，再回写 HIS 费别/医保号。
      * 关掉就是纯自费造数（原来的行为）。
@@ -102,6 +105,14 @@ public class BizSimProperties {
 
     public void setRobotDispatch(RobotDispatch robotDispatch) {
         this.robotDispatch = robotDispatch;
+    }
+
+    public InspectionSim getInspectionSim() {
+        return inspectionSim;
+    }
+
+    public void setInspectionSim(InspectionSim inspectionSim) {
+        this.inspectionSim = inspectionSim;
     }
 
     public List<Account> getAccounts() {
@@ -762,16 +773,19 @@ public class BizSimProperties {
         private double backlogRatio = 1.0;
         /** 夜间（21:00~07:00）把常规单升级为急送的概率。 */
         private double nightUrgentRatio = 0.5;
-        /** 配送线路池：来源站点、品类、品名、取货点、楼层、收货站、箱数、重量、优先级。 */
+        /**
+         * 配送线路池：发起站、取货点、收货点都用 HIS 站点主数据的站点编码（biz_robot_station.station_code）。
+         * 楼层、来源类型、总重都由 HIS 按站点和品类算，仿真侧不重复维护。
+         */
         private List<Trip> trips = new ArrayList<>(List.of(
-                new Trip("PIVAS", "静配中心", "药品", "0.9%氯化钠注射液 250ml×24 瓶", "B1 静配中心", 6, "6F 护士站", 4, 9.0, 1),
-                new Trip("PHARMACY", "住院药房", "药品", "注射用头孢曲松钠 1g×40 支", "B1 住院药房", 8, "8F 护士站", 3, 5.0, 1),
-                new Trip("PHARMACY", "住院药房", "药品", "高警示药品 胰岛素笔芯×10 支（锁控箱）", "B1 住院药房", 10, "10F 护士站", 2, 3.5, 3),
-                new Trip("LAB", "检验科", "标本", "生化标本 32 管（冷链箱）", "2F 检验科", 12, "12F 护士站", 3, 6.0, 2),
-                new Trip("WAREHOUSE", "中心库房", "耗材", "一次性输液器 200 支", "B1 中心库房", 8, "8F 护士站", 4, 8.0, 2),
-                new Trip("CSSD", "消毒供应中心", "器械包", "腹腔镜器械包 2 包（无菌）", "B1 CSSD", 10, "10F 护士站", 2, 10.0, 1),
-                new Trip("LAUNDRY", "洗涤中心", "被服", "值班被服 6 套", "B1 洗涤中心", 15, "15F 护士站", 3, 10.0, 1),
-                new Trip("LAB", "检验科", "标本", "急诊血气标本（急送）", "2F 检验科", 6, "6F 护士站", 1, 2.0, 3)));
+                new Trip("ST-1F-PIVAS", "ST-1F-PIVAS", "ST-6F-NUR", "药品", "0.9%氯化钠注射液 250ml×24 瓶", 4, 1),
+                new Trip("ST-1F-PHARM", "ST-1F-PHARM", "ST-8F-ICU", "药品", "注射用头孢曲松钠 1g×40 支", 3, 1),
+                new Trip("ST-1F-PHARM", "ST-1F-PHARM", "ST-10F-NUR", "药品", "高警示药品 胰岛素笔芯×10 支（锁控箱）", 2, 3),
+                new Trip("ST-1F-LAB", "ST-1F-LAB", "ST-12F-NUR", "标本", "生化标本 32 管（冷链箱）", 3, 2),
+                new Trip("ST-1F-WH", "ST-1F-WH", "ST-8F-ICU", "耗材", "一次性输液器 200 支", 3, 2),
+                new Trip("ST-1F-CSSDR", "ST-1F-CSSDR", "ST-10F-NUR", "器械包", "回收器械 2 篮（污染）", 2, 1),
+                new Trip("ST-1F-LAUND", "ST-1F-LAUND", "ST-15F-NUR", "被服", "值班被服 6 套", 2, 1),
+                new Trip("ST-1F-LAB", "ST-1F-LAB", "ST-6F-NUR", "标本", "急诊血气标本（急送）", 1, 3)));
 
         public boolean isAutoStart() { return autoStart; }
         public void setAutoStart(boolean autoStart) { this.autoStart = autoStart; }
@@ -786,57 +800,92 @@ public class BizSimProperties {
         public List<Trip> getTrips() { return trips; }
         public void setTrips(List<Trip> trips) { this.trips = trips; }
 
-        /** 一条配送线路模板：HIS 建单入参的仿真口径。 */
+        /** 一条配送线路模板：三个站点编码 + 品类 + 品名 + 箱数 + 优先级。 */
         public static class Trip {
-            private String sourceType;
-            private String sourceDeptName;
+            private String applyStationCode;
+            private String fromStationCode;
+            private String toStationCode;
             private String goodsType;
             private String goodsName;
-            private String fromStation;
-            private int toFloor;
-            private String toStation;
             private int boxCount;
-            private double loadKg;
             private int priority;
 
             public Trip() {
             }
 
-            public Trip(String sourceType, String sourceDeptName, String goodsType, String goodsName,
-                        String fromStation, int toFloor, String toStation, int boxCount, double loadKg, int priority) {
-                this.sourceType = sourceType;
-                this.sourceDeptName = sourceDeptName;
+            public Trip(String applyStationCode, String fromStationCode, String toStationCode,
+                        String goodsType, String goodsName, int boxCount, int priority) {
+                this.applyStationCode = applyStationCode;
+                this.fromStationCode = fromStationCode;
+                this.toStationCode = toStationCode;
                 this.goodsType = goodsType;
                 this.goodsName = goodsName;
-                this.fromStation = fromStation;
-                this.toFloor = toFloor;
-                this.toStation = toStation;
                 this.boxCount = boxCount;
-                this.loadKg = loadKg;
                 this.priority = priority;
             }
 
-            public String getSourceType() { return sourceType; }
-            public void setSourceType(String sourceType) { this.sourceType = sourceType; }
-            public String getSourceDeptName() { return sourceDeptName; }
-            public void setSourceDeptName(String sourceDeptName) { this.sourceDeptName = sourceDeptName; }
+            public String getApplyStationCode() { return applyStationCode; }
+            public void setApplyStationCode(String applyStationCode) { this.applyStationCode = applyStationCode; }
+            public String getFromStationCode() { return fromStationCode; }
+            public void setFromStationCode(String fromStationCode) { this.fromStationCode = fromStationCode; }
+            public String getToStationCode() { return toStationCode; }
+            public void setToStationCode(String toStationCode) { this.toStationCode = toStationCode; }
             public String getGoodsType() { return goodsType; }
             public void setGoodsType(String goodsType) { this.goodsType = goodsType; }
             public String getGoodsName() { return goodsName; }
             public void setGoodsName(String goodsName) { this.goodsName = goodsName; }
-            public String getFromStation() { return fromStation; }
-            public void setFromStation(String fromStation) { this.fromStation = fromStation; }
-            public int getToFloor() { return toFloor; }
-            public void setToFloor(int toFloor) { this.toFloor = toFloor; }
-            public String getToStation() { return toStation; }
-            public void setToStation(String toStation) { this.toStation = toStation; }
             public int getBoxCount() { return boxCount; }
             public void setBoxCount(int boxCount) { this.boxCount = boxCount; }
-            public double getLoadKg() { return loadKg; }
-            public void setLoadKg(double loadKg) { this.loadKg = loadKg; }
             public int getPriority() { return priority; }
             public void setPriority(int priority) { this.priority = priority; }
         }
+    }
+
+    /**
+     * 检查仿真参数。
+     *
+     * <p>真实检查是「签到 → 排队候检 → 设备采集十几二十分钟 → 出报告」。HIS 缴费建单与签到时
+     * 把检查单快照推到本平台；这里按随机耗时排队，到时生成检查所见 / 结论，再回调 HIS 落待审核报告。
+     * 所见结论文案、随机异常比例都在本侧，HIS 后端不内置仿真调度。
+     */
+    public static class InspectionSim {
+        /** 总开关：关掉后不接收下发、不排队出结果。 */
+        private boolean enabled = true;
+        /** 单次检查耗时下限（分钟，区间随机）。 */
+        private int durationMinMinutes = 12;
+        /** 单次检查耗时上限（分钟，区间随机）。 */
+        private int durationMaxMinutes = 20;
+        /** 出轻度异常结论的比例（其余为未见异常）。 */
+        private double abnormalRatio = 0.15;
+        /** 与 HIS 共享的回调签名密钥，必须与 his.simlab.secret 一致。 */
+        private String secret = "";
+        /** HIS 结果回调路径（相对 cs-sim.base-url）。 */
+        private String callbackPath = "/medicaltech/sim/inspection/result";
+        /** 启动时拉取 HIS 已签到/检查中且无结果的单子补齐队列（崩溃恢复）。 */
+        private boolean reconcileOnStart = true;
+        /** 回调失败最大重试次数。 */
+        private int maxRetries = 3;
+        /** 队列扫描间隔（秒）。 */
+        private int pollIntervalSeconds = 30;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getDurationMinMinutes() { return durationMinMinutes; }
+        public void setDurationMinMinutes(int durationMinMinutes) { this.durationMinMinutes = durationMinMinutes; }
+        public int getDurationMaxMinutes() { return durationMaxMinutes; }
+        public void setDurationMaxMinutes(int durationMaxMinutes) { this.durationMaxMinutes = durationMaxMinutes; }
+        public double getAbnormalRatio() { return abnormalRatio; }
+        public void setAbnormalRatio(double abnormalRatio) { this.abnormalRatio = abnormalRatio; }
+        public String getSecret() { return secret; }
+        public void setSecret(String secret) { this.secret = secret; }
+        public String getCallbackPath() { return callbackPath; }
+        public void setCallbackPath(String callbackPath) { this.callbackPath = callbackPath; }
+        public boolean isReconcileOnStart() { return reconcileOnStart; }
+        public void setReconcileOnStart(boolean reconcileOnStart) { this.reconcileOnStart = reconcileOnStart; }
+        public int getMaxRetries() { return maxRetries; }
+        public void setMaxRetries(int maxRetries) { this.maxRetries = maxRetries; }
+        public int getPollIntervalSeconds() { return pollIntervalSeconds; }
+        public void setPollIntervalSeconds(int pollIntervalSeconds) { this.pollIntervalSeconds = pollIntervalSeconds; }
     }
 
     public String getBaseUrl() {

@@ -116,6 +116,16 @@ public class DeliveryRobot extends DeviceRuntime {
     }
 
     @Override
+    public String businessRefNo() {
+        return orderNo == null || orderNo.isBlank() ? null : orderNo;
+    }
+
+    @Override
+    public String locationLabel() {
+        return homeArea;
+    }
+
+    @Override
     public Integer batteryPct() {
         return (int) Math.round(battery);
     }

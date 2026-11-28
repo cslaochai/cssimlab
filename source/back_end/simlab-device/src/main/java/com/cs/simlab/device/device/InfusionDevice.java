@@ -287,6 +287,11 @@ public class InfusionDevice extends DeviceRuntime {
     }
 
     @Override
+    public String locationLabel() {
+        return bed;
+    }
+
+    @Override
     protected void onCommand(JsonNode payload) {
         String requestId = payload.path("requestId").asText(null);
         String cmd = payload.path("cmd").asText("");

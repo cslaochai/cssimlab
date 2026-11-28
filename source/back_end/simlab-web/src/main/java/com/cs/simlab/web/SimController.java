@@ -3,6 +3,9 @@ package com.cs.simlab.web;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.engine.BizSimulationEngine;
 import com.cs.simlab.common.profile.SimProfile;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -26,16 +29,21 @@ public class SimController {
     private final JourneyService journey;
     private final InfusionService infusion;
     private final RobotDispatchDemandService robotDispatch;
+    private final InspectionSimService inspectionSim;
     private final BizSimProperties props;
+    private final ObjectMapper objectMapper;
 
     public SimController(BizSimulationEngine engine, JourneyService journey,
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
-                         BizSimProperties props) {
+                         InspectionSimService inspectionSim, BizSimProperties props,
+                         ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
         this.infusion = infusion;
         this.robotDispatch = robotDispatch;
+        this.inspectionSim = inspectionSim;
         this.props = props;
+        this.objectMapper = objectMapper;
     }
 
     /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
@@ -452,6 +460,56 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", robotDispatch.metrics());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    // ── 检查仿真：HIS 下发入口 + 看板状态 ──────────────────────
+
+    /** HIS 缴费建单后下发检查单快照（留存待检，未开始排队计时）。 */
+    @PostMapping("/medtech/assign")
+    public Map<String, Object> medtechAssign(HttpServletRequest request) {
+        return receiveInspection(request, false);
+    }
+
+    /** HIS 设备科签到后下发到检通知（开始排队计时，到期出结果回调 HIS）。 */
+    @PostMapping("/medtech/arrive")
+    public Map<String, Object> medtechArrive(HttpServletRequest request) {
+        return receiveInspection(request, true);
+    }
+
+    /** 检查仿真看板：在检队列 / 已回传 / 失败计数与最近明细。 */
+    @GetMapping("/inspectionSim/status")
+    public Map<String, Object> inspectionSimStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", inspectionSim.status());
+        return out;
+    }
+
+    private Map<String, Object> receiveInspection(HttpServletRequest request, boolean arrived) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            byte[] body = request.getInputStream().readAllBytes();
+            String timestamp = request.getHeader("X-Sim-Timestamp");
+            String nonce = request.getHeader("X-Sim-Nonce");
+            String signature = request.getHeader("X-Sim-Signature");
+            if (!inspectionSim.verify(timestamp, nonce, signature, body)) {
+                out.put("code", 401);
+                out.put("message", "仿真下发签名校验失败");
+                return out;
+            }
+            JsonNode payload = objectMapper.readTree(body);
+            if (arrived) {
+                inspectionSim.arrive(payload);
+            } else {
+                inspectionSim.assign(payload);
+            }
+            out.put("code", 200);
+            out.put("message", "已接收");
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

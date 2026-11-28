@@ -1,6 +1,7 @@
 package com.cs.simlab.device.device;
 
 import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.event.DeviceEventSink;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
@@ -49,6 +50,9 @@ public abstract class DeviceRuntime implements AutoCloseable {
 
     /** 台账移除后置位，tick 直接跳过，避免"设备已经不在 HIS 了还在造数"。 */
     private volatile boolean retired;
+
+    /** 留痕回调：可空，未装配时设备事件只走 MQTT，不落 MySQL。 */
+    protected DeviceEventSink eventSink;
 
     /**
      * 供电方式：mains 插电 / mains_backup 插电+后备电池 / battery 电池（换电） / battery_dock 电池（回桩充电）。
@@ -242,6 +246,29 @@ public abstract class DeviceRuntime implements AutoCloseable {
         }
         publish(baseTopic + "/event", env, 1, false);
         log.info("{} 上报事件 {}：{}", id, code, detail);
+        if (eventSink != null) {
+            try {
+                eventSink.onDeviceEvent(id, type, businessRefNo(), locationLabel(),
+                        code, level, detail, extra);
+            } catch (Exception ignored) {
+                // 留痕失败不阻断设备上报
+            }
+        }
+    }
+
+    /** 装配留痕回调（由设备引擎在创建设备后统一注入）。 */
+    public void setEventSink(DeviceEventSink sink) {
+        this.eventSink = sink;
+    }
+
+    /** 关联业务单号（机器人配送单等）；无则返回 null。 */
+    public String businessRefNo() {
+        return null;
+    }
+
+    /** 位置/床位/座位标签，供留痕层反查在途业务实例；无则返回 null。 */
+    public String locationLabel() {
+        return null;
     }
 
     protected void publishStatus(String s) {

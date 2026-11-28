@@ -2,6 +2,7 @@ package com.cs.simlab;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * 唯一的可执行进程。
@@ -12,6 +13,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * <p>设备侧与业务侧的装配在 {@link com.cs.simlab.web.SimLabConfig}，这里只负责启动。
  */
 @SpringBootApplication
+@EnableScheduling
 public class SimLabApplication {
 
     public static void main(String[] args) {

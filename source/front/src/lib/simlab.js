@@ -13,6 +13,52 @@ export const DEVICE_TYPE_LABEL = {
   env: '环境传感器',
   gas: '气体终端',
   cabinet: '智能柜',
+  ct: 'CT',
+  mri: 'MRI',
+  dr: 'DR 拍片',
+  ultrasound: '超声',
+}
+
+// 业务链路类型（留痕实例 biz_type）
+export const BIZ_TYPE_LABEL = {
+  OUTPATIENT: '门诊链路',
+  INFUSION: '门诊输液',
+  ROBOT: '机器人配送',
+  INPATIENT: '住院',
+  EMERGENCY: '急诊',
+  OPERATION: '手术',
+}
+
+// 留痕实例状态
+export const INSTANCE_STATUS_LABEL = {
+  RUNNING: '在途',
+  SUCCESS: '成功',
+  ABORTED: '中断',
+  CANCELLED: '已取消',
+  INTERRUPTED: '重启遗留',
+}
+
+export function instanceStatusTag(s) {
+  switch (s) {
+    case 'SUCCESS': return 'success'
+    case 'ABORTED': return 'danger'
+    case 'CANCELLED': return 'info'
+    case 'INTERRUPTED': return 'warning'
+    default: return 'primary'
+  }
+}
+
+// 影像设备阶段
+export const IMAGING_STATE_LABEL = {
+  IDLE: '待机',
+  WARMING: '预热',
+  SCANNING: '扫描中',
+  PROCESSING: '图像后处理',
+  ALARM: '告警',
+}
+
+export function imagingStateLabel(s) {
+  return IMAGING_STATE_LABEL[s] || s || '—'
 }
 
 export const ROBOT_STATE_LABEL = {
@@ -74,4 +120,17 @@ export function fmtUptime(sec) {
 
 export function shortOrderNo(no) {
   return no ? no.slice(-6) : '—'
+}
+
+// 设备告警级别：1 提示 / 2 警告 / 3 危急
+export const EVENT_LEVEL_LABEL = { 1: '提示', 2: '警告', 3: '危急' }
+
+export function eventLevelTag(level) {
+  if (level === 3) return 'danger'
+  if (level === 2) return 'warning'
+  return 'info'
+}
+
+export function eventLevelLabel(level) {
+  return EVENT_LEVEL_LABEL[level] || '—'
 }

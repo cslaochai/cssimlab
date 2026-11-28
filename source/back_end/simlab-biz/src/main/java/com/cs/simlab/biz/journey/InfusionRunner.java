@@ -41,6 +41,22 @@ public final class InfusionRunner {
     private final MasterDataService master;
     private final RolePool pool;
     private final BizSimProperties.Infusion cfg;
+    /** 进度留痕回调：可空，单测/离线跑时不挂。 */
+    private InfusionProgressSink sink;
+
+    public void setSink(InfusionProgressSink sink) {
+        this.sink = sink;
+    }
+
+    private void emit(String stage, String nextAction, Map<String, Object> data, Step step) {
+        if (sink != null) {
+            try {
+                sink.onProgress(stage, nextAction, data, step);
+            } catch (Exception ignored) {
+                // 留痕失败不阻断护理过程
+            }
+        }
+    }
 
     public InfusionRunner(BizSimProperties props, JsonHttp http, MasterDataService master, RolePool pool) {
         this.props = props;
@@ -156,6 +172,7 @@ public final class InfusionRunner {
         data.put("infusionNo", infusionNo);
         data.put("drugSummary", drugSummary);
         data.put("seatNo", admitted.data().path("seatNo").asText(seat.seatNo()));
+        emit("入座", wantSkinTest ? "待皮试" : "待输注", data, null);
 
         try {
             // ④ 皮试：打皮试 → 等 15 分钟观察窗 → 判读
@@ -181,6 +198,9 @@ public final class InfusionRunner {
                     return cleanup(infusionId, applyId, "皮试判读", sres.message(), data, steps);
                 }
                 data.put("skinTestResult", positive ? "阳性" : "阴性");
+                if (!positive) {
+                    emit("皮试完成", "待输注", data, null);
+                }
                 if (positive) {
                     // HIS 判阳性时已自动取消输液单并释放座位，未执行的治疗次数也要一起取消
                     if (applyId > 0) {
@@ -205,6 +225,7 @@ public final class InfusionRunner {
                 return cleanup(infusionId, applyId, "开始输注", started.message(), data, steps);
             }
             long infusionStartAt = System.currentTimeMillis();
+            emit("输注中", "待巡视", data, null);
 
             // ⑥ 巡视 + 等输液结束（这里是真等：按倍速折算）
             double scale = Math.max(0.5, cfg.getTimeScale());
@@ -227,6 +248,19 @@ public final class InfusionRunner {
                 CallResult r = call("巡视" + i + "/" + rounds, "/medicaltech/infusionRoom/round", nurse, rd, steps);
                 if (!ok(r)) {
                     return cleanup(infusionId, applyId, "巡视", r.message(), data, steps);
+                }
+                data.put("remainingMl", remain);
+                data.put("round", i);
+                Step roundStep = steps.get(steps.size() - 1);
+                boolean nearEmpty = remain <= 20 && i < rounds;
+                if (nearEmpty) {
+                    // 余量临界：先记一条换水提醒事件，再继续等护士换瓶/下一轮巡视
+                    Step alert = new Step("换水提醒", true, 200,
+                            "余量 " + remain + "ml，提醒护士换瓶", 0);
+                    steps.add(alert);
+                    emit("巡视" + i + "/" + rounds, "待换水", data, alert);
+                } else {
+                    emit("巡视" + i + "/" + rounds, "待巡视", data, roundStep);
                 }
                 if (i == plannedCancelAt) {
                     ObjectNode c = http.mapper().createObjectNode();
@@ -263,6 +297,7 @@ public final class InfusionRunner {
             }
             data.put("status", "已完成");
             data.put("rounds", roundsDone);
+            emit("结束输注", "待缴费", data, null);
             data.put("adverse", adverse);
             data.put("durationSec", (System.currentTimeMillis() - infusionStartAt) / 1000);
 

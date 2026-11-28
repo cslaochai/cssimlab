@@ -55,3 +55,10 @@ export const enrollInsurance = () => request.post('/sim/insurance/enroll')
 export const getInsuranceBoard = () => request.get('/sim/insurance/board', { silent: true })
 export const getLoopList = () => request.get('/sim/loop/list', { silent: true })
 export const runLoop = (code) => request.post(`/sim/loop/${code}`)
+
+// ── 留痕追溯（只读） ────────────────────────────────────────
+
+export const getTraceInstances = (params) => request.get('/sim/trace/instances', { params, silent: true })
+export const getTraceInstance = (id) => request.get(`/sim/trace/instances/${id}`, { silent: true })
+export const getTraceDaily = (params) => request.get('/sim/trace/daily', { params, silent: true })
+export const getTraceEvents = (params) => request.get('/sim/trace/events', { params, silent: true })

@@ -5,6 +5,7 @@ import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
+import com.cs.simlab.persist.SimPersistService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
@@ -41,6 +42,7 @@ public class RobotDispatchDemandService {
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     private final BizSimProperties props;
+    private final SimPersistService persist;
     private JsonHttp http;
     private AuthClient auth;
     private Session session;
@@ -60,8 +62,9 @@ public class RobotDispatchDemandService {
     private final List<Map<String, Object>> recent = new CopyOnWriteArrayList<>();
     private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
 
-    public RobotDispatchDemandService(BizSimProperties props) {
+    public RobotDispatchDemandService(BizSimProperties props, SimPersistService persist) {
         this.props = props;
+        this.persist = persist;
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -140,44 +143,179 @@ public class RobotDispatchDemandService {
         if (isNight() && priority == 1 && ThreadLocalRandom.current().nextDouble() < cfg.getNightUrgentRatio()) {
             priority = 3;
         }
-        // 重量 ±10% 抖动，避免每单都是同一个 9.0kg
-        double loadKg = round1(trip.getLoadKg() * (0.9 + ThreadLocalRandom.current().nextDouble() * 0.2));
+
+        // 站点用编码配，建单要的是站点 id（HIS 主键），所以先按 code 换 id
+        Map<String, JsonNode> stations = stationsByCode();
+        JsonNode apply = stations.get(trip.getApplyStationCode());
+        JsonNode from = stations.get(trip.getFromStationCode());
+        JsonNode to = stations.get(trip.getToStationCode());
+        if (apply == null || from == null || to == null) {
+            failed.increment();
+            String missing = apply == null ? trip.getApplyStationCode()
+                    : from == null ? trip.getFromStationCode() : trip.getToStationCode();
+            addFailure(trip.getGoodsName(), "建单", "站点主数据缺编码 " + missing);
+            log.warn("建单跳过：站点编码 {} 在 HIS /iot/robotStation/options 里找不到", missing);
+            return;
+        }
+        String applyName = apply.path("stationName").asText("");
+        String fromName = from.path("stationName").asText("");
+        String toName = to.path("stationName").asText("");
 
         ObjectNode body = http.mapper().createObjectNode();
-        body.put("sourceType", trip.getSourceType());
-        body.put("sourceDeptName", trip.getSourceDeptName());
+        body.put("applyStationId", apply.path("id").asText(""));
+        body.put("fromStationId", from.path("id").asText(""));
+        body.put("toStationId", to.path("id").asText(""));
         body.put("goodsType", trip.getGoodsType());
         body.put("goodsName", trip.getGoodsName());
-        body.put("fromStation", trip.getFromStation());
-        body.put("toFloor", trip.getToFloor());
-        body.put("toStation", trip.getToStation());
         body.put("priority", priority);
         body.put("boxCount", trip.getBoxCount());
-        body.put("loadKg", loadKg);
         body.put("autoAssign", true);
-        body.put("remark", "仿真需求发生器：" + trip.getSourceDeptName() + " 发起配送");
+        body.put("remark", "仿真需求发生器：" + applyName + " 发起配送");
 
         CallResult r = postWithRelogin("/iot/robotDispatch/create", body.toString());
         if (!r.transportOk() || r.bizCode() != 200) {
             failed.increment();
             addFailure(trip.getGoodsName(), "建单", r.bizCode() + " " + r.message());
-            log.warn("建单失败：{} → {}｜code={} {}", trip.getFromStation(), trip.getToStation(), r.bizCode(), r.message());
+            log.warn("建单失败：{} → {}｜code={} {}", fromName, toName, r.bizCode(), r.message());
             return;
         }
         created.increment();
+        String orderNo = "";
+        double loadKg = 0;
+        if (r.data() != null) {
+            orderNo = r.data().path("orderNo").asText("");
+            loadKg = r.data().path("loadKg").asDouble(0);
+            if (orderNo.isBlank() && r.data().isTextual()) {
+                orderNo = r.data().asText("");
+            }
+        }
+        persistOrder(trip, priority, loadKg, orderNo, r, applyName, fromName, toName);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("at", HHMM.format(LocalTime.now()));
-        m.put("source", trip.getSourceDeptName());
+        m.put("source", applyName);
         m.put("goodsType", trip.getGoodsType());
         m.put("goodsName", trip.getGoodsName());
-        m.put("from", trip.getFromStation());
-        m.put("to", trip.getToStation());
+        m.put("from", fromName);
+        m.put("to", toName);
         m.put("priority", priorityLabel(priority));
         m.put("boxCount", trip.getBoxCount());
+        // 总重由 HIS 按「品类 × 箱数」算好返回，仿真侧不重复维护单箱重量
         m.put("loadKg", loadKg);
+        if (!orderNo.isBlank()) {
+            m.put("orderNo", orderNo);
+        }
         recent.add(0, m);
         while (recent.size() > 40) {
             recent.remove(recent.size() - 1);
+        }
+    }
+
+    // ── 站点主数据（code → 站点节点） ──────────────────────────
+
+    /** 站点编码 → 站点节点（id/stationName/deptName），10 分钟一刷新。 */
+    private volatile Map<String, JsonNode> stationCache;
+    private volatile Instant stationCacheAt;
+
+    private synchronized Map<String, JsonNode> stationsByCode() {
+        if (stationCache != null && stationCacheAt != null
+                && Duration.between(stationCacheAt, Instant.now()).toMinutes() < 10) {
+            return stationCache;
+        }
+        stationCache = fetchStations();
+        stationCacheAt = Instant.now();
+        return stationCache;
+    }
+
+    private Map<String, JsonNode> fetchStations() {
+        CallResult r = http.get("/iot/robotStation/options", session.token());
+        if ((r.bizCode() == 401 || r.bizCode() == 403)) {
+            invalidateSession();
+            ensureLogin();
+            r = http.get("/iot/robotStation/options", session.token());
+        }
+        Map<String, JsonNode> map = new LinkedHashMap<>();
+        if (!r.transportOk() || r.bizCode() != 200 || r.data() == null) {
+            log.warn("取站点主数据失败：{} {}", r.bizCode(), r.message());
+            return map;
+        }
+        JsonNode arr = r.data().path("stations");
+        if (arr.isArray()) {
+            for (JsonNode s : arr) {
+                String code = s.path("stationCode").asText("");
+                if (!code.isBlank()) {
+                    map.put(code, s);
+                }
+            }
+        }
+        log.info("站点主数据已加载：{} 个站点", map.size());
+        return map;
+    }
+
+    /**
+     * 建单成功后留痕：配送单正本在 HIS 库，这里只建一条 ROBOT 实例引用单号，
+     * 终态由 {@link #reconcileRobot(JsonNode)} 对账回写。
+     */
+    private void persistOrder(BizSimProperties.RobotDispatch.Trip trip, int priority, double loadKg,
+                              String orderNo, CallResult r, String applyName, String fromName, String toName) {
+        if (persist == null) {
+            return;
+        }
+        try {
+            String title = trip.getGoodsName() + "（" + fromName + " → " + toName + "）";
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("applyStationCode", trip.getApplyStationCode());
+            detail.put("fromStationCode", trip.getFromStationCode());
+            detail.put("toStationCode", trip.getToStationCode());
+            detail.put("sourceDeptName", applyName);
+            detail.put("goodsType", trip.getGoodsType());
+            detail.put("fromStation", fromName);
+            detail.put("toStation", toName);
+            detail.put("priority", priority);
+            detail.put("boxCount", trip.getBoxCount());
+            detail.put("loadKg", loadKg);
+            String detailJson = http.mapper().writeValueAsString(detail);
+            String idem = "ROBOT:" + (orderNo.isBlank() ? trip.getGoodsName() + ":" + System.nanoTime() : orderNo);
+
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "ROBOT", title, null, null, null, applyName, null,
+                    orderNo, "建单", null, idem, detailJson));
+            persist.appendSteps(instanceId, List.of(new SimPersistService.StepRecord(
+                    "建单", "站点", "/iot/robotDispatch/create", r.bizCode(), null, true, null, title)));
+            persist.bumpDaily("ROBOT", "total", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 机器人实例留痕失败: {}", e.getMessage());
+        }
+    }
+
+    /** 按 HIS 任务单对账：把仿真实例的在途状态回写成签收/取消/异常。 */
+    private void reconcileRobot(JsonNode records) {
+        if (persist == null || records == null || !records.isArray()) {
+            return;
+        }
+        try {
+            for (JsonNode n : records) {
+                String orderNo = n.path("orderNo").asText("");
+                if (orderNo.isBlank()) {
+                    continue;
+                }
+                com.cs.simlab.persist.entity.SimRunInstance row = persist.findByRefNo("ROBOT", orderNo);
+                if (row == null) {
+                    continue;
+                }
+                int st = n.path("status").asInt(0);
+                String status = switch (st) {
+                    case 4 -> "SUCCESS";
+                    case 5 -> "CANCELLED";
+                    case 6 -> "ABORTED";
+                    default -> "RUNNING";
+                };
+                if (!"RUNNING".equals(status)) {
+                    persist.reconcileStatus(row.getId(), status, STATUS_LABEL.get(st),
+                            st == 6 ? n.path("errorMsg").asText("配送异常") : null);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 机器人实例对账失败: {}", e.getMessage());
         }
     }
 
@@ -308,6 +446,7 @@ public class RobotDispatchDemandService {
             m.put("error", boardError);
             return m;
         }
+        reconcileRobot(records);
 
         Map<String, Integer> statusCounts = new LinkedHashMap<>();
         STATUS_LABEL.forEach((k, v) -> statusCounts.put(v, 0));

@@ -7,6 +7,8 @@ import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.journey.VisitSession;
+import com.cs.simlab.persist.SimPersistService;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
@@ -59,6 +61,8 @@ public class JourneyService {
     private boolean bindStateReady;
     private final MetricsRegistry metrics = new MetricsRegistry();
     private final Random random = new Random();
+    /** 留痕持久化：实例/环节落 hn_simlab；留痕库不可用时不影响仿真主流程。 */
+    private SimPersistService persist;
 
     private volatile RolePool pool;
     private volatile MasterDataService master;
@@ -97,6 +101,11 @@ public class JourneyService {
         this.http = new JsonHttp(props.getBaseUrl());
         this.auth = new AuthClient(http);
         this.insurance = new MssInsuranceClient(props.getInsurance());
+    }
+
+    /** 装配层注入留痕服务（构造器不带持久化，保持业务引擎可脱离数据库单测）。 */
+    public void setPersist(SimPersistService persist) {
+        this.persist = persist;
     }
 
     /** 登录各岗位、刷号源。失败不抛出：看板会显示缺哪个岗位。 */
@@ -275,6 +284,7 @@ public class JourneyService {
         attempted.increment();
         JourneyRunner.Trace t = runner.run(PersonaFactory.next(), true, random.nextBoolean());
         account(t);
+        persistTrace(t);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("success", t.success());
         m.put("failedStep", t.failedStep());
@@ -587,6 +597,7 @@ public class JourneyService {
                 continue;
             }
             account(t);
+            persistTrace(t);
             // 真实节奏下：这一位刚走，下一位才来，间隔就是「上一位离院到下一个患者到院」的随机抖动；
             // 关掉真实节奏则是压测档，用连点式的短间隔（那是压测，不是门诊）。
             long gap;
@@ -656,6 +667,49 @@ public class JourneyService {
         }
         if (t.session().executionId > 0) {
             inspectionDone.increment();
+        }
+    }
+
+    /**
+     * 一条门诊链路跑完后留痕：实例 + 环节明细 + 当日漏斗聚合。
+     * 留痕库异常只记 warn，不回滚仿真结果。
+     */
+    private void persistTrace(JourneyRunner.Trace t) {
+        if (persist == null || t == null || t.session() == null) {
+            return;
+        }
+        try {
+            VisitSession s = t.session();
+            String idem = "OUTPATIENT:" + (s.idCard != null ? s.idCard : s.patientName) + ":" + s.registId;
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("patientNo", s.patientNo);
+            detail.put("billId", s.billId);
+            detail.put("queueId", s.queueId);
+            detail.put("recordId", s.recordId);
+            detail.put("prescriptionId", s.prescriptionId);
+            detail.put("laboratoryRecordId", s.laboratoryRecordId);
+            detail.put("executionId", s.executionId);
+            String detailJson = http.mapper().writeValueAsString(detail);
+
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "OUTPATIENT", s.patientName, s.patientId, s.patientName,
+                    s.deptId, s.deptName, s.doctorName, String.valueOf(s.registId),
+                    s.stage, null, idem, detailJson));
+
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            long totalMs = 0;
+            for (JourneyRunner.StepTrace st : t.steps()) {
+                steps.add(new SimPersistService.StepRecord(st.step(), null, null, null,
+                        st.code(), st.ok(), st.ms(), st.message()));
+                totalMs += st.ms();
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, t.success() ? "SUCCESS" : "ABORTED",
+                    s.stage, t.failedReason(), (int) (totalMs / 1000), detailJson);
+            persist.bumpDaily("OUTPATIENT", "total", 1, null);
+            persist.bumpDaily("OUTPATIENT", t.success() ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 门诊实例留痕失败: {}", e.getMessage());
         }
     }
 

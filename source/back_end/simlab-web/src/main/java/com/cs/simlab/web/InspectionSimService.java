@@ -1,0 +1,548 @@
+package com.cs.simlab.web;
+
+import com.cs.simlab.biz.auth.AuthClient;
+import com.cs.simlab.biz.auth.Session;
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * 检查仿真排队引擎。
+ *
+ * <p>链路：HIS 缴费建单推 {@code ASSIGNED} 留存快照 → 设备科签到推 {@code ARRIVED} 开始排队 →
+ * 本侧按随机 12~20 分钟候检采集 → 生成检查所见 / 结论 → 回调 HIS 落「已出结果 + 待审核报告」。
+ * 排队计时、随机耗时、文案模板全在本工程；HIS 后端不内置任何仿真调度。
+ *
+ * <p>队列在内存：进程重启后由 {@link #reconcile()} 拉 HIS 已签到/检查中且无结果的单子补齐。
+ */
+@Component
+public class InspectionSimService {
+
+    private static final Logger log = LoggerFactory.getLogger(InspectionSimService.class);
+    private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final String HEADER_TIMESTAMP = "X-Sim-Timestamp";
+    private static final String HEADER_NONCE = "X-Sim-Nonce";
+    private static final String HEADER_SIGNATURE = "X-Sim-Signature";
+
+    /** 阴阳性：3-未见异常；2-阳性（轻度异常）。 */
+    private static final int FLAG_NORMAL = 3;
+    private static final int FLAG_ABNORMAL = 2;
+
+    private final BizSimProperties props;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final SecureRandom random = new SecureRandom();
+
+    private final ConcurrentHashMap<Long, Job> jobs = new ConcurrentHashMap<>();
+    private final LongAdder completed = new LongAdder();
+    private final LongAdder failed = new LongAdder();
+    private final List<Map<String, Object>> recent = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    private volatile boolean running;
+    private volatile Thread scheduler;
+    private HttpClient httpClient;
+    private JsonHttp hisHttp;
+    private AuthClient auth;
+    private Session session;
+
+    public InspectionSimService(BizSimProperties props) {
+        this.props = props;
+    }
+
+    @PostConstruct
+    public void init() {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        if (!cfg.isEnabled()) {
+            log.info("检查仿真未启用（cs-sim.inspection-sim.enabled=false）");
+            return;
+        }
+        httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(3000))
+                .build();
+        running = true;
+        scheduler = Thread.ofPlatform().name("inspection-sim-scheduler").daemon(true)
+                .start(this::loop);
+        log.info("检查仿真排队引擎启动：耗时 {}-{} 分钟、异常比例 {}、回调路径 {}",
+                cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes(),
+                cfg.getAbnormalRatio(), cfg.getCallbackPath());
+        if (cfg.isReconcileOnStart()) {
+            Thread.ofPlatform().name("inspection-sim-reconcile").daemon(true).start(this::reconcile);
+        }
+    }
+
+    @PreDestroy
+    public void close() {
+        running = false;
+        if (scheduler != null) {
+            scheduler.interrupt();
+        }
+    }
+
+    // ── HIS 下发入口 ─────────────────────────────────────────
+
+    /** 缴费建单：留存待检快照，尚未开始排队计时。 */
+    public void assign(JsonNode payload) {
+        upsert(payload, false);
+    }
+
+    /** 签到到检：开始排队计时，到期出结果。 */
+    public void arrive(JsonNode payload) {
+        upsert(payload, true);
+    }
+
+    private void upsert(JsonNode payload, boolean arrived) {
+        long recordId = payload.path("recordId").asLong(0);
+        if (recordId <= 0) {
+            log.warn("检查仿真下发缺少 recordId，已忽略：{}", payload);
+            return;
+        }
+        Job job = jobs.compute(recordId, (id, existing) -> {
+            Job j = existing == null ? new Job(id) : existing;
+            j.recordNo = payload.path("recordNo").asText("");
+            j.patientName = payload.path("patientName").asText("");
+            j.itemName = payload.path("inspectionItemName").asText("");
+            j.itemCode = payload.path("inspectionItemCode").asText("");
+            j.bodyPart = payload.path("bodyPart").asText("");
+            j.deptName = payload.path("inspectionDeptName").asText("");
+            j.clinicalDiagnosis = payload.path("clinicalDiagnosis").asText("");
+            if (arrived) {
+                j.arriveAt = Instant.now();
+                j.dueAt = j.arriveAt.plus(Duration.ofMinutes(randomDurationMinutes()));
+                j.state = Job.QUEUED;
+                j.lastError = "";
+            } else if (j.arriveAt == null) {
+                j.state = Job.ASSIGNED;
+            }
+            return j;
+        });
+        log.info("检查仿真接收 {}：{} {}（{}），到期 {}", arrived ? "签到" : "建单",
+                job.recordNo, job.itemName, job.patientName,
+                job.dueAt == null ? "未排队" : HHMM.format(LocalTime.now()
+                        .plusSeconds(Duration.between(Instant.now(), job.dueAt).getSeconds())));
+    }
+
+    // ── 排队调度 ─────────────────────────────────────────────
+
+    private void loop() {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        try {
+            while (running) {
+                try {
+                    scanDue();
+                } catch (Exception e) {
+                    log.warn("检查仿真本轮扫描异常：{}", e.getMessage());
+                }
+                Thread.sleep(Math.max(5, cfg.getPollIntervalSeconds()) * 1000L);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        log.info("检查仿真排队调度器退出");
+    }
+
+    private void scanDue() {
+        Instant now = Instant.now();
+        for (Job job : jobs.values()) {
+            if (!Job.QUEUED.equals(job.state) || job.dueAt == null || now.isBefore(job.dueAt)) {
+                continue;
+            }
+            emitResult(job);
+        }
+    }
+
+    /** 到期生成所见结论并回调 HIS；失败按配置重试次数留 FAILED。 */
+    private void emitResult(Job job) {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        Finding finding = Finding.of(job.itemName, job.bodyPart, cfg.getAbnormalRatio());
+
+        ObjectNode body = objectMapper.createObjectNode();
+        body.put("recordId", job.recordId);
+        body.put("resultDescription", finding.description());
+        body.put("resultConclusion", finding.conclusion());
+        body.put("suggestions", finding.suggestion() == null ? "" : finding.suggestion());
+        body.put("positiveFlag", finding.positiveFlag());
+        body.put("source", "simlab");
+
+        String bodyText = body.toString();
+        byte[] bytes = bodyText.getBytes(StandardCharsets.UTF_8);
+        String timestamp = String.valueOf(System.currentTimeMillis());
+        String nonce = HexFormat.of().formatHex(random.generateSeed(16));
+        String signature = sign(cfg.getSecret(), timestamp, nonce, bytes);
+
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(props.getBaseUrl() + cfg.getCallbackPath()))
+                    .timeout(Duration.ofMillis(10000))
+                    .header("Content-Type", "application/json")
+                    .header(HEADER_TIMESTAMP, timestamp)
+                    .header(HEADER_NONCE, nonce)
+                    .header(HEADER_SIGNATURE, signature)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
+                    .build();
+            HttpResponse<String> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            boolean ok = resp.statusCode() / 100 == 2 && resp.body() != null && resp.body().contains("\"code\":200");
+            if (ok) {
+                job.state = Job.DONE;
+                job.finishedAt = Instant.now();
+                job.finding = finding;
+                completed.increment();
+                addRecent(job, "已回传");
+                log.info("检查结果已回调 HIS：{} {}（{}）", job.recordNo, job.itemName, job.patientName);
+            } else {
+                job.retries++;
+                job.lastError = "HTTP " + resp.statusCode() + " " + abbreviate(resp.body());
+                if (job.retries >= cfg.getMaxRetries()) {
+                    job.state = Job.FAILED;
+                    failed.increment();
+                    addRecent(job, "回调失败");
+                    log.warn("检查结果回调失败（已达重试上限）：{} {}", job.recordNo, job.lastError);
+                } else {
+                    job.dueAt = Instant.now().plus(Duration.ofMinutes(2L * job.retries));
+                    log.warn("检查结果回调失败，第 {} 次重试：{} {}", job.retries, job.recordNo, job.lastError);
+                }
+            }
+        } catch (Exception e) {
+            job.retries++;
+            job.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+            if (job.retries >= cfg.getMaxRetries()) {
+                job.state = Job.FAILED;
+                failed.increment();
+                addRecent(job, "回调异常");
+            } else {
+                job.dueAt = Instant.now().plus(Duration.ofMinutes(2L * job.retries));
+            }
+            log.warn("检查结果回调异常：{} {}", job.recordNo, job.lastError);
+        }
+    }
+
+    /** 崩溃恢复：拉 HIS 已签到(2)/检查中(3) 且无结果的单子补齐队列。 */
+    private void reconcile() {
+        try {
+            ensureLogin();
+            ObjectNode body = objectMapper.createObjectNode();
+            body.put("pageNum", 1);
+            body.put("pageSize", 200);
+            CallResult r = hisHttp.post("/medicaltech/inspection/listPage", session.token(), body.toString());
+            if (!r.transportOk() || r.bizCode() != 200) {
+                log.warn("检查仿真启动对账拉取 HIS 列表失败：{} {}", r.bizCode(), r.message());
+                return;
+            }
+            int seeded = 0;
+            for (JsonNode n : r.data().path("records")) {
+                int st = n.path("recordStatus").asInt(0);
+                if (st != 2 && st != 3) {
+                    continue;
+                }
+                String desc = n.path("resultDescription").asText("");
+                if (!desc.isBlank()) {
+                    continue;
+                }
+                long recordId = n.path("id").asLong(0);
+                if (recordId <= 0 || jobs.containsKey(recordId)) {
+                    continue;
+                }
+                ObjectNode payload = objectMapper.createObjectNode();
+                payload.put("recordId", recordId);
+                payload.put("recordNo", n.path("recordNo").asText(""));
+                payload.put("patientName", n.path("patientName").asText(""));
+                payload.put("inspectionItemName", n.path("inspectionItemName").asText(""));
+                payload.put("inspectionItemCode", n.path("inspectionItemCode").asText(""));
+                payload.put("bodyPart", n.path("bodyPart").asText(""));
+                payload.put("inspectionDeptName", n.path("inspectionDeptName").asText(""));
+                payload.put("clinicalDiagnosis", n.path("clinicalDiagnosis").asText(""));
+                arrive(payload);
+                seeded++;
+            }
+            if (seeded > 0) {
+                log.info("检查仿真启动对账：补齐 {} 条在检待出结果单子", seeded);
+            }
+        } catch (Exception e) {
+            log.warn("检查仿真启动对账异常：{}", e.getMessage());
+        }
+    }
+
+    private synchronized void ensureLogin() {
+        if (session != null && !session.token().isBlank()) {
+            return;
+        }
+        hisHttp = new JsonHttp(props.getBaseUrl());
+        auth = new AuthClient(hisHttp);
+        session = auth.login(props.getUsername(), props.getPassword());
+    }
+
+    private int randomDurationMinutes() {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        int min = Math.max(1, cfg.getDurationMinMinutes());
+        int max = Math.max(min, cfg.getDurationMaxMinutes());
+        return ThreadLocalRandom.current().nextInt(min, max + 1);
+    }
+
+    // ── 看板 ────────────────────────────────────────────────
+
+    public Map<String, Object> status() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("running", running);
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        Map<String, Object> conf = new LinkedHashMap<>();
+        conf.put("durationMinutes", cfg.getDurationMinMinutes() + "-" + cfg.getDurationMaxMinutes());
+        conf.put("abnormalRatio", cfg.getAbnormalRatio());
+        m.put("config", conf);
+        int queued = 0, done = 0, failedCount = 0;
+        for (Job j : jobs.values()) {
+            if (Job.DONE.equals(j.state)) {
+                done++;
+            } else if (Job.FAILED.equals(j.state)) {
+                failedCount++;
+            } else {
+                queued++;
+            }
+        }
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("queued", queued);
+        metrics.put("done", done);
+        metrics.put("failed", failedCount);
+        metrics.put("completedTotal", completed.sum());
+        metrics.put("failedTotal", failed.sum());
+        m.put("metrics", metrics);
+        m.put("jobs", List.copyOf(recent));
+        return m;
+    }
+
+    private void addRecent(Job job, String stateLabel) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("at", HHMM.format(LocalTime.now()));
+        row.put("recordNo", job.recordNo);
+        row.put("patientName", job.patientName);
+        row.put("itemName", job.itemName);
+        row.put("bodyPart", job.bodyPart);
+        row.put("state", stateLabel);
+        row.put("error", job.lastError);
+        recent.add(0, row);
+        while (recent.size() > 40) {
+            recent.remove(recent.size() - 1);
+        }
+    }
+
+    // ── 签名 ────────────────────────────────────────────────
+
+    /** 校验 HIS 下发请求的签名头；密钥未配置时一律拒绝。 */
+    public boolean verify(String timestamp, String nonce, String signature, byte[] body) {
+        String secret = props.getInspectionSim().getSecret();
+        if (secret == null || secret.isBlank()
+                || timestamp == null || nonce == null || signature == null) {
+            return false;
+        }
+        String expected = sign(secret, timestamp.trim(), nonce.trim(), body);
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                signature.trim().getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String sign(String secret, String timestamp, String nonce, byte[] body) {
+        String canonical = timestamp + "\n" + nonce + "\n" + sha256Hex(body);
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("仿真互联签名计算失败", e);
+        }
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 计算失败", e);
+        }
+    }
+
+    private static String abbreviate(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= 200 ? text : text.substring(0, 200) + "...";
+    }
+
+    // ── 队列条目 ─────────────────────────────────────────────
+
+    private static final class Job {
+        static final String ASSIGNED = "ASSIGNED";
+        static final String QUEUED = "QUEUED";
+        static final String DONE = "DONE";
+        static final String FAILED = "FAILED";
+
+        final long recordId;
+        String recordNo = "";
+        String patientName = "";
+        String itemName = "";
+        String itemCode = "";
+        String bodyPart = "";
+        String deptName = "";
+        String clinicalDiagnosis = "";
+        Instant arriveAt;
+        Instant dueAt;
+        Instant finishedAt;
+        String state = ASSIGNED;
+        int retries;
+        String lastError = "";
+        Finding finding;
+
+        Job(long recordId) {
+            this.recordId = recordId;
+        }
+    }
+
+    // ── 结果模板（按部位归类，正常 / 轻度异常两套文案） ──────────
+
+    record Finding(String description, String conclusion, String suggestion, int positiveFlag) {
+
+        static Finding of(String itemName, String bodyPart, double abnormalRatio) {
+            String text = (itemName == null ? "" : itemName) + " " + (bodyPart == null ? "" : bodyPart);
+            boolean abnormal = ThreadLocalRandom.current().nextDouble() < abnormalRatio;
+            Category category = match(text);
+            return abnormal ? category.abnormal() : category.normal();
+        }
+
+        private static Category match(String text) {
+            if (containsAny(text, "心", "心电")) {
+                return Category.HEART;
+            }
+            if (containsAny(text, "头颅", "脑")) {
+                return Category.HEAD;
+            }
+            if (containsAny(text, "胸", "肺")) {
+                return Category.CHEST;
+            }
+            if (containsAny(text, "腹", "胃", "肠", "肝", "胆", "胰", "脾", "肾", "上消化")) {
+                return Category.ABDOMEN;
+            }
+            if (containsAny(text, "骨", "关节", "四肢", "颈", "腰", "脊柱")) {
+                return Category.LIMB;
+            }
+            return Category.GENERIC;
+        }
+
+        private static boolean containsAny(String text, String... keys) {
+            for (String key : keys) {
+                if (text.contains(key)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private enum Category {
+
+        CHEST(
+                List.of(
+                        "胸廓对称，气管居中。双肺野清晰，肺纹理走行自然，未见明显斑片、结节及肿块影；双侧肺门不大，心影大小形态在正常范围，双侧膈面光滑，肋膈角锐利。",
+                        "双肺纹理稍增多，未见实质性浸润灶；心影形态正常，双膈面光整，肋膈角锐利。"),
+                "胸部未见明显异常。",
+                List.of(
+                        "右下肺野可见斑片状密度增高影，边缘模糊；余肺野清晰，双侧肋膈角尚锐利，心影形态正常。",
+                        "双肺纹理增多紊乱，左肺野可见小片状模糊影；心膈未见明显异常。"),
+                "肺部感染性病变可能，建议结合临床症状，必要时复查胸片或进一步胸部 CT 检查。",
+                "建议呼吸科随诊，必要时进一步胸部 CT 检查。"),
+        HEAD(
+                List.of(
+                        "脑实质内未见明显异常密度/信号影，灰白质分界清晰；脑室系统大小形态正常，脑沟、脑裂无增宽，中线结构居中。",
+                        "颅骨骨质结构完整，颅内未见明显占位及出血灶，中线结构居中。"),
+                "头颅未见明显异常。",
+                List.of(
+                        "右侧额叶可见一小片状低密度影，边界欠清；脑室系统未见明显扩张，中线结构居中。",
+                        "基底节区可见点状缺血灶，余脑实质未见明显异常信号，中线居中。"),
+                "缺血灶可能，建议结合临床，必要时行头颅 MRI 进一步检查。",
+                "建议神经内科随诊，控制血压、血脂，必要时复查头颅 CT/MRI。"),
+        HEART(
+                List.of(
+                        "窦性心律，心律齐，各导联波形形态及电压未见明显异常。",
+                        "心律规整，心率在正常范围，未见明显异常波形及 ST-T 段改变。"),
+                "心电图未见明显异常。",
+                List.of(
+                        "部分导联 ST-T 段轻度改变，心律齐。",
+                        "窦性心律，偶发室上性早搏，部分导联 T 波低平。"),
+                "提示心肌复极异常可能，建议结合临床症状及既往心电图对比。",
+                "建议心内科就诊，必要时行动态心电图及心脏超声检查。"),
+        ABDOMEN(
+                List.of(
+                        "肝胆胰脾肾形态大小未见明显异常，实质回声均匀，未见占位性病变；腹腔未见明显积液及游离气体。",
+                        "胃腔充盈可，管壁层次清晰，未见明显增厚及占位；余腹部脏器未见明显异常。"),
+                "腹部脏器未见明显异常。",
+                List.of(
+                        "胆囊壁稍毛糙，腔内未见明显强回声团；余肝胆胰脾未见明显异常。",
+                        "肝脏回声稍增粗，未见明确占位；门静脉内径正常。"),
+                "胆囊炎征象/肝实质回声改变，请结合临床症状。",
+                "建议消化科随诊，清淡饮食，必要时复查腹部超声。"),
+        LIMB(
+                List.of(
+                        "关节对位良好，骨质结构完整，骨皮质连续，关节间隙未见明显狭窄；周围软组织未见明显肿胀。",
+                        "骨质密度均匀，未见骨折线及骨质破坏，关节关系正常。"),
+                "骨关节未见明显异常。",
+                List.of(
+                        "骨质连续性未见中断，关节对位可；局部软组织稍肿胀。",
+                        "关节间隙轻度变窄，边缘可见少许骨质增生改变。"),
+                "软组织损伤/退行性改变可能，建议结合外伤史及症状。",
+                "建议骨科随诊，对症处理，必要时复查影像。"),
+        GENERIC(
+                List.of("本次检查所见未见明显异常改变。"),
+                "未见明显异常。",
+                List.of("本次检查可见一处轻度异常改变，详见检查描述；建议结合临床综合判断。"),
+                "请结合临床症状及既往检查结果综合判断，必要时复查。",
+                "建议相关科室随诊，必要时进一步检查。");
+
+        private final List<String> normalDescriptions;
+        private final String normalConclusion;
+        private final List<String> abnormalDescriptions;
+        private final String abnormalConclusion;
+        private final String abnormalSuggestion;
+
+        Category(List<String> normalDescriptions, String normalConclusion,
+                 List<String> abnormalDescriptions, String abnormalConclusion, String abnormalSuggestion) {
+            this.normalDescriptions = normalDescriptions;
+            this.normalConclusion = normalConclusion;
+            this.abnormalDescriptions = abnormalDescriptions;
+            this.abnormalConclusion = abnormalConclusion;
+            this.abnormalSuggestion = abnormalSuggestion;
+        }
+
+        Finding normal() {
+            return new Finding(pick(normalDescriptions), normalConclusion, null, FLAG_NORMAL);
+        }
+
+        Finding abnormal() {
+            return new Finding(pick(abnormalDescriptions), abnormalConclusion, abnormalSuggestion, FLAG_ABNORMAL);
+        }
+
+        private static String pick(List<String> options) {
+            return options.get(ThreadLocalRandom.current().nextInt(options.size()));
+        }
+    }
+}

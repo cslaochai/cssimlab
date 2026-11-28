@@ -6,6 +6,22 @@ spring:
   application:
     name: 仿真实验室 SimLab
 
+  # 仿真留痕独立库：只存实例/环节/设备快照/日聚合，不连 HIS 业务库。
+  # 高频设备遥测仍走 MQTT → HIS IoT / TDengine，这里不重复存曲线。
+  datasource:
+    url: jdbc:mysql://192.168.88.132:3306/hn_simlab?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: xz_feng
+    password: Feng123456!
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+mybatis-plus:
+  mapper-locations: classpath*:mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: ASSIGN_ID
+
 cs-platform:
   # 设备接入层（虚拟机上的 EMQX）
   broker: tcp://192.168.88.132:1883
@@ -107,6 +123,18 @@ cs-platform:
     robot:                    # 送药机器人：任务单、位置、电量、载重（逐箱装/卸，3 秒一采样看得出阶梯）
       count: 10
       interval-ms: 3000
+    ct:                       # CT：管电压/管电流、层数、扫描进度、剂量
+      count: 2
+      interval-ms: 8000
+    mri:                      # MRI：扫描序列、通道、梯度温度、层数、扫描进度
+      count: 1
+      interval-ms: 8000
+    dr:                       # DR 拍片：管电压/毫安秒、摄片数、曝光时长
+      count: 2
+      interval-ms: 8000
+    ultrasound:               # 超声：探头、探查深度、帧率、检查时长
+      count: 3
+      interval-ms: 8000
 
 logging:
   level:
@@ -778,87 +806,78 @@ cs-sim:
     interval-max-seconds: 240
     backlog-ratio: 1.0          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例
     night-urgent-ratio: 0.5     # 夜间把常规单升级为急送的概率
+    # 线路池按站点编码配（HIS biz_robot_station.station_code）；楼层、来源类型、总重由 HIS 推导
     trips:
-      - source-type: PIVAS
-        source-dept-name: 静配中心
+      - apply-station-code: ST-1F-PIVAS
+        from-station-code: ST-1F-PIVAS
+        to-station-code: ST-6F-NUR
         goods-type: 药品
         goods-name: "0.9%氯化钠注射液 250ml×24 瓶"
-        from-station: "B1 静配中心"
-        to-floor: 6
-        to-station: "6F 护士站"
         box-count: 4
-        load-kg: 9.0
         priority: 1
-      - source-type: PHARMACY
-        source-dept-name: 住院药房
+      - apply-station-code: ST-1F-PHARM
+        from-station-code: ST-1F-PHARM
+        to-station-code: ST-8F-ICU
         goods-type: 药品
         goods-name: "注射用头孢曲松钠 1g×40 支"
-        from-station: "B1 住院药房"
-        to-floor: 8
-        to-station: "8F 护士站"
         box-count: 3
-        load-kg: 5.0
         priority: 1
-      - source-type: PHARMACY
-        source-dept-name: 住院药房
+      - apply-station-code: ST-1F-PHARM
+        from-station-code: ST-1F-PHARM
+        to-station-code: ST-10F-NUR
         goods-type: 药品
         goods-name: "高警示药品 胰岛素笔芯×10 支（锁控箱）"
-        from-station: "B1 住院药房"
-        to-floor: 10
-        to-station: "10F 护士站"
         box-count: 2
-        load-kg: 3.5
         priority: 3
-      - source-type: LAB
-        source-dept-name: 检验科
+      - apply-station-code: ST-1F-LAB
+        from-station-code: ST-1F-LAB
+        to-station-code: ST-12F-NUR
         goods-type: 标本
         goods-name: "生化标本 32 管（冷链箱）"
-        from-station: "2F 检验科"
-        to-floor: 12
-        to-station: "12F 护士站"
         box-count: 3
-        load-kg: 6.0
         priority: 2
-      - source-type: WAREHOUSE
-        source-dept-name: 中心库房
+      - apply-station-code: ST-1F-WH
+        from-station-code: ST-1F-WH
+        to-station-code: ST-8F-ICU
         goods-type: 耗材
         goods-name: "一次性输液器 200 支"
-        from-station: "B1 中心库房"
-        to-floor: 8
-        to-station: "8F 护士站"
-        box-count: 4
-        load-kg: 8.0
+        box-count: 3
         priority: 2
-      - source-type: CSSD
-        source-dept-name: 消毒供应中心
+      - apply-station-code: ST-1F-CSSDR
+        from-station-code: ST-1F-CSSDR
+        to-station-code: ST-10F-NUR
         goods-type: 器械包
-        goods-name: "腹腔镜器械包 2 包（无菌）"
-        from-station: "B1 CSSD"
-        to-floor: 10
-        to-station: "10F 护士站"
+        goods-name: "回收器械 2 篮（污染）"
         box-count: 2
-        load-kg: 10.0
         priority: 1
-      - source-type: LAUNDRY
-        source-dept-name: 洗涤中心
+      - apply-station-code: ST-1F-LAUND
+        from-station-code: ST-1F-LAUND
+        to-station-code: ST-15F-NUR
         goods-type: 被服
         goods-name: "值班被服 6 套"
-        from-station: "B1 洗涤中心"
-        to-floor: 15
-        to-station: "15F 护士站"
-        box-count: 3
-        load-kg: 10.0
+        box-count: 2
         priority: 1
-      - source-type: LAB
-        source-dept-name: 检验科
+      - apply-station-code: ST-1F-LAB
+        from-station-code: ST-1F-LAB
+        to-station-code: ST-6F-NUR
         goods-type: 标本
         goods-name: "急诊血气标本（急送）"
-        from-station: "2F 检验科"
-        to-floor: 6
-        to-station: "6F 护士站"
         box-count: 1
-        load-kg: 2.0
         priority: 3
+
+  # 检查仿真：HIS 缴费建单/签到后把检查单快照推到本平台，排队随机十几二十分钟，
+  # 生成检查所见/结论后回调 HIS 落待审核报告。排队计时与文案模板都在本侧，HIS 不内置仿真调度。
+  inspection-sim:
+    enabled: true
+    duration-min-minutes: 12
+    duration-max-minutes: 20
+    abnormal-ratio: 0.15
+    # 与 HIS his.simlab.secret 一致，两端 HMAC 签名共用
+    secret: his-simlab-shared-secret-2026
+    callback-path: /medicaltech/sim/inspection/result
+    reconcile-on-start: true
+    max-retries: 3
+    poll-interval-seconds: 30
 
 
 

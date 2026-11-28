@@ -47,6 +47,9 @@ public abstract class DeviceRuntime implements AutoCloseable {
     protected volatile Map<String, Object> metrics = Map.of();
     protected volatile long lastReportMillis = System.currentTimeMillis();
 
+    /** 台账移除后置位，tick 直接跳过，避免"设备已经不在 HIS 了还在造数"。 */
+    private volatile boolean retired;
+
     /**
      * 供电方式：mains 插电 / mains_backup 插电+后备电池 / battery 电池（换电） / battery_dock 电池（回桩充电）。
      * 它是设备的静态属性，落在台账/看板上，和"实时电量"一起看才能判断该不该派人去换电。
@@ -162,8 +165,33 @@ public abstract class DeviceRuntime implements AutoCloseable {
         }, offlineSeconds, TimeUnit.SECONDS);
     }
 
+    /**
+     * 台账里已经没有这台设备（停用/报废/删除）：停止上报并下线。
+     * HIS 侧不再收到报文，按最后上报时间自然判为离线——不在这里编造"设备仍在"的状态。
+     */
+    public void retire(String reason) {
+        if (retired) {
+            return;
+        }
+        retired = true;
+        log.info("{} 已从 HIS 台账移除（{}），停止上报并下线", id, reason);
+        try {
+            publishStatus("OFFLINE");
+        } catch (Exception ignored) {
+            // 发布失败不影响下线本身
+        }
+        close();
+    }
+
+    public boolean isRetired() {
+        return retired;
+    }
+
     /** 每次调度执行一次物理过程，内部负责发遥测。异常不能让线程死掉。 */
     public final void tick() {
+        if (retired) {
+            return;
+        }
         try {
             step();
             lastReportMillis = System.currentTimeMillis();

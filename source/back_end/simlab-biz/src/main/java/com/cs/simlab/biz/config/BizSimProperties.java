@@ -71,12 +71,23 @@ public class BizSimProperties {
     /** 门诊输液室（M10）仿真参数：到院节奏、输液时长、座位占用。 */
     private Infusion infusion = new Infusion();
 
+    /** 物流机器人需求发生器：按节奏向 HIS 建配送单，由 HIS 调度派车，机器人只接下行单。 */
+    private RobotDispatch robotDispatch = new RobotDispatch();
+
     public Infusion getInfusion() {
         return infusion;
     }
 
     public void setInfusion(Infusion infusion) {
         this.infusion = infusion;
+    }
+
+    public RobotDispatch getRobotDispatch() {
+        return robotDispatch;
+    }
+
+    public void setRobotDispatch(RobotDispatch robotDispatch) {
+        this.robotDispatch = robotDispatch;
     }
 
     public List<Account> getAccounts() {
@@ -627,6 +638,103 @@ public class BizSimProperties {
             public void setVolume(int volume) { this.volume = volume; }
             public int getDripRate() { return dripRate; }
             public void setDripRate(int dripRate) { this.dripRate = dripRate; }
+        }
+    }
+
+    /**
+     * 物流机器人需求发生器参数。
+     *
+     * <p>真实医院的配送单来自各站点（静配/药房/检验/库房/CSSD/洗涤），不是机器人自己造的。
+     * 这里按节奏调 HIS 的建单接口（autoAssign=true），HIS 选空闲车、MQTT 下行，机器人接单执行；
+     * 仿真器设备层不再自产任务。24 小时常驻：夜间也有急送用药和急诊标本，只是量少、急送占比高。
+     */
+    public static class RobotDispatch {
+        /** 随进程自动开启需求发生器（默认开）；关掉退回看板手动启动。 */
+        private boolean autoStart = true;
+        /** 相邻两单的间隔（秒，区间随机）。 */
+        private int intervalMinSeconds = 90;
+        private int intervalMaxSeconds = 240;
+        /**
+         * 积压水位：待调度 + 配送中 + 已派单的在途单不超过「车队规模 × 该比例」，
+         * 超过就本轮不补单，避免把待调度队列堆成山。1.0 = 在途单最多等于车队台数。
+         */
+        private double backlogRatio = 1.0;
+        /** 夜间（21:00~07:00）把常规单升级为急送的概率。 */
+        private double nightUrgentRatio = 0.5;
+        /** 配送线路池：来源站点、品类、品名、取货点、楼层、收货站、箱数、重量、优先级。 */
+        private List<Trip> trips = new ArrayList<>(List.of(
+                new Trip("PIVAS", "静配中心", "药品", "0.9%氯化钠注射液 250ml×24 瓶", "B1 静配中心", 6, "6F 护士站", 4, 9.0, 1),
+                new Trip("PHARMACY", "住院药房", "药品", "注射用头孢曲松钠 1g×40 支", "B1 住院药房", 8, "8F 护士站", 3, 5.0, 1),
+                new Trip("PHARMACY", "住院药房", "药品", "高警示药品 胰岛素笔芯×10 支（锁控箱）", "B1 住院药房", 10, "10F 护士站", 2, 3.5, 3),
+                new Trip("LAB", "检验科", "标本", "生化标本 32 管（冷链箱）", "2F 检验科", 12, "12F 护士站", 3, 6.0, 2),
+                new Trip("WAREHOUSE", "中心库房", "耗材", "一次性输液器 200 支", "B1 中心库房", 8, "8F 护士站", 4, 8.0, 2),
+                new Trip("CSSD", "消毒供应中心", "器械包", "腹腔镜器械包 2 包（无菌）", "B1 CSSD", 10, "10F 护士站", 2, 10.0, 1),
+                new Trip("LAUNDRY", "洗涤中心", "被服", "值班被服 6 套", "B1 洗涤中心", 15, "15F 护士站", 3, 10.0, 1),
+                new Trip("LAB", "检验科", "标本", "急诊血气标本（急送）", "2F 检验科", 6, "6F 护士站", 1, 2.0, 3)));
+
+        public boolean isAutoStart() { return autoStart; }
+        public void setAutoStart(boolean autoStart) { this.autoStart = autoStart; }
+        public int getIntervalMinSeconds() { return intervalMinSeconds; }
+        public void setIntervalMinSeconds(int intervalMinSeconds) { this.intervalMinSeconds = intervalMinSeconds; }
+        public int getIntervalMaxSeconds() { return intervalMaxSeconds; }
+        public void setIntervalMaxSeconds(int intervalMaxSeconds) { this.intervalMaxSeconds = intervalMaxSeconds; }
+        public double getBacklogRatio() { return backlogRatio; }
+        public void setBacklogRatio(double backlogRatio) { this.backlogRatio = backlogRatio; }
+        public double getNightUrgentRatio() { return nightUrgentRatio; }
+        public void setNightUrgentRatio(double nightUrgentRatio) { this.nightUrgentRatio = nightUrgentRatio; }
+        public List<Trip> getTrips() { return trips; }
+        public void setTrips(List<Trip> trips) { this.trips = trips; }
+
+        /** 一条配送线路模板：HIS 建单入参的仿真口径。 */
+        public static class Trip {
+            private String sourceType;
+            private String sourceDeptName;
+            private String goodsType;
+            private String goodsName;
+            private String fromStation;
+            private int toFloor;
+            private String toStation;
+            private int boxCount;
+            private double loadKg;
+            private int priority;
+
+            public Trip() {
+            }
+
+            public Trip(String sourceType, String sourceDeptName, String goodsType, String goodsName,
+                        String fromStation, int toFloor, String toStation, int boxCount, double loadKg, int priority) {
+                this.sourceType = sourceType;
+                this.sourceDeptName = sourceDeptName;
+                this.goodsType = goodsType;
+                this.goodsName = goodsName;
+                this.fromStation = fromStation;
+                this.toFloor = toFloor;
+                this.toStation = toStation;
+                this.boxCount = boxCount;
+                this.loadKg = loadKg;
+                this.priority = priority;
+            }
+
+            public String getSourceType() { return sourceType; }
+            public void setSourceType(String sourceType) { this.sourceType = sourceType; }
+            public String getSourceDeptName() { return sourceDeptName; }
+            public void setSourceDeptName(String sourceDeptName) { this.sourceDeptName = sourceDeptName; }
+            public String getGoodsType() { return goodsType; }
+            public void setGoodsType(String goodsType) { this.goodsType = goodsType; }
+            public String getGoodsName() { return goodsName; }
+            public void setGoodsName(String goodsName) { this.goodsName = goodsName; }
+            public String getFromStation() { return fromStation; }
+            public void setFromStation(String fromStation) { this.fromStation = fromStation; }
+            public int getToFloor() { return toFloor; }
+            public void setToFloor(int toFloor) { this.toFloor = toFloor; }
+            public String getToStation() { return toStation; }
+            public void setToStation(String toStation) { this.toStation = toStation; }
+            public int getBoxCount() { return boxCount; }
+            public void setBoxCount(int boxCount) { this.boxCount = boxCount; }
+            public double getLoadKg() { return loadKg; }
+            public void setLoadKg(double loadKg) { this.loadKg = loadKg; }
+            public int getPriority() { return priority; }
+            public void setPriority(int priority) { this.priority = priority; }
         }
     }
 

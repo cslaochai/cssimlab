@@ -19,6 +19,10 @@ cs-platform:
   # 载重一秒 0、一秒 10kg，空闲看着只剩一两秒。要故意双开调试就改成 false。
   single-instance: true
 
+  # 设备清单只认 HIS 台账：拉不到就一台设备都不造，等台账恢复后自动补上线。
+  # 只有脱离 HIS 单独排练设备层时才打开下面这个开关——兜底造出来的设备 HIS 台账里并不存在。
+  fallback-devices: false
+
   # 随机种子：0 = 每次不同；填正数可复现同一场"事故序列"
   seed: 0
 
@@ -101,7 +105,7 @@ cs-platform:
       count: 4
       interval-ms: 30000
     robot:                    # 送药机器人：任务单、位置、电量、载重（逐箱装/卸，3 秒一采样看得出阶梯）
-      count: 2
+      count: 10
       interval-ms: 3000
 
 logging:
@@ -752,6 +756,96 @@ cs-sim:
         skin-test: false
         volume: 250
         drip-rate: 80
+
+  # 物流机器人需求发生器：按节奏向 HIS 建配送单，HIS 选空闲车并 MQTT 下行；
+  # 设备层机器人只接 HIS 下行单，不再自产任务。24 小时常驻，夜间急送占比自动抬高。
+  robot-dispatch:
+    auto-start: true
+    interval-min-seconds: 90
+    interval-max-seconds: 240
+    backlog-ratio: 1.0          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例
+    night-urgent-ratio: 0.5     # 夜间把常规单升级为急送的概率
+    trips:
+      - source-type: PIVAS
+        source-dept-name: 静配中心
+        goods-type: 药品
+        goods-name: "0.9%氯化钠注射液 250ml×24 瓶"
+        from-station: "B1 静配中心"
+        to-floor: 6
+        to-station: "6F 护士站"
+        box-count: 4
+        load-kg: 9.0
+        priority: 1
+      - source-type: PHARMACY
+        source-dept-name: 住院药房
+        goods-type: 药品
+        goods-name: "注射用头孢曲松钠 1g×40 支"
+        from-station: "B1 住院药房"
+        to-floor: 8
+        to-station: "8F 护士站"
+        box-count: 3
+        load-kg: 5.0
+        priority: 1
+      - source-type: PHARMACY
+        source-dept-name: 住院药房
+        goods-type: 药品
+        goods-name: "高警示药品 胰岛素笔芯×10 支（锁控箱）"
+        from-station: "B1 住院药房"
+        to-floor: 10
+        to-station: "10F 护士站"
+        box-count: 2
+        load-kg: 3.5
+        priority: 3
+      - source-type: LAB
+        source-dept-name: 检验科
+        goods-type: 标本
+        goods-name: "生化标本 32 管（冷链箱）"
+        from-station: "2F 检验科"
+        to-floor: 12
+        to-station: "12F 护士站"
+        box-count: 3
+        load-kg: 6.0
+        priority: 2
+      - source-type: WAREHOUSE
+        source-dept-name: 中心库房
+        goods-type: 耗材
+        goods-name: "一次性输液器 200 支"
+        from-station: "B1 中心库房"
+        to-floor: 8
+        to-station: "8F 护士站"
+        box-count: 4
+        load-kg: 8.0
+        priority: 2
+      - source-type: CSSD
+        source-dept-name: 消毒供应中心
+        goods-type: 器械包
+        goods-name: "腹腔镜器械包 2 包（无菌）"
+        from-station: "B1 CSSD"
+        to-floor: 10
+        to-station: "10F 护士站"
+        box-count: 2
+        load-kg: 10.0
+        priority: 1
+      - source-type: LAUNDRY
+        source-dept-name: 洗涤中心
+        goods-type: 被服
+        goods-name: "值班被服 6 套"
+        from-station: "B1 洗涤中心"
+        to-floor: 15
+        to-station: "15F 护士站"
+        box-count: 3
+        load-kg: 10.0
+        priority: 1
+      - source-type: LAB
+        source-dept-name: 检验科
+        goods-type: 标本
+        goods-name: "急诊血气标本（急送）"
+        from-station: "2F 检验科"
+        to-floor: 6
+        to-station: "6F 护士站"
+        box-count: 1
+        load-kg: 2.0
+        priority: 3
 
 
 

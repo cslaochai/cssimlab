@@ -1,0 +1,727 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.biz.persona.PersonaFactory;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 住院一日：一位患者从入院到出院的一天，按护士真实班次与医生真实动作走一遍。
+ *
+ * <p>现有住院仿真只有边角用例（重复入院、床位冲突、未结算出院），
+ * 缺的是「在院期间到底发生了什么」：医生开医嘱、护士校对、护士执行并计费，
+ * 以及护理文书三件套（三测单 / 护理记录单 / 护理评估单）。
+ *
+ * <p>时间轴压缩在 30 小时里（D0 入院 → D1 出院前），所有时点都落在过去：
+ * <pre>
+ *   D0 09:00  医生开入院医嘱（长期 3 + 临时 4）
+ *   D0 09:20  护士校对（未校对不能执行）
+ *   D0 09:30  入院护理评估：Braden / Morse / NRS / Caprini / 管路滑脱
+ *   D0 10:00  入院首次三测 + 护理记录（白班）
+ *   D0 12:00  执行临时医嘱（抽血、CT、心电图、输液）→ 计费
+ *   D0 15:00  白班第二次三测
+ *   D0 23:00  小夜三测 + 护理记录
+ *   D1 07:00  大夜三测 + 护理记录
+ *   D1 09:00  Braden 复查（高危每日一次）+ 执行长期医嘱
+ *   D1 10:00  结算 → 出院 → 床位释放
+ * </pre>
+ *
+ * <p>护理文书与护理评估不需要电子签名，医嘱链路要（医生开立、护士校对各一次软签），
+ * 所以两种情况分开报：证书不可用时医嘱那一段给 SKIP，护理文书照常造完。
+ */
+public final class InpatientDayScenarios {
+
+    private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+
+    private static final int BED_FREE = 1;
+    private static final int ADMIT_IN_HOSPITAL = 1;
+
+    private final JsonHttp http;
+    private final RolePool pool;
+    private final CertSeeder certSeeder;
+    private final String signPin;
+
+    public InpatientDayScenarios(JsonHttp http, RolePool pool, CertSeeder certSeeder, String signPin) {
+        this.http = http;
+        this.pool = pool;
+        this.certSeeder = certSeeder;
+        this.signPin = signPin == null || signPin.isBlank() ? "246813" : signPin;
+    }
+
+    public Map<String, Object> run() {
+        List<Map<String, Object>> steps = new ArrayList<>();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("steps", steps);
+
+        RoleSession doctor = pool.one("doctor");
+        if (doctor == null) {
+            doctor = pool.one("respdoc");
+        }
+        RoleSession nurse = pool.one("nurse");
+        RoleSession cashier = pool.one("cashier");
+        RoleSession itadmin = pool.one("itadmin");
+        if (doctor == null || nurse == null) {
+            out.put("success", false);
+            out.put("failedReason", "缺住院医生或护士岗位账号（respdoc / nurse）");
+            return out;
+        }
+
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        // 入院 30 小时前：整条时间轴（含次日晨复查）都落在过去，不制造未来时间戳
+        LocalDateTime admitAt = now.minusHours(30);
+        // 入院/出院登记走护士站：ipd:inpatient:edit 只授给「护士(3)/护士长(10)」，住院医生没有这个码。
+        // 床位、护理文书、医嘱执行都落在护士本科室，避免跨科数据范围被拒。
+        RoleSession registrar = nurse;
+
+        // ── 0. 电子签名：医生开医嘱、护士校对都要软签，没证书整条医嘱链就断在这 ──
+        Map<String, Object> cert = new LinkedHashMap<>();
+        cert.put("step", "准备电子签名证书");
+        cert.put("doctor", doctor.realName());
+        cert.put("nurse", nurse.realName());
+        boolean doctorCert = false;
+        boolean nurseCert = false;
+        if (certSeeder != null && itadmin != null) {
+            try {
+                doctorCert = certSeeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(),
+                        doctor.deptId(), "");
+                nurseCert = certSeeder.ensureIssued(itadmin, nurse.employeeId(), nurse.realName(),
+                        nurse.deptId(), "");
+                certSeeder.ensurePin(doctor, signPin, List.of("123456"));
+                certSeeder.ensurePin(nurse, signPin, List.of("123456"));
+            } catch (Exception e) {
+                cert.put("error", e.getMessage());
+            }
+        }
+        cert.put("doctorCert", doctorCert);
+        cert.put("nurseCert", nurseCert);
+        cert.put("status", doctorCert && nurseCert ? "OK" : "WARN");
+        cert.put("tip", "证书由 CA 签发后回填 HIS；没有 CA 时医嘱段会 SKIP，护理文书不受影响");
+        steps.add(cert);
+
+        // ── 1. 选床：优先护士所在科室的病区（入院登记与护理文书都在这个科室的数据范围内） ──
+        JsonNode ward = wardWithFreeBed(doctor, nurse.deptId());
+        if (ward == null) {
+            out.put("success", false);
+            out.put("failedReason", "没有空闲床位的病区（床位是硬上限，先腾床或加床）");
+            return out;
+        }
+        JsonNode bed = freeBedIn(doctor, ward.path("wardId").asLong());
+        if (bed == null) {
+            out.put("success", false);
+            out.put("failedReason", "病区 " + ward.path("wardName").asText("") + " 取不到空闲床位");
+            return out;
+        }
+
+        long wardId = ward.path("wardId").asLong();
+        long deptId = ward.path("deptId").asLong();
+        String wardName = ward.path("wardName").asText("");
+        long bedId = bed.path("bedId").asLong();
+        String bedNo = bed.path("bedNo").asText("");
+
+        // ── 2. 建档 → 入院 ──
+        PersonaCard persona = createPatient(cashier, steps);
+        if (persona == null) {
+            out.put("success", false);
+            out.put("failedReason", "建档失败，见步骤明细");
+            return out;
+        }
+        long admissionId = admit(registrar, doctor, persona, wardId, bedId, deptId, admitAt, steps);
+        if (admissionId <= 0) {
+            out.put("success", false);
+            out.put("failedReason", "入院办理失败，见步骤明细");
+            return out;
+        }
+        out.put("patientId", persona.patientId);
+        out.put("patientNo", persona.patientNo);
+        out.put("admissionId", admissionId);
+        out.put("wardName", wardName);
+        out.put("bedNo", bedNo);
+        out.put("admitTime", admitAt.format(TS));
+
+        // ── 3. 医生开医嘱（长期 + 临时）→ 护士校对 ──
+        boolean ordersReady = false;
+        if (doctorCert && nurseCert) {
+            ordersReady = saveOrders(doctor, admissionId, admitAt, steps)
+                    && verifyOrders(nurse, admissionId, steps);
+        } else {
+            Map<String, Object> skip = new LinkedHashMap<>();
+            skip.put("step", "医生命令链");
+            skip.put("status", "SKIP");
+            skip.put("detail", "医生或护士没有有效签名证书，医嘱开立/校对会被签名域拒绝；"
+                    + "换证书可用环境或先跑门诊（会顺带办证）");
+            steps.add(skip);
+        }
+
+        // ── 4. 护理评估：入院 8 小时内完成，Braden 高危次日晨复评 ──
+        int assessCount = saveAssessments(nurse, admissionId, admitAt, steps);
+
+        // ── 5. 三测单 + 护理记录单：白班 / 小夜 / 大夜 ──
+        int recordCount = saveNursingRecords(nurse, admissionId, admitAt, steps);
+
+        // ── 6. 护士执行医嘱 → 计费 ──
+        int execCount = 0;
+        if (ordersReady) {
+            execCount = execOrders(nurse, admissionId, now, steps);
+        }
+
+        // ── 7. 账单核对 ──
+        Map<String, Object> bill = billOf(cashier, admissionId, admitAt.toLocalDate(), now.toLocalDate(), steps);
+
+        // ── 8. 结算 → 出院 → 床位释放 ──
+        boolean discharged = settleAndDischarge(cashier, registrar, doctor, admissionId, wardId, bedId, now, steps);
+
+        out.put("success", discharged);
+        out.put("assessmentCount", assessCount);
+        out.put("nursingRecordCount", recordCount);
+        out.put("execCount", execCount);
+        out.put("bill", bill);
+        out.put("discharged", discharged);
+        out.put("bedReleased", discharged && isBedFree(doctor, wardId, bedId));
+
+        // 一段小小的自检：账、文书、评估三者都要有数，缺哪块直接说
+        List<String> gaps = new ArrayList<>();
+        if (!ordersReady) {
+            gaps.add("医嘱链路未跑通（证书/签名）");
+        }
+        if (execCount <= 0 && ordersReady) {
+            gaps.add("医嘱执行 0 条（待执行队列为空或执行被拒）");
+        }
+        if (assessCount < 4) {
+            gaps.add("护理评估少于 4 张（入院五类量表未评齐）");
+        }
+        if (recordCount < 6) {
+            gaps.add("护理文书少于 6 条（三测 5 个时点 + 护理记录 3 条）");
+        }
+        if (bill == null || ((BigDecimal) bill.getOrDefault("totalAmount", BigDecimal.ZERO)).signum() <= 0) {
+            gaps.add("账单金额为 0（执行未计费或计费入参不全）");
+        }
+        out.put("gaps", gaps);
+        return out;
+    }
+
+    // ── 病历动作 ───────────────────────────────────────────
+
+    private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
+        var persona = PersonaFactory.next();
+        ObjectNode p = http.mapper().createObjectNode();
+        p.put("patientName", persona.name());
+        p.put("gender", persona.gender());
+        p.put("birthDate", persona.birthDate().toString());
+        p.put("idCard", persona.idCard());
+        p.put("phone", persona.phone());
+        p.put("address", persona.address());
+        p.put("nation", persona.nation());
+        p.put("maritalStatus", persona.maritalStatus());
+        p.put("bloodType", persona.bloodType());
+        p.put("occupation", persona.occupation());
+        p.put("cardType", 1);
+        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+        CallResult created = http.post("/patient/patientUpsert", cashier.token(), p.toString());
+        Map<String, Object> st = step("建档（门诊患者档案）", "POST /patient/patientUpsert", created);
+        steps.add(st);
+        if (created.bizCode() != 200) {
+            return null;
+        }
+        PersonaCard card = new PersonaCard();
+        card.name = persona.name();
+        card.patientId = created.data().path("id").asLong();
+        card.patientNo = created.data().path("patientNo").asText("");
+        return card;
+    }
+
+    private long admit(RoleSession registrar, RoleSession doctor, PersonaCard persona,
+                       long wardId, long bedId, long deptId,
+                       LocalDateTime admitAt, List<Map<String, Object>> steps) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("patientId", persona.patientId);
+        body.put("wardId", wardId);
+        body.put("bedId", bedId);
+        body.put("deptId", deptId);
+        body.put("admitDoctorId", doctor.employeeId());
+        body.put("admitTime", admitAt.format(TS));
+        body.put("admitWay", 1);
+        body.put("admitDiagnosisName", "社区获得性肺炎");
+        body.put("diagnosis", "社区获得性肺炎");
+        CallResult r = http.post("/patient/inpatient/admit", registrar.token(), body.toString());
+        steps.add(step("办理入院（门诊入院，占床）", "POST /patient/inpatient/admit", r));
+        if (r.bizCode() != 200) {
+            return 0;
+        }
+        return parseLong(r.data().asText("0"));
+    }
+
+    /**
+     * 医生开两组医嘱：长期（护理级别/饮食/吸氧）+ 临时（血常规/胸部 CT/心电图/静脉输液）。
+     * 长期医嘱按频次每天一条执行计划，临时医嘱执行一次即完结——两种计费路径都覆盖到。
+     */
+    private boolean saveOrders(RoleSession doctor, long admissionId, LocalDateTime admitAt,
+                               List<Map<String, Object>> steps) {
+        ObjectNode standing = http.mapper().createObjectNode();
+        standing.put("admissionId", admissionId);
+        standing.put("orderType", 1);
+        standing.put("source", 1);
+        standing.put("startTime", admitAt.plusMinutes(30).format(TS));
+        standing.put("pin", signPin);
+        standing.put("remark", "入院长期医嘱：护理级别、饮食、吸氧");
+        ArrayNode si = standing.putArray("items");
+        si.add(item(5, "NUR-L1", "一级护理", "日", 1, "40.00", "qd", "其他"));
+        si.add(item(9, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
+        si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
+
+        ObjectNode temp = http.mapper().createObjectNode();
+        temp.put("admissionId", admissionId);
+        temp.put("orderType", 2);
+        temp.put("source", 1);
+        temp.put("startTime", admitAt.plusMinutes(40).format(TS));
+        temp.put("pin", signPin);
+        temp.put("remark", "入院当日检查与治疗");
+        ArrayNode ti = temp.putArray("items");
+        ti.add(item(3, "LAB-CBC", "血常规", "次", 1, "25.00", "once", "其他"));
+        ti.add(item(2, "IMG-CT-CHEST", "胸部 CT 平扫", "次", 1, "350.00", "once", "其他"));
+        ti.add(item(2, "ECG-12", "十二导联心电图", "次", 1, "30.00", "once", "其他"));
+        ObjectNode drug = item(1, "DRUG-NS500", "0.9% 氯化钠注射液", "瓶", 1, "45.00", "bid", "静滴");
+        drug.put("spec", "500ml");
+        drug.put("dosage", 500);
+        drug.put("dosageUnit", "ml");
+        ti.add(drug);
+
+        CallResult s = http.post("/patient/inpatient/order/save", doctor.token(), standing.toString());
+        Map<String, Object> sst = step("医生开长期医嘱（护理/饮食/吸氧）",
+                "POST /patient/inpatient/order/save", s);
+        sst.put("group", s.data() == null ? "" : s.data().asText(""));
+        steps.add(sst);
+
+        CallResult t = http.post("/patient/inpatient/order/save", doctor.token(), temp.toString());
+        Map<String, Object> tst = step("医生开临时医嘱（化验/检查/输液）",
+                "POST /patient/inpatient/order/save", t);
+        tst.put("group", t.data() == null ? "" : t.data().asText(""));
+        steps.add(tst);
+
+        return s.bizCode() == 200 && t.bizCode() == 200;
+    }
+
+    /** 护士校对：未校对不能执行，这一步也是护士核对医生医嘱真实性的唯一时点。 */
+    private boolean verifyOrders(RoleSession nurse, long admissionId, List<Map<String, Object>> steps) {
+        List<Long> ids = pendingVerifyOrderIds(nurse, admissionId);
+        Map<String, Object> st = new LinkedHashMap<>();
+        st.put("step", "护士批量校对医嘱");
+        st.put("api", "POST /patient/inpatient/order/verify");
+        st.put("orderIds", ids.size());
+        if (ids.isEmpty()) {
+            st.put("status", "SKIP");
+            st.put("detail", "待校对医嘱为 0 条（开立可能已被拒，见上两步）");
+            steps.add(st);
+            return false;
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        ArrayNode arr = body.putArray("orderIds");
+        ids.forEach(arr::add);
+        body.put("pin", signPin);
+        CallResult r = http.post("/patient/inpatient/order/verify", nurse.token(), body.toString());
+        fill(st, r);
+        st.put("status", r.bizCode() == 200 ? "OK" : "FAIL");
+        steps.add(st);
+        return r.bizCode() == 200;
+    }
+
+    /** 入院护理评估：Braden 压疮、Morse 跌倒、NRS 疼痛、Caprini 血栓、管路滑脱。 */
+    private int saveAssessments(RoleSession nurse, long admissionId, LocalDateTime admitAt,
+                                List<Map<String, Object>> steps) {
+        int ok = 0;
+        ok += assess(nurse, admissionId, 1, "Braden 压疮风险评估",
+                admitAt.plusMinutes(30), bradenItems(2, 2, 1, 2, 2, 2), steps);
+        ok += assess(nurse, admissionId, 2, "Morse 跌倒风险评估",
+                admitAt.plusMinutes(35), morseItems(25, 0, 15, 10, 0, 0), steps);
+        ok += assess(nurse, admissionId, 3, "NRS 疼痛评估",
+                admitAt.plusMinutes(40), nrsItems(4), steps);
+        ok += assess(nurse, admissionId, 4, "Caprini 静脉血栓风险评估",
+                admitAt.plusMinutes(45), capriniItems(1, 1, 1, 1, 1), steps);
+        ok += assess(nurse, admissionId, 5, "管路滑脱风险评估",
+                admitAt.plusMinutes(50), tubeItems(2), steps);
+        // Braden 高危每日复评：次晨班次交接时再评一次，风险等级要能看到变化
+        ok += assess(nurse, admissionId, 1, "Braden 复评（次日晨）",
+                admitAt.plusHours(24).plusMinutes(30), bradenItems(2, 3, 2, 2, 2, 2), steps);
+        return ok;
+    }
+
+    private int assess(RoleSession nurse, long admissionId, int type, String label,
+                       LocalDateTime at, ArrayNode items, List<Map<String, Object>> steps) {
+        int total = 0;
+        for (JsonNode n : items) {
+            total += n.path("score").asInt(0);
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", admissionId);
+        body.put("assessType", type);
+        body.put("totalScore", total);
+        body.put("itemsJson", items.toString());
+        body.put("assessTime", at.format(TS));
+        body.put("remark", "仿真：入院护理评估");
+        CallResult r = http.post("/patient/inpatient/nursing/assessment/save", nurse.token(), body.toString());
+        Map<String, Object> st = step(label + "（" + total + " 分）",
+                "POST /patient/inpatient/nursing/assessment/save", r);
+        if (r.bizCode() == 200) {
+            st.put("riskLevel", r.data().path("riskLevel").asInt(-1));
+            st.put("riskLevelText", r.data().path("riskLevelText").asText(""));
+        }
+        steps.add(st);
+        return r.bizCode() == 200 ? 1 : 0;
+    }
+
+    /** 三测单 5 个时点 + 护理记录单 3 条（白班/小夜/大夜各一条）。 */
+    private int saveNursingRecords(RoleSession nurse, long admissionId, LocalDateTime admitAt,
+                                   List<Map<String, Object>> steps) {
+        int ok = 0;
+        // 三测：入院即时、白班午后、小夜、大夜、次晨。班次按测量时刻落在哪个班算，不写死。
+        LocalDateTime p1 = admitAt.plusMinutes(60);
+        LocalDateTime p2 = admitAt.plusHours(6);
+        LocalDateTime p3 = admitAt.plusHours(14);
+        LocalDateTime p4 = admitAt.plusHours(22);
+        LocalDateTime p5 = admitAt.plusHours(28);
+        ok += temp(nurse, admissionId, p1, shiftOf(p1), 37.2, 88, 19, 122, 78, 97, steps);
+        ok += temp(nurse, admissionId, p2, shiftOf(p2), 37.6, 92, 20, 118, 76, 97, steps);
+        ok += temp(nurse, admissionId, p3, shiftOf(p3), 37.9, 90, 19, 120, 78, 96, steps);
+        ok += temp(nurse, admissionId, p4, shiftOf(p4), 38.1, 96, 21, 124, 80, 96, steps);
+        ok += temp(nurse, admissionId, p5, shiftOf(p5), 37.3, 84, 18, 116, 74, 98, steps);
+
+        // 护理记录单：正文必填，写的是护士真实会记的东西（宣教、巡视、输液观察、交接班）
+        LocalDateTime n1 = admitAt.plusHours(2);
+        LocalDateTime n2 = admitAt.plusHours(15);
+        LocalDateTime n3 = admitAt.plusHours(26);
+        ok += note(nurse, admissionId, n1, shiftOf(n1),
+                "入院介绍：病房环境、探视与陪护制度、呼叫器使用；跌倒/压疮防范宣教，患者及家属表示知晓。"
+                        + "协助更换病员服，测身高体重，建立静脉通路（右手背，留置针 22G），输液通畅。", steps);
+        ok += note(nurse, admissionId, n2, shiftOf(n2),
+                "小夜班交接：患者体温 37.9℃，诉轻度乏力，无胸闷气促；输液已结束，穿刺点无红肿渗液。"
+                        + "夜间巡视 q2h，协助翻身，骶尾部皮肤完整。", steps);
+        ok += note(nurse, admissionId, n3, shiftOf(n3),
+                "大夜班：夜间体温峰值 38.1℃，予温水擦浴后复测 37.5℃；饮水量约 800ml，尿量 900ml。"
+                        + "晨间采血（血常规）已完成，标本已送检；床单元整洁，患者睡眠可。", steps);
+        return ok;
+    }
+
+    private int temp(RoleSession nurse, long admissionId, LocalDateTime at, int shift,
+                     double temp, int pulse, int resp, int sbp, int dbp, int spo2,
+                     List<Map<String, Object>> steps) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", admissionId);
+        body.put("nursingType", 1);
+        body.put("measureTime", at.format(ISO));
+        body.put("shift", shift);
+        body.put("temperature", BigDecimal.valueOf(temp));
+        body.put("pulse", pulse);
+        body.put("respiration", resp);
+        body.put("systolicPressure", sbp);
+        body.put("diastolicPressure", dbp);
+        body.put("spo2", spo2);
+        body.put("remark", "仿真：三测单");
+        CallResult r = http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
+        steps.add(step("三测单 " + at.format(TS) + "（" + temp + "℃ " + sbp + "/" + dbp + "）",
+                "POST /patient/inpatient/nursing/save", r));
+        return r.bizCode() == 200 ? 1 : 0;
+    }
+
+    private int note(RoleSession nurse, long admissionId, LocalDateTime at, int shift,
+                     String content, List<Map<String, Object>> steps) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", admissionId);
+        body.put("nursingType", 2);
+        body.put("measureTime", at.format(ISO));
+        body.put("shift", shift);
+        body.put("nursingContent", content);
+        body.put("remark", "仿真：护理记录单");
+        CallResult r = http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
+        steps.add(step("护理记录单 " + at.format(TS) + "（" + shiftName(shift) + "）",
+                "POST /patient/inpatient/nursing/save", r));
+        return r.bizCode() == 200 ? 1 : 0;
+    }
+
+    /** 护士执行：先把当天待执行队列拉出来，再按「已执行」登记，计费随执行一起落账。 */
+    private int execOrders(RoleSession nurse, long admissionId, LocalDateTime now,
+                           List<Map<String, Object>> steps) {
+        CallResult pending = http.get("/patient/inpatient/order/execPendingList?admissionId=" + admissionId
+                + "&pageNum=1&pageSize=50", nurse.token());
+        Map<String, Object> lst = step("读取护士待执行队列", "GET /patient/inpatient/order/execPendingList", pending);
+        List<Long> execIds = new ArrayList<>();
+        if (pending.bizCode() == 200) {
+            for (JsonNode n : pending.data().path("records")) {
+                long id = parseLong(n.path("id").asText("0"));
+                if (id > 0) {
+                    execIds.add(id);
+                }
+            }
+        }
+        lst.put("pendingCount", execIds.size());
+        steps.add(lst);
+        if (execIds.isEmpty()) {
+            return 0;
+        }
+
+        ObjectNode body = http.mapper().createObjectNode();
+        ArrayNode arr = body.putArray("execIds");
+        execIds.forEach(arr::add);
+        body.put("execStatus", 2);
+        body.put("execTime", now.minusMinutes(10).format(ISO));
+        body.put("execNote", "仿真：护士按计划执行");
+        CallResult r = http.post("/patient/inpatient/order/exec/complete", nurse.token(), body.toString());
+        Map<String, Object> st = step("护士执行医嘱并计费（" + execIds.size() + " 条）",
+                "POST /patient/inpatient/order/exec/complete", r);
+        st.put("execCount", r.bizCode() == 200 ? r.data().asInt(0) : 0);
+        steps.add(st);
+        return r.bizCode() == 200 ? r.data().asInt(0) : 0;
+    }
+
+    private Map<String, Object> billOf(RoleSession cashier, long admissionId,
+                                       LocalDate begin, LocalDate end,
+                                       List<Map<String, Object>> steps) {
+        CallResult r = http.get("/charge/inpatient/account/dailyBill?admissionId=" + admissionId
+                + "&beginDate=" + begin.format(DATE) + "&endDate=" + end.format(DATE), cashier.token());
+        Map<String, Object> st = step("核对住院日清单（账随执行长出来）",
+                "GET /charge/inpatient/account/dailyBill", r);
+        Map<String, Object> bill = new LinkedHashMap<>();
+        if (r.bizCode() == 200) {
+            bill.put("totalAmount", r.data().path("totalAmount").decimalValue());
+            bill.put("itemCount", r.data().path("itemCount").asInt(0));
+            st.put("totalAmount", bill.get("totalAmount"));
+            st.put("itemCount", bill.get("itemCount"));
+        }
+        steps.add(st);
+        return bill;
+    }
+
+    private boolean settleAndDischarge(RoleSession cashier, RoleSession registrar, RoleSession doctor,
+                                       long admissionId, long wardId, long bedId, LocalDateTime now,
+                                       List<Map<String, Object>> steps) {
+        ObjectNode settle = http.mapper().createObjectNode();
+        settle.put("admissionId", admissionId);
+        settle.put("settleMode", 1);
+        settle.put("remark", "仿真：出院前一次性结清");
+        CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
+        Map<String, Object> sst = step("住院结算（出院前结清）",
+                "POST /charge/inpatient/account/settlement/settle", s);
+        steps.add(sst);
+
+        ObjectNode dis = http.mapper().createObjectNode();
+        dis.put("admissionId", admissionId);
+        dis.put("dischargeTime", now.minusMinutes(5).format(TS));
+        dis.put("dischargeDoctorId", doctor.employeeId());
+        dis.put("dischargeWay", 1);
+        dis.put("deathFlag", 0);
+        dis.put("dischargeDiagnosis", "社区获得性肺炎（好转）");
+        dis.put("dischargeSummary", "住院期间抗感染、补液治疗，体温恢复正常，复查血常规好转，准予出院。");
+        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        Map<String, Object> dst = step("办理出院（释放床位）", "POST /patient/inpatient/discharge", d);
+        dst.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
+        steps.add(dst);
+        return d.bizCode() == 200;
+    }
+
+    // ── 量表 ───────────────────────────────────────────────
+
+    private ArrayNode bradenItems(int sensory, int moisture, int activity, int mobility,
+                                  int nutrition, int friction) {
+        ArrayNode a = http.mapper().createArrayNode();
+        a.add(scoreItem("sensory", "感知能力", sensory));
+        a.add(scoreItem("moisture", "潮湿程度", moisture));
+        a.add(scoreItem("activity", "活动能力", activity));
+        a.add(scoreItem("mobility", "移动能力", mobility));
+        a.add(scoreItem("nutrition", "营养摄取", nutrition));
+        a.add(scoreItem("friction", "摩擦力/剪切力", friction));
+        return a;
+    }
+
+    private ArrayNode morseItems(int history, int secondary, int aid, int gait, int mental, int iv) {
+        ArrayNode a = http.mapper().createArrayNode();
+        a.add(scoreItem("fallHistory", "近三个月跌倒史", history));
+        a.add(scoreItem("secondary", "多诊断", secondary));
+        a.add(scoreItem("walkAid", "使用行走辅助用具", aid));
+        a.add(scoreItem("gait", "步态", gait));
+        a.add(scoreItem("mental", "认知状态", mental));
+        a.add(scoreItem("iv", "静脉输液/留置管路", iv));
+        return a;
+    }
+
+    private ArrayNode nrsItems(int score) {
+        ArrayNode a = http.mapper().createArrayNode();
+        a.add(scoreItem("nrs", "疼痛数字评分（0~10）", score));
+        ObjectNode site = http.mapper().createObjectNode();
+        site.put("key", "site");
+        site.put("label", "疼痛部位");
+        site.put("value", "右下胸");
+        a.add(site);
+        return a;
+    }
+
+    private ArrayNode capriniItems(int age, int surgery, int bedrest, int copd, int central) {
+        ArrayNode a = http.mapper().createArrayNode();
+        a.add(scoreItem("age", "年龄 41~60 岁", age));
+        a.add(scoreItem("surgery", "计划小手术", surgery));
+        a.add(scoreItem("bedrest", "卧床 >72 小时", bedrest));
+        a.add(scoreItem("copd", "慢性阻塞性肺疾病", copd));
+        a.add(scoreItem("central", "中心静脉通路", central));
+        return a;
+    }
+
+    private ArrayNode tubeItems(int score) {
+        ArrayNode a = http.mapper().createArrayNode();
+        a.add(scoreItem("peripheralIv", "外周静脉留置针", score));
+        ObjectNode list = http.mapper().createObjectNode();
+        list.put("key", "tubes");
+        list.put("label", "留置管路清单");
+        list.put("value", "右手背外周静脉留置针 22G");
+        a.add(list);
+        return a;
+    }
+
+    private ObjectNode scoreItem(String key, String label, int score) {
+        ObjectNode n = http.mapper().createObjectNode();
+        n.put("key", key);
+        n.put("label", label);
+        n.put("value", score + " 分");
+        n.put("score", score);
+        return n;
+    }
+
+    private ObjectNode item(int orderClass, String code, String name, String unit,
+                            int quantity, String price, String frequency, String route) {
+        ObjectNode n = http.mapper().createObjectNode();
+        n.put("orderClass", orderClass);
+        n.put("itemCode", code);
+        n.put("itemName", name);
+        n.put("unit", unit);
+        n.put("quantity", quantity);
+        n.put("price", new BigDecimal(price));
+        n.put("frequency", frequency);
+        n.put("route", route);
+        return n;
+    }
+
+    // ── 脚手架 ─────────────────────────────────────────────
+
+    private static final class PersonaCard {
+        String name = "";
+        long patientId;
+        String patientNo = "";
+    }
+
+    private JsonNode wardWithFreeBed(RoleSession doctor, long preferDeptId) {
+        CallResult r = http.get("/patient/inpatient/ward/list", doctor.token());
+        if (r.bizCode() != 200 || !r.data().isArray()) {
+            return null;
+        }
+        JsonNode fallback = null;
+        for (JsonNode w : r.data()) {
+            if (w.path("freeBeds").asInt(0) <= 0) {
+                continue;
+            }
+            if (preferDeptId > 0 && w.path("deptId").asLong() == preferDeptId) {
+                return w;
+            }
+            if (fallback == null) {
+                fallback = w;
+            }
+        }
+        return fallback;
+    }
+
+    private JsonNode freeBedIn(RoleSession doctor, long wardId) {
+        CallResult beds = http.get("/patient/inpatient/bed/list?wardId=" + wardId
+                + "&bedStatus=" + BED_FREE, doctor.token());
+        if (beds.bizCode() != 200) {
+            return null;
+        }
+        for (JsonNode b : beds.data()) {
+            if (b.path("bedStatus").asInt(0) == BED_FREE) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private boolean isBedFree(RoleSession doctor, long wardId, long bedId) {
+        CallResult r = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE,
+                doctor.token());
+        if (r.bizCode() != 200) {
+            return false;
+        }
+        for (JsonNode b : r.data()) {
+            if (b.path("bedId").asLong() == bedId) {
+                return b.path("bedStatus").asInt(0) == BED_FREE;
+            }
+        }
+        return false;
+    }
+
+    private List<Long> pendingVerifyOrderIds(RoleSession nurse, long admissionId) {
+        List<Long> ids = new ArrayList<>();
+        CallResult r = http.get("/patient/inpatient/order/listPage?admissionId=" + admissionId
+                + "&pendingVerifyOnly=1&pageNum=1&pageSize=50", nurse.token());
+        if (r.bizCode() != 200) {
+            return ids;
+        }
+        for (JsonNode n : r.data().path("records")) {
+            long id = parseLong(n.path("id").asText("0"));
+            if (id > 0) {
+                ids.add(id);
+            }
+        }
+        return ids;
+    }
+
+    private Map<String, Object> step(String name, String api, CallResult r) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("step", name);
+        m.put("api", api);
+        m.put("status", r.bizCode() == 200 ? "OK" : "FAIL");
+        fill(m, r);
+        return m;
+    }
+
+    private void fill(Map<String, Object> m, CallResult r) {
+        m.put("code", r.bizCode());
+        m.put("httpStatus", r.httpStatus());
+        m.put("costMs", r.elapsedMs());
+        if (r.bizCode() != 200) {
+            m.put("message", r.message());
+        }
+    }
+
+    private static String shiftName(int shift) {
+        return switch (shift) {
+            case 1 -> "白班";
+            case 2 -> "小夜班";
+            case 3 -> "大夜班";
+            default -> "未知";
+        };
+    }
+
+    /** 8:00~16:00 白班、16:00~24:00 小夜、0:00~8:00 大夜：护理文书上的班次跟测量时刻一致。 */
+    private static int shiftOf(LocalDateTime at) {
+        int hour = at.getHour();
+        if (hour >= 8 && hour < 16) {
+            return 1;
+        }
+        return hour >= 16 ? 2 : 3;
+    }
+
+    private static long parseLong(String v) {
+        try {
+            return Long.parseLong(v);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+}

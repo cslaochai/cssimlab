@@ -30,6 +30,13 @@ public class DevicePlatformProperties {
      */
     private boolean singleInstance = true;
 
+    /**
+     * 离线兜底造数开关，默认关闭。
+     * 设备清单以 HIS 台账为准：台账取不到就一台设备都不上，等台账恢复后由绑定巡检自动补上线。
+     * 只有明确要脱离 HIS 单独演示设备层时才打开——打开后造出来的设备 HIS 台账里可能并不存在。
+     */
+    private boolean fallbackDevices = false;
+
     private int coldchainCount = 6;
     private int infusionCount = 10;
     private int assetCount = 12;
@@ -183,6 +190,14 @@ public class DevicePlatformProperties {
 
     public void setSingleInstance(boolean singleInstance) {
         this.singleInstance = singleInstance;
+    }
+
+    public boolean isFallbackDevices() {
+        return fallbackDevices;
+    }
+
+    public void setFallbackDevices(boolean fallbackDevices) {
+        this.fallbackDevices = fallbackDevices;
     }
 
     public void setRole(String role) {

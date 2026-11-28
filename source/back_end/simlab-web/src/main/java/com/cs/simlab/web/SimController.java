@@ -25,13 +25,16 @@ public class SimController {
     private final BizSimulationEngine engine;
     private final JourneyService journey;
     private final InfusionService infusion;
+    private final RobotDispatchDemandService robotDispatch;
     private final BizSimProperties props;
 
     public SimController(BizSimulationEngine engine, JourneyService journey,
-                         InfusionService infusion, BizSimProperties props) {
+                         InfusionService infusion, RobotDispatchDemandService robotDispatch,
+                         BizSimProperties props) {
         this.engine = engine;
         this.journey = journey;
         this.infusion = infusion;
+        this.robotDispatch = robotDispatch;
         this.props = props;
     }
 
@@ -154,6 +157,24 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.inpatientEdge());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 住院一日：建档入院 → 医生开医嘱 → 护士校对 → 护理评估五类量表 →
+     * 三测单/护理记录单（白班/小夜/大夜）→ 医嘱执行计费 → 结算出院。
+     * count = 同日入院患者数（1~10，默认 1）；返回逐步明细与自检缺口，可直接对照护士站页面看数据。
+     */
+    @PostMapping("/journey/inpatient/day")
+    public Map<String, Object> journeyInpatientDay(@RequestParam(defaultValue = "1") int count) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.inpatientDay(count));
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());
@@ -361,6 +382,38 @@ public class SimController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("code", 200);
         out.put("data", infusion.roomSnapshot());
+        return out;
+    }
+
+    /** 机器人需求发生器常驻：按节奏向 HIS 建配送单，HIS 自动派车；minutes>0 到点停止补单。 */
+    @PostMapping("/robotDispatch/start")
+    public Map<String, Object> robotDispatchStart(@RequestParam(required = false, defaultValue = "0") Integer minutes) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("message", "已启动");
+            out.put("data", robotDispatch.start(minutes == null ? 0 : minutes));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    @PostMapping("/robotDispatch/stop")
+    public Map<String, Object> robotDispatchStop() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("message", "已停止补单（已下行的任务继续走完）");
+        out.put("data", robotDispatch.stop());
+        return out;
+    }
+
+    @GetMapping("/robotDispatch/status")
+    public Map<String, Object> robotDispatchStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", robotDispatch.status());
         return out;
     }
 

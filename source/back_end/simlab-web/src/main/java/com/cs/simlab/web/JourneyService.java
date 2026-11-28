@@ -348,6 +348,60 @@ public class JourneyService {
         return collect(inpatient.runAll());
     }
 
+    /**
+     * 住院一日：一位患者从入院到出院，按护士班次把在院期间的事做一遍——
+     * 医生开医嘱、护士校对、护理评估（Braden/Morse/NRS/Caprini/管路）、
+     * 三测单与护理记录单、医嘱执行计费、结算出院。
+     *
+     * <p>count 是同日入院患者数（默认 1）：一个病区一天来几个新病人就是这个场景的常态，
+     * 每位患者走同一套链路、各自出院释放床位，串行跑避免抢同一张床。
+     */
+    public synchronized Map<String, Object> inpatientDay(int count) {
+        init();
+        int n = Math.max(1, Math.min(count, 10));
+        com.cs.simlab.biz.config.BizSimProperties.Journey cfg = props.getJourney();
+        com.cs.simlab.biz.journey.CaApprover caApprover = cfg.isCaAutoApprove()
+                ? new com.cs.simlab.biz.journey.CaApprover(cfg.getCaBaseUrl(),
+                        cfg.getCaApprovers(), cfg.getCaOperator(), cfg.getCaIssueIntervalMs())
+                : null;
+        com.cs.simlab.biz.journey.CertSeeder seeder =
+                new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin(), caApprover);
+        com.cs.simlab.biz.journey.InpatientDayScenarios day =
+                new com.cs.simlab.biz.journey.InpatientDayScenarios(http, pool, seeder, cfg.getSignPin());
+
+        java.util.List<Map<String, Object>> runs = new ArrayList<>();
+        int ok = 0;
+        int assess = 0;
+        int records = 0;
+        int execs = 0;
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> one = day.run();
+            runs.add(one);
+            if (Boolean.TRUE.equals(one.get("success"))) {
+                ok++;
+            }
+            assess += intOf(one.get("assessmentCount"));
+            records += intOf(one.get("nursingRecordCount"));
+            execs += intOf(one.get("execCount"));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("count", n);
+        out.put("successCount", ok);
+        out.put("totalAssessment", assess);
+        out.put("totalNursingRecord", records);
+        out.put("totalExec", execs);
+        out.put("runs", runs);
+        // 单例跑时保持原来的扁平结构，调用方不用区分两套字段
+        if (n == 1) {
+            out.putAll(runs.get(0));
+        }
+        return out;
+    }
+
+    private static int intOf(Object v) {
+        return v instanceof Number num ? num.intValue() : 0;
+    }
+
     /** 可走的闭环清单：id、名称、行业口径出处、节点数。 */
     public synchronized Map<String, Object> loops() {
         init();
@@ -420,6 +474,11 @@ public class JourneyService {
             throw new IllegalStateException("链路仿真已在运行，先停止");
         }
         init();
+        // 上次 init 时 HIS 正好在重启，岗位池是空的：这次重建，否则号源池永远 0
+        // （表现就是「门诊怎么点都不开工」，其实是 HIS 还没起来，造数端一直在重试）
+        if (pool == null || pool.snapshot().isEmpty()) {
+            init(true);
+        }
         if (master.slotCount() == 0) {
             throw new IllegalStateException("当天没有可用号源，补号失败：检查 journey.dept-id/doctor-id/room-id");
         }

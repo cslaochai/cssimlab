@@ -59,7 +59,7 @@ java -jar simlab-web/target/simlab-web-1.1.0.jar
 
 ### 设备类型
 
-设备清单以 HIS 台账为准：启动时调 `POST /iot/device/selectList` 拉取 `biz_iot_device` 启用档案，按真实编号/类型/名称/位置建运行时，台账新增设备由绑定巡检每 10 秒对账补上线。台账拉取失败（HIS 不在线）才退回 `application.yml` 的 `cs-platform` 默认数量兜底；yml 的 `count` 只决定兜底规模，采样周期两类来源共用。当前 dev 台账 61 台。
+设备清单只认 HIS 台账：启动时调 `POST /iot/device/selectList` 拉取 `biz_iot_device` 启用档案，按真实编号/类型/名称/位置建运行时；绑定巡检每 10 秒双向对账——台账新增设备补上线，台账停用/删除的设备下线停报。**台账拉取失败时默认一台设备都不造**（HIS 里没有的设备，仿真也不给它出数）；只有脱离 HIS 单独排练设备层时才把 `cs-platform.fallback-devices` 打开走 yml 兜底规模。当前 dev 台账 61 台。
 
 | deviceType | 设备 | 默认数量 | 周期 | 上报指标 | 主要告警 |
 |---|---|---|---|---|---|
@@ -288,6 +288,34 @@ curl -X POST 'http://localhost:18082/api/sim/infusion/stop'
 「开方库存不足」。`EdgeScenarios.ensurePharmacyStock()` 在每个用例包开跑前自愈一次：
 药房可用 < 10 就从药库调拨，药库也不足就补一笔采购入库。这是环境自愈，不是业务逻辑。
 
+### 住院一日
+
+住院边角用例只证明「闸门没坏」，不证明「在院期间会发生什么」。`InpatientDayScenarios` 补这一段：
+一个患者建档入院，按护士真实班次把一天走完，最后结算出院、释放床位，可反复跑。
+
+```
+POST /api/sim/journey/inpatient/day
+```
+
+业务时间轴（全部压在过去 30 小时，接口即时完成）：
+
+| 业务时点 | 动作 |
+|---|---|
+| D0 09:10 | 建档 + 入院分床（`ipd:inpatient:edit` 只授护士/护士长，住院医生没有） |
+| D0 09:30 / 09:40 | 医生开长期医嘱（护理/饮食/吸氧）+ 临时医嘱（血常规/CT/心电图/输液），各一次软签 |
+| D0 09:50 | 护士批量校对（未校对不能执行，校对即签） |
+| D0 10:00 | 入院护理评估五类：Braden / Morse / NRS / Caprini / 管路滑脱 |
+| D0 10:20 起 | 三测 5 个时点（白班/小夜/大夜）+ 护理记录单 3 条 |
+| D0 12:00 | 护士执行 7 条待执行医嘱 → 计费 |
+| D1 08:00 | Braden 高危复评（11 分 → 13 分，风险变化可见） |
+| D1 10:00 | 结算 → 出院 → 床位释放 |
+
+实测（dev 库，连跑两次）：评估 6 张、文书 8 条、执行 7 条、日清单 527.00 元、床位 08 两次复用。
+527 = 长期（40+12+25）+ 临时（25+350+30+45），账与医嘱明细能对上。
+护理评估与护理文书不需要电子签名，医生/护士证书不可用时医嘱段记 SKIP，护理段照常造。
+
+设计、时点口径与已知边界见 [`docs/住院一日仿真.md`](docs/住院一日仿真.md)。
+
 ## 接口
 
 | 方法 | 路径 | 用途 |
@@ -296,6 +324,7 @@ curl -X POST 'http://localhost:18082/api/sim/infusion/stop'
 | `POST` | `/api/sim/start` | 启动通用造数（`mode`、`tps`、`concurrency`、`minutes`） |
 | `POST` | `/api/sim/stop` | 停止通用造数 |
 | `POST` | `/api/sim/journey/once` | 跑一次门诊全链路，返回每一站结果 |
+| `POST` | `/api/sim/journey/inpatient/day` | 跑一次住院一日：入院→医嘱→校对→护理评估/文书→执行计费→结算出院（`count=1~10`） |
 | `POST` | `/api/sim/journey/start` / `stop` | 门诊链路常驻起停 |
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
 | `POST` | `/api/sim/infusion/once` | 跑一位门诊输液患者（`skinTest`、`durationMinutes`、`treatment`） |
@@ -316,6 +345,7 @@ curl -X POST 'http://localhost:18082/api/sim/infusion/stop'
 ## 文档
 
 - [`docs/门诊全链路仿真规划.md`](docs/门诊全链路仿真规划.md)：就诊动线各站点的接口、字段与前置条件
+- [`docs/住院一日仿真.md`](docs/住院一日仿真.md)：护理评估的触发时点、医嘱/执行/计费链路与实测数据
 - [`docs/HIS全场景覆盖矩阵.md`](docs/HIS全场景覆盖矩阵.md)：按模块归并的 HIS 业务场景与自动化覆盖情况
 - [`docs/设备供配电方式.md`](docs/设备供配电方式.md)：哪些设备是插电款、哪些是电池款，断电/低电时的真实行为
 

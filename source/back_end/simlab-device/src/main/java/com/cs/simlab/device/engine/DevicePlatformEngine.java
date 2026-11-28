@@ -24,9 +24,12 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -65,6 +68,8 @@ public class DevicePlatformEngine {
     private final DevicePlatformProperties props;
     private final ObjectProvider<DeviceRosterProvider> rosterProvider;
     private final List<DeviceRuntime> devices = new CopyOnWriteArrayList<>();
+    /** 由 HIS 台账建起来的设备编号；反向对账只对这些负责，兜底造出来的设备不在此列。 */
+    private final Set<String> rosterManaged = ConcurrentHashMap.newKeySet();
     private final AtomicLong startedAt = new AtomicLong();
 
     private ScheduledExecutorService scheduler;
@@ -101,11 +106,20 @@ public class DevicePlatformEngine {
         try {
             List<DeviceRosterEntry> roster = loadRosterSafely();
             if (roster.isEmpty()) {
-                createColdChain();
-                createInfusion();
-                createAsset();
-                createExtra();
-                log.info("未取到 HIS 设备台账，按本地默认规模造数：{} 台", devices.size());
+                if (props.isFallbackDevices()) {
+                    createColdChain();
+                    createInfusion();
+                    createAsset();
+                    createExtra();
+                    // 兜底设备也纳入台账受管：HIS 台账一旦恢复，就以台账为准换掉这里多造出来的
+                    for (DeviceRuntime d : devices) {
+                        rosterManaged.add(d.getId());
+                    }
+                    log.warn("HIS 设备台账不可用，按本地默认规模兜底造数（fallback-devices=true）：{} 台。"
+                            + "这批设备 HIS 台账里可能并不存在，只用于脱离 HIS 的设备层排练", devices.size());
+                } else {
+                    log.error("HIS 设备台账不可用，本次不生成任何设备数据；台账恢复后由绑定巡检每 10 秒自动补上线");
+                }
             } else {
                 createFromRoster(roster);
                 log.info("设备清单来自 HIS 台账：{} 台", devices.size());
@@ -224,6 +238,7 @@ public class DevicePlatformEngine {
             DeviceRuntime d = buildRuntime(e);
             if (d != null) {
                 devices.add(d);
+                rosterManaged.add(e.deviceNo());
             }
         }
     }
@@ -270,8 +285,12 @@ public class DevicePlatformEngine {
     }
 
     /**
-     * 周期对账台账：HIS 里新增的设备补建运行时并上线；台账里已移除的设备不在这里强退
-     * （输液泵下机仍由绑定关系监听收口，固定安装设备随 HIS 停用再处理）。
+     * 周期对账台账，双向 diff：
+     * <ul>
+     *   <li>HIS 里新增的设备补建运行时并上线；</li>
+     *   <li>台账里已经没有的（停用/报废/删除）的下线停报——设备不在 HIS 了，就不该再有数据。</li>
+     * </ul>
+     * 台账本轮取不到（HIS 不可达）时整轮跳过，不拿"空清单"把在跑的设备全下掉。
      *
      * @return 本次新上线的设备编号
      */
@@ -280,9 +299,18 @@ public class DevicePlatformEngine {
             return List.of();
         }
         List<DeviceRosterEntry> roster = loadRosterSafely();
+        if (roster.isEmpty()) {
+            log.warn("本轮设备台账为空（HIS 不可达或清单暂空），跳过对账，不动现有设备");
+            return List.of();
+        }
         List<String> adopted = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (DeviceRosterEntry e : roster) {
-            if (e.deviceNo() == null || e.deviceNo().isBlank() || has(e.deviceNo())) {
+            if (e.deviceNo() == null || e.deviceNo().isBlank()) {
+                continue;
+            }
+            seen.add(e.deviceNo());
+            if (has(e.deviceNo())) {
                 continue;
             }
             try {
@@ -291,6 +319,7 @@ public class DevicePlatformEngine {
                     continue;
                 }
                 devices.add(d);
+                rosterManaged.add(e.deviceNo());
                 scheduler.execute(() -> {
                     try {
                         d.connect();
@@ -308,7 +337,29 @@ public class DevicePlatformEngine {
         if (!adopted.isEmpty()) {
             log.info("台账新增设备已上线：{}", adopted);
         }
+        retireMissing(seen);
         return adopted;
+    }
+
+    /** 台账里已不存在的设备：停上报、断开、移出台账受管清单；编号若日后重新登记会对账补回。 */
+    private void retireMissing(Set<String> ledgerNow) {
+        List<String> retired = new ArrayList<>();
+        for (String no : new ArrayList<>(rosterManaged)) {
+            if (ledgerNow.contains(no)) {
+                continue;
+            }
+            DeviceRuntime d = find(no);
+            rosterManaged.remove(no);
+            if (d == null) {
+                continue;
+            }
+            d.retire("HIS 台账已停用或删除");
+            devices.remove(d);
+            retired.add(no);
+        }
+        if (!retired.isEmpty()) {
+            log.info("台账已移除设备，已下线停报：{}", retired);
+        }
     }
 
     private static String orElse(String value, String fallback) {

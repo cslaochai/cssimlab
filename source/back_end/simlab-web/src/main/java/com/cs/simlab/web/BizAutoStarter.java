@@ -32,20 +32,28 @@ public class BizAutoStarter implements ApplicationRunner {
     private final BizSimProperties props;
     private final JourneyService journey;
     private final InfusionService infusion;
+    private final RobotDispatchDemandService robotDispatch;
     private ScheduledExecutorService retry;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
-                          InfusionService infusion) {
+                          InfusionService infusion, RobotDispatchDemandService robotDispatch) {
         this.engine = engine;
         this.props = props;
         this.journey = journey;
         this.infusion = infusion;
+        this.robotDispatch = robotDispatch;
     }
 
     @Override
     public void run(ApplicationArguments args) {
-        if (!props.isAutoStart()) {
-            log.info("cs-sim.auto-start=false，业务仿真等看板手动启动");
+        // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
+        // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
+        boolean anyAuto = props.isAutoStart()
+                || props.getJourney().isAutoStart()
+                || props.getInfusion().isAutoStart()
+                || props.getRobotDispatch().isAutoStart();
+        if (!anyAuto) {
+            log.info("三个自动开关都关着，业务仿真等看板手动启动");
             return;
         }
         SimProfile profile = new SimProfile(props.getAutoMode(), props.getDefaultTps(),
@@ -62,7 +70,7 @@ public class BizAutoStarter implements ApplicationRunner {
      */
     private void attempt(SimProfile profile) {
         boolean allOk = true;
-        if (!engine.isRunning()) {
+        if (props.isAutoStart() && !engine.isRunning()) {
             try {
                 engine.start(profile);
                 log.info("业务仿真已自动启动：mode={} tps={} minutes={}", profile.mode(), profile.tps(), profile.minutes());
@@ -87,6 +95,15 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 allOk = false;
                 log.warn("门诊输液自动启动未成功：{}，60 秒后重试", e.getMessage());
+            }
+        }
+        if (props.getRobotDispatch().isAutoStart() && !robotDispatch.status().get("running").equals(true)) {
+            try {
+                robotDispatch.start(0);
+                log.info("机器人需求发生器已自动启动");
+            } catch (Exception e) {
+                allOk = false;
+                log.warn("机器人需求发生器自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、口令是否配置）", e.getMessage());
             }
         }
         if (allOk) {

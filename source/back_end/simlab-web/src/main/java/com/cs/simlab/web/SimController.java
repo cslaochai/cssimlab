@@ -158,6 +158,34 @@ public class SimController {
         return out;
     }
 
+    /** 财务结算域：住院预交金、记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
+    @PostMapping("/journey/settlement")
+    public Map<String, Object> journeySettlement() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.settlement());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** DRG/DIP：分组模拟、按病种付费结算、特例单议申诉。 */
+    @PostMapping("/journey/medpay")
+    public Map<String, Object> journeyMedpay() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.medpay());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 药事库存链：过期批次是否会被发出、调拨一单两行、供应商退货库位、盘点过账。 */
     @PostMapping("/journey/edge/pharmacy")
     public Map<String, Object> journeyPharmacyEdge() {

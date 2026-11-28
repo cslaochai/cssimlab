@@ -386,6 +386,26 @@ public class JourneyService {
         return collect(money.runAll());
     }
 
+    /** 财务结算域：住院预交金、记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
+    public synchronized Map<String, Object> settlement() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.SettlementScenarios settle =
+                new com.cs.simlab.biz.journey.SettlementScenarios(props, http, pool, base);
+        return collectPack("SETTLEMENT", "住院财务结算跑批", settle.runAll());
+    }
+
+    /** DRG/DIP：分组模拟、按病种付费结算、特例单议申诉。 */
+    public synchronized Map<String, Object> medpay() {
+        init();
+        com.cs.simlab.biz.journey.EdgeScenarios base =
+                new com.cs.simlab.biz.journey.EdgeScenarios(props, http, master, pool, runner);
+        com.cs.simlab.biz.journey.SettlementScenarios settle =
+                new com.cs.simlab.biz.journey.SettlementScenarios(props, http, pool, base);
+        return collectPack("MEDPAY", "DRG/DIP 结算跑批", settle.runDrg());
+    }
+
     /** 药事库存链：过期批次、发药账面自洽、调拨、供应商退货、盘点。 */
     public synchronized Map<String, Object> pharmacyEdge() {
         init();
@@ -534,6 +554,40 @@ public class JourneyService {
         m.put("total", results.size());
         m.put("failed", failed);
         m.put("cases", results);
+        return m;
+    }
+
+    /**
+     * 场景包跑批留痕：整包一条实例，每条用例一个环节。
+     * 财务/DRG 这类一次性跑批不走门诊链路，没有这一步的话观察台里根本看不到它们跑过。
+     */
+    private Map<String, Object> collectPack(String bizType, String title,
+                                            java.util.List<Map<String, Object>> results) {
+        Map<String, Object> m = collect(results);
+        if (persist == null) {
+            return m;
+        }
+        try {
+            int failed = (int) m.get("failed");
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    bizType, title, null, null, null, null, null, null,
+                    "跑批", null, bizType + ":" + System.currentTimeMillis(), null));
+            java.util.List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (Map<String, Object> r : results) {
+                boolean ok = Boolean.TRUE.equals(r.get("pass"));
+                long ms = r.get("costMs") instanceof Number n ? n.longValue() : 0L;
+                steps.add(new SimPersistService.StepRecord(
+                        String.valueOf(r.get("name")), null, null, null, null,
+                        ok, ms, String.valueOf(r.get("detail"))));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "跑批", failed == 0 ? null : failed + " 条未通过", null, null);
+            persist.bumpDaily(bizType, "total", 1, null);
+            persist.bumpDaily(bizType, failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] {} 跑批留痕失败: {}", bizType, e.getMessage());
+        }
         return m;
     }
 

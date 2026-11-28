@@ -27,6 +27,8 @@ export const BIZ_TYPE_LABEL = {
   INPATIENT: '住院',
   EMERGENCY: '急诊',
   OPERATION: '手术',
+  SETTLEMENT: '财务结算',
+  MEDPAY: 'DRG/医保结算',
 }
 
 // 留痕实例状态

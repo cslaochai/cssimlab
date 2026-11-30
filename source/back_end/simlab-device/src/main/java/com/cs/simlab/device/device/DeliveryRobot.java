@@ -253,17 +253,29 @@ public class DeliveryRobot extends DeviceRuntime {
             }
             case "CHARGING" -> {
                 battery = Math.min(100, battery + perTick(props.getRobotBatteryChargePerHour() / 60.0));
-                if (battery >= 95) {
+                // 双阈值：充到离桩线就走，不等充满。有单在等就立刻发车，没单就转 IDLE 待命，
+                // 把桩位让给还在补能的车——否则整队车会挂到 95% 才下来，调度这段时间一台都派不出去。
+                if (battery >= props.getRobotBatteryReleasePct()) {
                     long mins = chargeStartAt > 0 ? Math.max(1, (now - chargeStartAt) / 60_000) : 0;
-                    taskState = "IDLE";
+                    double at = battery;
                     chargeStartAt = 0;
-                    publishEvent("CHARGE_COMPLETE", String.format("充电完成，%.0f%%，充了 %d 分钟，可接单", battery, mins), 1);
+                    if (pendingOrder != null) {
+                        JsonNode order = pendingOrder;
+                        pendingOrder = null;
+                        publishEvent("CHARGE_RELEASE", String.format(
+                                "在桩接单：充到 %.0f%%（%d 分钟）直接发车", at, mins), 1);
+                        startExternalTask(order, now);
+                    } else {
+                        taskState = "IDLE";
+                        publishEvent("CHARGE_RELEASE", String.format(
+                                "已充到离桩线 %.0f%%（%d 分钟），离桩待命接单", at, mins), 1);
+                    }
                 }
             }
             default -> taskState = "IDLE";
         }
 
-        drain();
+        drain(now);
         publishTick();
     }
 
@@ -527,7 +539,7 @@ public class DeliveryRobot extends DeviceRuntime {
                 + props.getRobotBatteryLoadFactorPerKg() * loadKg;
     }
 
-    private void drain() {
+    private void drain(long now) {
         if ("CHARGING".equals(taskState)) {
             return;
         }
@@ -546,6 +558,8 @@ public class DeliveryRobot extends DeviceRuntime {
                         "任务单 %s 车上仍有 %d 箱 %.1fkg，已转交药房暂存后回桩", orderNo, boxesOnboard, loadKg), 2);
             }
             taskState = "CHARGING";
+            // 记下回桩时刻：CHARGE_RELEASE 的"充了 X 分钟"靠它算，漏了就永远是 0 分钟
+            chargeStartAt = now;
             loadKg = 0;
             boxesOnboard = 0;
             boxCount = 0;
@@ -682,8 +696,24 @@ public class DeliveryRobot extends DeviceRuntime {
                 if (order.isMissingNode() || order.isNull()) {
                     order = payload;
                 }
+                // 充电中不能一句"已接收"了事：电量没到离桩线就如实拒单并给 ETA，
+                // 否则 HIS 记成已派单、车还挂在桩上，单子会静默卡在"配送中"。
+                if ("CHARGING".equals(taskState)) {
+                    double release = props.getRobotBatteryReleasePct();
+                    if (battery < release) {
+                        long etaMin = Math.max(1, (long) Math.ceil((release - battery)
+                                / (props.getRobotBatteryChargePerHour() / 60.0)));
+                        publishAck(payload.path("requestId").asText(null), false, String.format(
+                                "充电中 %.0f%%，未到离桩线 %.0f%%，约 %d 分钟可接单", battery, release, etaMin));
+                        return;
+                    }
+                    // 已够电量：在桩直接接单，下一步 step() 会从 CHARGING 转去装车
+                    pendingOrder = order;
+                    publishAck(payload.path("requestId").asText(null), true, "在桩已到离桩线，任务已接收，立即发车");
+                    return;
+                }
                 pendingOrder = order;
-                boolean idle = "IDLE".equals(taskState) || "CHARGING".equals(taskState);
+                boolean idle = "IDLE".equals(taskState);
                 publishAck(payload.path("requestId").asText(null), idle,
                         idle ? "任务已接收，待发车" : "车辆忙碌中，任务排队等待");
             }

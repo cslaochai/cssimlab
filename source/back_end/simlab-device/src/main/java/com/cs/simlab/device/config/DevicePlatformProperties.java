@@ -78,6 +78,12 @@ public class DevicePlatformProperties {
     /** 机器人回桩充电速率（%/小时），75%/h 即 20%→95% 正好 1 小时充满。 */
     private double robotBatteryChargePerHour = 75.0;
 
+    /**
+     * 机器人离桩接单阈值（%）：充到此值即可离桩接单，不等充满。
+     * 与低电回桩线（20%）拉开 50 个点做滞回，防止「充到 25% 派出、跑两步又回桩」的抖动。
+     */
+    private double robotBatteryReleasePct = 70.0;
+
     /** 低电量告警阈值（%）：低于它上报 BATTERY_LOW，护理站开始走换泵流程。 */
     private double infusionLowBatteryPct = 20.0;
 
@@ -322,6 +328,14 @@ public class DevicePlatformProperties {
 
     public void setRobotBatteryChargePerHour(double robotBatteryChargePerHour) {
         this.robotBatteryChargePerHour = robotBatteryChargePerHour;
+    }
+
+    public double getRobotBatteryReleasePct() {
+        return robotBatteryReleasePct;
+    }
+
+    public void setRobotBatteryReleasePct(double robotBatteryReleasePct) {
+        this.robotBatteryReleasePct = robotBatteryReleasePct;
     }
 
     public double getInfusionLowBatteryPct() {

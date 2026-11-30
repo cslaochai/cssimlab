@@ -189,6 +189,21 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 
 ## 业务仿真
 
+### 与 HIS 的职责边界
+
+判据：真实医院里由某个岗位人员在 HIS 页面点出来的动作，仿真就模拟这次点击；动作背后的业务规则（校验、落账、闭环、联动）写在 HIS，仿真不替代、不绕过。
+
+| 落在 HIS（业务职责） | 落在 simlab（模拟人与调度） |
+|---|---|
+| 催办扫描、发站内信 | 按岗位登录切岗、拿本人 token |
+| 办理校验、必填门槛、质控否决项判定 | 决定何时处理（节奏、间隔、单轮预算、失败冷却） |
+| 病历/文书日志落账、签名锚点、病历正文入库 | 拉取待办，以本人身份调 HIS 既有办理接口 |
+| 待办状态闭环、挂号/队列/记账/归档收尾联动 | 补仿真文案（模拟医生书写）、仿真留痕与看板展示 |
+| 患者在院与否、医嘱/账单/文书状态（业务正本，回读只读接口） | 编排上下文：挂的哪张 admissionId/床位/人设/走到哪个阶段，落仿真留痕库 |
+| 出院门禁（已结算/重复出院拦截/死亡一致性）、结算记账、床位释放、病案回写、价格收费标准 | 出院触发节奏（时长/阶段间隔/单轮预算/失败冷却）、仿真医嘱与文书文案、单价造数口径 |
+
+纪律：仿真只调 HIS 既有 HTTP 接口，不直连 HIS 库、不改 HIS 表结构；需要"放宽校验"的动作只能走 HIS 既有入参（如 `forceSubmit` 对应前端「仍要结诊」确认），不在仿真侧另开口子。HIS 自身两条链路口径不一致的缺口（如某类单据办结后待办没闭环），补在 HIS 对应 service 收尾，不放到仿真里兜底。
+
 ### 剧本
 
 `simlab-biz/src/main/resources/scenarios/` 下 8 个 YAML，`method/path/body/save/requires/allowCodes/check` 七个字段即可加场景，不改代码。
@@ -228,6 +243,7 @@ clientId 前缀 `his-simlab`，避免与真机冲突。
 
 - **链路备药**（`JourneyRunner.ensureDrugStock`）：只认这张处方要用的一味药，可用低于 `stock-min` 就入库一批，保证链路不被「开方库存不足」卡住；
 - **水位巡检**（`PharmacyStockSweeper`，默认每 5 分钟）：把药房在架品种按品种扫一遍，可用量低于安全线（默认 20，可按品种覆盖）就从药库调拨——建单、确认发出、确认接收三步都走真实接口，两边库存与两行流水都是 HIS 自己的账，最后回读药房可用量核对。药库不够时给该品种药库已有批次加量（`stockInbound`）；药库压根没有这个品种的批次就记一笔「需走采购入库」，不替采购做主。一轮最多处置 5 个品种、同品种 30 分钟冷却，结果落留痕里的 `PHARMACY_STOCK` 实例，观察台直接看得到。
+- **超时催办办理**（`DraftOverdueSweeper`，默认每 5 分钟）：HIS 定时任务只发催办站内信（`emr-draft-overdue` / `inpat-draft-overdue`），草稿还挂在书写人名下。巡检用池内医生本人 token 拉各自收件箱的待办消息：门诊病历回读草稿、把空着的主诉/现病史/过敏史等必填项补上仿真文案后调 `/medicalRecord/recordSubmitDirect` 结诊，住院文书调 `/patient/inpatient/record/submit` 提交。病历日志、签名锚点由 HIS 自己落账，仿真不碰库、不改 HIS 代码；每轮回读单据状态核对，已办结的不会重复提交。办理痕迹落 `DRAFT_OVERDUE` 留痕实例，观察台按类型回看。一轮最多办 5 份、同一份失败冷却 30 分钟；池子里没有对应医生会话的待办不拿别人顶，记一笔跳过。
 
   两个已知的 HIS 侧坑：`/pharmacy/stockUpsert`（建新批次）稳定 500，`/pharmacy/drugTransfer/confirmIn`（确认接收）也稳定 500，两边报的是 `NoClassDefFoundError: com/his/common/enums/StockStatusEnum`——运行中的 HIS 进程拿的还是旧的 `his-core-common`，jar 里已经有这个类，重启 HIS 就好。接收失败时药库已经扣了账、单据停在「待接收」，留痕里会写明，别当成凭空少了货。
 
@@ -302,6 +318,10 @@ curl -X POST 'http://localhost:18082/api/sim/infusion/stop'
 住院边角用例只证明「闸门没坏」，不证明「在院期间会发生什么」。`InpatientDayScenarios` 补这一段：
 一个患者建档入院，按护士真实班次把一天走完，最后结算出院、释放床位，可反复跑。
 
+> 口径提醒：**D1 固定出院是演示口径，不是真实规则。** 真实出院要 HIS 出院评估已签且结论符合，
+> 住院天数由科室 LOS 驱动；「1 天」只属于日间手术/日间化疗这类分支。
+> 判定与门禁在 HIS、仿真只造数据的方案见 [`docs/住院仿真设计.md`](docs/住院仿真设计.md) §5.0。
+
 ```
 POST /api/sim/journey/inpatient/day
 ```
@@ -325,6 +345,20 @@ POST /api/sim/journey/inpatient/day
 
 设计、时点口径与已知边界见 [`docs/住院一日仿真.md`](docs/住院一日仿真.md)。
 
+### 住院在院状态机（跨轮次推进）
+
+`InpatientDayScenarios` 是一次性把一天压过去的演示链路；真实住院是跨班次、跨天陆续推进的。`InpatientWardService` + `InpatientWardActor` 把在院过程做成状态机，由 `InpatientWardWatch` 定时巡检：
+
+- **准入**：在途实例未超 `max-in-ward` 时按 `new-admit-per-round` 新收，建档占床后落一条 `INPATIENT` 留痕实例，`detailJson` 存 admissionId/床位/人设/阶段计数快照。
+- **对账**：每轮按 admissionId 回读 `/patient/inpatient/listPage`（在院/已出院两个口径）。HIS 已出院就把实例对账收尾，不重复办出院；连续多轮查不到按失联兜底收尾；回读失败本轮跳过，不单次判死。
+- **推进**：按实例当前阶段与 `min-stage-gap-minutes` 间隔，调对应岗位 token 执行下一个动作——开嘱 → 校对 → 入院评估 → 首班护理 → 执行计费 → 账单核对；满 `discharge-after-hours` 才结算出院，之前只补巡视三测/护理记录。阶段进度、快照回写实例，重启后按 admissionId 恢复在途状态。
+
+> 口径提醒：`discharge-after-hours` 只是「什么时候去点出院」的节奏，不是出院门禁。能不能出院由 HIS 出院接口校验（未结算拦截、重复出院拦截、死亡一致性、床位释放、病案回写都在 HIS）；被 HIS 拒了记失败冷却，不在仿真侧强行放行。仿真医嘱的单价是造数简化，真实价表口径以 HIS 为准。
+
+状态正本在 HIS：在不在院、医嘱/账单/文书状态都以回读为准，仿真库只存编排上下文，不记「在院名单」这种业务事实。启动恢复对短链路 30 分钟超时回收，住院是跨天长流程，单独给 72 小时阈值，避免重启后把仍在院的患者误判中断。
+
+配置在 `cs-sim.inpatient-ward`（默认 `enabled: false`，确认门诊/岗位就绪再开）；手动触发一轮走 `POST /api/sim/journey/inpatient/ward/sweep`，观察台只读展示在院患者与阶段，不放开嘱/出院按钮。
+
 ## 接口
 
 | 方法 | 路径 | 用途 |
@@ -334,6 +368,7 @@ POST /api/sim/journey/inpatient/day
 | `POST` | `/api/sim/stop` | 停止通用造数 |
 | `POST` | `/api/sim/journey/once` | 跑一次门诊全链路，返回每一站结果 |
 | `POST` | `/api/sim/journey/inpatient/day` | 跑一次住院一日：入院→医嘱→校对→护理评估/文书→执行计费→结算出院（`count=1~10`） |
+| `POST` | `/api/sim/journey/inpatient/ward/sweep` | 住院状态机手动跑一轮：准入新收 + 在途患者对账推进（定时巡检之外的手动触发） |
 | `POST` | `/api/sim/journey/start` / `stop` | 门诊链路常驻起停 |
 | `GET` | `/api/sim/journey/status` | 门诊链路运行状态 |
 | `POST` | `/api/sim/infusion/once` | 跑一位门诊输液患者（`skinTest`、`durationMinutes`、`treatment`） |

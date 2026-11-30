@@ -38,6 +38,7 @@ public final class RolePool {
             Map.entry("warehouse", "10047"),
             Map.entry("clinical", "10024"),
             Map.entry("itadmin", "10043"),
+            Map.entry("hr", "10045"),
             Map.entry("lab", "10022"),
             Map.entry("bloodbank", "10022"),
             Map.entry("medtech", "10017"),
@@ -216,6 +217,19 @@ public final class RolePool {
         return doctorByDept(deptId);
     }
 
+    /** 按员工工号找医生会话：办理名下草稿必须是经治医生本人，不能拿别的医生顶。 */
+    public RoleSession doctorByEmployeeId(long employeeId) {
+        if (employeeId <= 0) {
+            return null;
+        }
+        for (RoleSession s : doctors()) {
+            if (s.employeeId() == employeeId) {
+                return s;
+            }
+        }
+        return null;
+    }
+
     /** 本科室分诊护士；没有则返回 null（由调用方记「缺岗位」，不要拿别科的分诊护士顶）。 */
     public RoleSession triageFor(long deptId) {
         RoleSession s = triageByDept.get(deptId);
@@ -234,6 +248,11 @@ public final class RolePool {
     public RoleSession registrar() {
         RoleSession s = one("registrar");
         return s != null ? s : one("triage");
+    }
+
+    /** 所有医生会话（10013）：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */
+    public List<RoleSession> allDoctors() {
+        return doctors();
     }
 
     /** 所有医生会话：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */

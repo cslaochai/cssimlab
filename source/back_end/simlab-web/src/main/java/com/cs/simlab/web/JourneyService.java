@@ -5,7 +5,9 @@ import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.JourneyRunner;
 import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
+import com.cs.simlab.biz.journey.NurseRosterService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
+import com.cs.simlab.biz.journey.DraftOverdueSweeper;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.VisitSession;
@@ -76,6 +78,12 @@ public class JourneyService {
     private volatile List<LoopSpec> loops;
     /** 药房库存水位巡检器；首次巡检时按当时的岗位池建一次。 */
     private volatile PharmacyStockSweeper stockSweeper;
+    /** 超时催办办理器；首次巡检时按当时的岗位池建一次。 */
+    private volatile DraftOverdueSweeper draftSweeper;
+    /** 最近一轮催办办理汇总，看板只读展示。 */
+    private volatile Map<String, Object> lastDraftWatch = Map.of();
+    /** 护理排班仿真；首次触发时建一次，之后复用同一批已登录的排班账号。 */
+    private volatile NurseRosterService nurseRoster;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -196,8 +204,9 @@ public class JourneyService {
             long deptId = (Long) d[2];
             String deptName = (String) d[3];
             seeder.ensureIssued(pool.one("itadmin"), doctorId, doctorName, deptId, deptName);
-            // HIS 拒绝用系统初始口令签名，换成本人 PIN（已换过的按 PIN 错误识别，幂等）
-            seeder.ensurePin(pool.doctorNamed(deptId, doctorName), cfg.getSignPin(), pinCandidates());
+            // [封印 2026-11-29] 不再调用 /emr/signCert/changePin：PIN 已在库里统一为 246813，
+            // 仿真只负责建证书/提交 CA，换 PIN 由库侧一次性处理。恢复时连同 CertSeeder 的开关一起改。
+            // seeder.ensurePin(pool.doctorNamed(deptId, doctorName), cfg.getSignPin(), pinCandidates());
         }
         // 医技出报告要签：检验报告审核、检查报告审核都是「谁审谁签」，技师没有证书同样办不了
         ensureStaffCert(seeder, pool.one("lab"), "医学检验科");
@@ -214,10 +223,12 @@ public class JourneyService {
         }
         seeder.ensureIssued(pool.one("itadmin"), staff.employeeId(), staff.realName(),
                 staff.deptId(), deptName);
-        seeder.ensurePin(staff, props.getJourney().getSignPin(), pinCandidates());
+        // [封印 2026-11-29] 同上：技护岗位的证书也只建不换 PIN
+        // seeder.ensurePin(staff, props.getJourney().getSignPin(), pinCandidates());
     }
 
-    /** 换 PIN 时 HIS 认「本人当前 PIN」：先试系统初始口令，再试配置里的上一版。 */
+    /** 换 PIN 时 HIS 认「本人当前 PIN」：先试系统初始口令，再试配置里的上一版。
+     *  [封印 2026-11-29] 改 PIN 调用已停，本方法保留供恢复时使用。 */
     private java.util.List<String> pinCandidates() {
         java.util.List<String> out = new java.util.ArrayList<>();
         out.add("123456");
@@ -491,6 +502,22 @@ public class JourneyService {
 
     private static int intOf(Object v) {
         return v instanceof Number num ? num.intValue() : 0;
+    }
+
+    /**
+     * 员工离职全流程：建医生档案 → CA 签发证书 → 办理离职 → 停账号 / 吊销证书 / 医务科备案。
+     * 每一步都走真实接口，人事岗位用 10045（医务调配员，持 org:employee:add）。
+     */
+    public synchronized Map<String, Object> employeeLeave() {
+        init();
+        BizSimProperties.Journey cfg = props.getJourney();
+        com.cs.simlab.biz.journey.CaApprover caApprover = cfg.isCaAutoApprove()
+                ? new com.cs.simlab.biz.journey.CaApprover(cfg.getCaBaseUrl(),
+                        cfg.getCaApprovers(), cfg.getCaOperator(), cfg.getCaIssueIntervalMs())
+                : null;
+        com.cs.simlab.biz.journey.CertSeeder seeder =
+                new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin(), caApprover);
+        return new com.cs.simlab.biz.journey.HrLifecycleScenarios(props, http, pool, seeder).leaveFlow();
     }
 
     /** 可走的闭环清单：id、名称、行业口径出处、节点数。 */
@@ -1122,6 +1149,73 @@ public class JourneyService {
         }
     }
 
+    /**
+     * 超时催办办理：把池内医生名下草稿超时待办捞出来，由医生本人 token 真实调 HIS 结诊/提交。
+     *
+     * <p>与库存巡检同一节奏：异常吞掉记 warn，巡检挂了不连累门诊链路；办理凭证（病历日志、签名）
+     * 都在 HIS 侧，这里只落仿真留痕，不改 HIS 任何代码。
+     */
+    public Map<String, Object> sweepDraftOverdue() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        DraftOverdueSweeper sweeper = this.draftSweeper;
+        if (sweeper == null) {
+            sweeper = new DraftOverdueSweeper(props, http, current);
+            this.draftSweeper = sweeper;
+        }
+        try {
+            DraftOverdueSweeper.Report report = sweeper.sweep();
+            recordDraftWatch(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("handled", report.handled());
+            m.put("failed", report.failed());
+            m.put("skippedCount", report.skippedCount());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            lastDraftWatch = m;
+            return m;
+        } catch (Exception e) {
+            log.warn("超时催办办理失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 催办办理结果写留痕：一份待办一条环节，观察台按 DRAFT_OVERDUE 实例回看。 */
+    private void recordDraftWatch(DraftOverdueSweeper.Report report) {
+        if (persist == null || !report.moved()) {
+            return;
+        }
+        try {
+            int failed = report.failed();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "DRAFT_OVERDUE", "超时催办办理", null, null, null, null, null, null,
+                    "催办办理", null, "DRAFT_OVERDUE:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (DraftOverdueSweeper.Action a : report.actions()) {
+                steps.add(new SimPersistService.StepRecord(
+                        a.kind() + " · " + (a.patientName().isBlank() ? a.title() : a.patientName()),
+                        a.doctorName(), a.path(), a.httpStatus(), a.bizCode(),
+                        a.ok(), a.ms(), a.result()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "催办办理", failed == 0 ? null : failed + " 份未办成", null,
+                    "待办 " + report.scanned() + " 份，本轮办理 " + report.handled()
+                            + " 份，跳过 " + report.skippedCount() + " 份");
+            persist.bumpDaily("DRAFT_OVERDUE", "total", 1, null);
+            persist.bumpDaily("DRAFT_OVERDUE", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 催办办理留痕失败: {}", e.getMessage());
+        }
+    }
+
     /** 设备实时快照（按类型过滤），看板与联调用。 */
     public List<Map<String, Object>> deviceSnapshot(String type) {
         List<Map<String, Object>> all = devices.snapshot();
@@ -1199,6 +1293,25 @@ public class JourneyService {
         return pool;
     }
 
+    /**
+     * 护理排班仿真：按科室护士长账号铺班、片区科护士长审核、护理部主任备案。
+     *
+     * <p>懒建：只在第一次触发时登录那批排班账号。门诊链路正常跑的时候，
+     * 这 50 多个账号一个都不登录，免得启动就多五十次 SM2 握手。
+     */
+    public NurseRosterService nurseRoster() {
+        NurseRosterService s = this.nurseRoster;
+        if (s == null) {
+            synchronized (this) {
+                if (nurseRoster == null) {
+                    nurseRoster = new NurseRosterService(props, new JsonHttp(props.getBaseUrl()));
+                }
+                s = nurseRoster;
+            }
+        }
+        return s;
+    }
+
     /** 号源/药品/项目主数据缓存：门诊输液要按科室取号、按关键字解析治疗项目，共用一份。 */
     public MasterDataService masterData() {
         return master;
@@ -1234,6 +1347,7 @@ public class JourneyService {
         m.put("funnel", funnel());
         m.put("metrics", metrics.snapshot());
         m.put("recentFailures", List.copyOf(recentFailures));
+        m.put("draftWatch", lastDraftWatch);
         return m;
     }
 

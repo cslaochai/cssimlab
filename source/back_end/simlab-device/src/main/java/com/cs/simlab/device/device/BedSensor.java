@@ -16,6 +16,9 @@ public class BedSensor extends DeviceRuntime {
 
     private final String bed;
     private final String ward;
+    /** 空床门禁：床垫只在"该病区该床有在院患者"时采集患者体征；null=未接 ADT，保持原行为。 */
+    private final BedOccupancyProvider occupancy;
+    private boolean emptyStandby;
 
     /** 每 tick 进入一次体征波动状态的概率，由"每床每小时几次"换算而来。 */
     private final double abnormalProb;
@@ -34,9 +37,15 @@ public class BedSensor extends DeviceRuntime {
 
     public BedSensor(DevicePlatformProperties props, ScheduledExecutorService scheduler, String id,
                      String bed, String ward, long intervalMs) throws MqttException {
+        this(props, scheduler, id, bed, ward, intervalMs, null);
+    }
+
+    public BedSensor(DevicePlatformProperties props, ScheduledExecutorService scheduler, String id,
+                     String bed, String ward, long intervalMs, BedOccupancyProvider occupancy) throws MqttException {
         super(props, scheduler, "bed", id, intervalMs);
         this.bed = bed;
         this.ward = ward;
+        this.occupancy = occupancy;
         this.abnormalProb = probPerTick(props.getBedVitalAbnormalPerHour(), false, props.getEventScale());
         this.heartRate = 70 + gaussian() * 6;
         this.respRate = 16 + gaussian() * 1.5;
@@ -55,6 +64,17 @@ public class BedSensor extends DeviceRuntime {
     @Override
     protected void step() {
         long now = System.currentTimeMillis();
+
+        // ADT 门禁：床上没有在院患者，床垫只报"空床待机"，不造任何患者体征。
+        // 未知（null）保持当前状态，避免 HIS 一次接口抖动把整层病区误打成待机。
+        Boolean occupied = occupancy == null ? null : occupancy.hasPatient(ward, bed);
+        if (Boolean.FALSE.equals(occupied) || (occupied == null && emptyStandby)) {
+            stepEmptyBed();
+            return;
+        }
+        if (emptyStandby) {
+            resumeFromStandby();
+        }
 
         // 患者上下床：真实病房一天几次（起夜/如厕/检查）；演示 0.5 次/小时/床
         if (chance(probPerTick(0.5, false, props.getEventScale()))) {
@@ -112,6 +132,50 @@ public class BedSensor extends DeviceRuntime {
 
         String code = vitalAlarm ? "VITAL_ABNORMAL" : (outTooLong ? "BED_EXIT_LONG" : null);
         publishTelemetry(values, code, code == null ? null : 2);
+    }
+
+    /**
+     * 空床待机：设备仍在线（HIS 能看出来床垫没坏），但读数里没有任何"患者体征"。
+     * 不报离床/体征异常事件——床上本来就没人，离床和心率异常都无从谈起。
+     */
+    private void stepEmptyBed() {
+        if (!emptyStandby) {
+            emptyStandby = true;
+            inBed = false;
+            outSince = 0;
+            bedExitNotified = true;
+            vitalAlarm = false;
+            abnormalUntil = 0;
+            turns = 0;
+            targetHr = 72;
+            targetResp = 16;
+            log.info("{} 床位 {}（{}）无在院患者，床垫转为空床待机", id, bed, ward);
+        }
+        updateState("IDLE");
+
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("inBed", false);
+        values.put("heartRate", 0);
+        values.put("respRate", 0);
+        values.put("turns", 0);
+        values.put("bodyMovement", 0.0);
+        publishTelemetry(values, null, null);
+    }
+
+    /** 床位分配了在院患者：床垫从待机恢复采集，翻身/离床状态全部从零开始。 */
+    private void resumeFromStandby() {
+        emptyStandby = false;
+        inBed = true;
+        outSince = 0;
+        bedExitNotified = false;
+        vitalAlarm = false;
+        abnormalUntil = 0;
+        turns = 0;
+        heartRate = 70 + gaussian() * 6;
+        respRate = 16 + gaussian() * 1.5;
+        targetHr = heartRate;
+        targetResp = respRate;
+        log.info("{} 床位 {}（{}）已分配在院患者，床垫恢复采集", id, bed, ward);
     }
 
     @Override

@@ -83,6 +83,28 @@ public class BizSimProperties {
      */
     private Insurance insurance = new Insurance();
 
+    /** 病区护理排班仿真：护士长铺班 → 科护士长审核 → 护理部备案，三级各用各的账号。 */
+    private NurseRoster nurseRoster = new NurseRoster();
+
+    /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
+    private InpatientWard inpatientWard = new InpatientWard();
+
+    public NurseRoster getNurseRoster() {
+        return nurseRoster;
+    }
+
+    public void setNurseRoster(NurseRoster nurseRoster) {
+        this.nurseRoster = nurseRoster;
+    }
+
+    public InpatientWard getInpatientWard() {
+        return inpatientWard;
+    }
+
+    public void setInpatientWard(InpatientWard inpatientWard) {
+        this.inpatientWard = inpatientWard;
+    }
+
     public Insurance getInsurance() {
         return insurance;
     }
@@ -274,6 +296,18 @@ public class BizSimProperties {
         private int stockWatchCooldownMinutes = 30;
         /** 按品种名覆盖安全线，例如「维生素C片: 50」。 */
         private java.util.Map<String, Integer> stockWatchLines = new java.util.LinkedHashMap<>();
+
+        /**
+         * 超时催办办理：每轮把池内医生名下「草稿超时」待办捞出来，由医生本人 token 调 HIS 办理接口
+         * （门诊病历结诊 / 住院文书提交），办理动作与留痕都走 HIS 真实链路，仿真器只补「人来处理」这一环。
+         */
+        private boolean draftWatch = true;
+        /** 催办巡检间隔（分钟）。 */
+        private int draftWatchMinutes = 5;
+        /** 一轮最多办理几份草稿：避免一次把积压全清掉、留痕刷屏。 */
+        private int draftWatchMaxPerSweep = 5;
+        /** 同一份草稿办理失败后的冷却（分钟）：别每轮都撞同一个报错。 */
+        private int draftWatchCooldownMinutes = 30;
 
         /** 进程起来自动开启门诊链路（默认开）：排班、挂号、接诊不断档，不用上看板点。 */
         private boolean autoStart = true;
@@ -495,6 +529,22 @@ public class BizSimProperties {
         public void setStockWatchLines(java.util.Map<String, Integer> stockWatchLines) {
             this.stockWatchLines = stockWatchLines;
         }
+
+        public boolean isDraftWatch() { return draftWatch; }
+
+        public void setDraftWatch(boolean draftWatch) { this.draftWatch = draftWatch; }
+
+        public int getDraftWatchMinutes() { return draftWatchMinutes; }
+
+        public void setDraftWatchMinutes(int draftWatchMinutes) { this.draftWatchMinutes = draftWatchMinutes; }
+
+        public int getDraftWatchMaxPerSweep() { return draftWatchMaxPerSweep; }
+
+        public void setDraftWatchMaxPerSweep(int draftWatchMaxPerSweep) { this.draftWatchMaxPerSweep = draftWatchMaxPerSweep; }
+
+        public int getDraftWatchCooldownMinutes() { return draftWatchCooldownMinutes; }
+
+        public void setDraftWatchCooldownMinutes(int draftWatchCooldownMinutes) { this.draftWatchCooldownMinutes = draftWatchCooldownMinutes; }
 
         public Long getDrugId() {
             return drugId;
@@ -954,6 +1004,31 @@ public class BizSimProperties {
         private int maxRetries = 3;
         /** 队列扫描间隔（秒）。 */
         private int pollIntervalSeconds = 30;
+        /** 传输方式：mq = 订阅 EMQX 任务主题、结果回写 EMQX（推荐）；http = 原 REST 回调。 */
+        private String transport = "http";
+        /** MQ broker 地址（院内 EMQX，与 his.simlab.mq-broker 一致）。 */
+        private String mqBroker = "tcp://192.168.88.132:1883";
+        /** MQ 客户端前缀（实际 clientId 拼进程后缀，避免多实例撞车）。 */
+        private String mqClientId = "his-simlab-inspection";
+        /** 订阅：HIS 下发的检查任务主题。 */
+        private String mqTaskTopic = "his/sim/exam/task";
+        /** 发布：检查结果主题（HIS 订阅后回填报告）。 */
+        private String mqResultTopic = "his/sim/exam/result";
+        /** MQ QoS：1 = 至少一次。 */
+        private int mqQos = 1;
+
+        public String getTransport() { return transport; }
+        public void setTransport(String transport) { this.transport = transport; }
+        public String getMqBroker() { return mqBroker; }
+        public void setMqBroker(String mqBroker) { this.mqBroker = mqBroker; }
+        public String getMqClientId() { return mqClientId; }
+        public void setMqClientId(String mqClientId) { this.mqClientId = mqClientId; }
+        public String getMqTaskTopic() { return mqTaskTopic; }
+        public void setMqTaskTopic(String mqTaskTopic) { this.mqTaskTopic = mqTaskTopic; }
+        public String getMqResultTopic() { return mqResultTopic; }
+        public void setMqResultTopic(String mqResultTopic) { this.mqResultTopic = mqResultTopic; }
+        public int getMqQos() { return mqQos; }
+        public void setMqQos(int mqQos) { this.mqQos = mqQos; }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -1107,5 +1182,198 @@ public class BizSimProperties {
         public void setDeptId(Long deptId) {
             this.deptId = deptId;
         }
+    }
+
+    /**
+     * 病区护理排班仿真：护士长铺班 → 科护士长审核 → 护理部备案。
+     *
+     * <p>为什么不拿一个管理员账号统铺：HIS 这三步分别要「护理排班新增」「排班审核发布」
+     * 「备案」权限，且后端拒「自己提交自己审核」。一个 token 走不完三级链，
+     * 所以按科室配本科室护士长的账号——这也正是真人的操作路径，缺的岗位宁可空着不拿别科顶。
+     */
+    public static class NurseRoster {
+
+        /** 总开关。关掉只是不铺护理排班，门诊排班与其它链路照旧。 */
+        private boolean enabled = true;
+
+        /** 进程起来先铺一次（本周 + 未来周），之后每 24 小时补一次过期周。 */
+        private boolean auto = false;
+
+        /** 排班前把「本轮要用、岗位临近到期」的护理岗位续期（走 /system/employee/postsUpsert，整体替换该员工岗位）。 */
+        private boolean renewPost = true;
+
+        /** 首次铺几周（含本周）。2 = 本周 + 下周。 */
+        private int weeks = 2;
+
+        /** 只铺这些科室（空 = 配置里有护士长账号的全部科室）。 */
+        private List<Long> deptIds = new ArrayList<>();
+
+        /** 单次最多铺几个病区（0 = 不限）。先小范围看效果时用。 */
+        private int maxWards = 0;
+
+        /** 科室ID → 护士长账号。同步自 sys_employee_post(role_id=10) + sys_user。 */
+        private Map<String, String> headNurses = new LinkedHashMap<>();
+
+        /** 片区科室ID → 科护士长账号。同步自 sys_department.nursing_auditor_id。 */
+        private Map<String, String> auditors = new LinkedHashMap<>();
+
+        /** 护理部主任账号（备案）。 */
+        private String director = "chenmengyu";
+
+        /**
+         * 护理调配员账号。岗位到期续聘挂在「员工管理-新增」这个权限码上，
+         * 系统管理员和护士长都没有，只有护理调配员(10044)/医务调配员(10045)有。
+         */
+        private String dispatcher = "shenxiuying";
+
+        /**
+         * 每日班次定额：班次名 → 人数。病区班次册（use_scope=2）里没有的班次自动跳过；
+         * 人数只是目标值，排不满记 gap，不硬凑。
+         */
+        private Map<String, Integer> posts = new LinkedHashMap<>();
+
+        public NurseRoster() {
+            posts.put("护理主班", 1);
+            posts.put("护理白班", 2);
+            posts.put("护理帮班", 1);
+            posts.put("护理前夜班", 1);
+            posts.put("护理后夜班", 1);
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        /**
+         * 排班前先给「本轮要用、但岗位快到期」的护理岗位续期。
+         *
+         * <p>人事数据里常有一条 {@code expire_date} 落在本周的岗位（比如借调到期、合同到期）。
+         * 不续，这个人从那天起就不算本病区的人，后端按「跨单元支援」整批拒，病区当天直接没人。
+         */
+        public boolean isRenewPost() {
+            return renewPost;
+        }
+
+        public void setRenewPost(boolean renewPost) {
+            this.renewPost = renewPost;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isAuto() {
+            return auto;
+        }
+
+        public void setAuto(boolean auto) {
+            this.auto = auto;
+        }
+
+        public int getWeeks() {
+            return weeks;
+        }
+
+        public void setWeeks(int weeks) {
+            this.weeks = weeks;
+        }
+
+        public List<Long> getDeptIds() {
+            return deptIds;
+        }
+
+        public void setDeptIds(List<Long> deptIds) {
+            this.deptIds = deptIds;
+        }
+
+        public int getMaxWards() {
+            return maxWards;
+        }
+
+        public void setMaxWards(int maxWards) {
+            this.maxWards = maxWards;
+        }
+
+        public Map<String, String> getHeadNurses() {
+            return headNurses;
+        }
+
+        public void setHeadNurses(Map<String, String> headNurses) {
+            this.headNurses = headNurses;
+        }
+
+        public Map<String, String> getAuditors() {
+            return auditors;
+        }
+
+        public void setAuditors(Map<String, String> auditors) {
+            this.auditors = auditors;
+        }
+
+        public String getDirector() {            return director;
+        }
+
+        public void setDirector(String director) {
+            this.director = director;
+        }
+
+        public String getDispatcher() {
+            return dispatcher;
+        }
+
+        public void setDispatcher(String dispatcher) {
+            this.dispatcher = dispatcher;
+        }
+
+        public Map<String, Integer> getPosts() {
+            return posts;
+        }
+
+        public void setPosts(Map<String, Integer> posts) {
+            this.posts = posts;
+        }
+    }
+
+    /**
+     * 住院在院状态机参数。
+     *
+     * <p>真实住院不是「点一下从入院到出院」：患者入院后要跨班次、跨天陆续开嘱、校对、评估、
+     * 护理巡视、执行计费，条件成熟才结算出院。这里按轮次推进：每轮扫在途实例，回读 HIS 住院列表
+     * 对账，再按阶段与停留时长推下一步。编排上下文落仿真留痕库，业务事实以 HIS 为准。
+     */
+    public static class InpatientWard {
+        /** 总开关：关掉不新收住院、不推进在院仿真患者。 */
+        private boolean enabled = false;
+        /** 状态机巡检间隔（分钟）。 */
+        private int watchMinutes = 5;
+        /** 同时在院的仿真患者上限：床位与医护是硬约束，超了本轮不再收人。 */
+        private int maxInWard = 3;
+        /** 每轮最多新收几位：积压慢慢消化，避免一轮把床位占满。 */
+        private int newAdmitPerRound = 1;
+        /** 相邻两个阶段的最小间隔（分钟，仿真压缩口径）：不到间隔本轮停在原阶段。 */
+        private int minStageGapMinutes = 2;
+        /** 入院满多少小时（仿真口径）才允许结算出院：之前只做护理巡视与执行。 */
+        private int dischargeAfterHours = 26;
+        /** 单个阶段动作失败后的冷却（分钟）：别每轮都撞同一个报错。 */
+        private int cooldownMinutes = 30;
+        /** 连续多少轮回读 HIS 都查不到该住院单，按失联兜底收尾（避免实例永久挂在途）。 */
+        private int maxNotFoundRounds = 3;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getWatchMinutes() { return watchMinutes; }
+        public void setWatchMinutes(int watchMinutes) { this.watchMinutes = watchMinutes; }
+        public int getMaxInWard() { return maxInWard; }
+        public void setMaxInWard(int maxInWard) { this.maxInWard = maxInWard; }
+        public int getNewAdmitPerRound() { return newAdmitPerRound; }
+        public void setNewAdmitPerRound(int newAdmitPerRound) { this.newAdmitPerRound = newAdmitPerRound; }
+        public int getMinStageGapMinutes() { return minStageGapMinutes; }
+        public void setMinStageGapMinutes(int minStageGapMinutes) { this.minStageGapMinutes = minStageGapMinutes; }
+        public int getDischargeAfterHours() { return dischargeAfterHours; }
+        public void setDischargeAfterHours(int dischargeAfterHours) { this.dischargeAfterHours = dischargeAfterHours; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+        public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
+        public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
     }
 }

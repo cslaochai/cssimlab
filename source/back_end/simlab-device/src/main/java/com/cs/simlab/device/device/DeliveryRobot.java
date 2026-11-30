@@ -60,6 +60,10 @@ public class DeliveryRobot extends DeviceRuntime {
     private final String homeArea;
     private int node;
     private double battery = 85;
+    /** 本次充电开始时刻，用于"充了多久"的事件文案与退出条件。 */
+    private long chargeStartAt;
+    /** BATTERY_LOW 只报一次：不加这个标记会在每个 tick 都发一条，告警列表被同一台车刷屏。 */
+    private boolean lowBatteryReported;
 
     /** 车上货物重量：只反映"此刻真正在车上的货"，装一箱涨一箱，卸一箱落一箱。 */
     private double loadKg;
@@ -106,8 +110,9 @@ public class DeliveryRobot extends DeviceRuntime {
         this.homeArea = homeArea;
         this.node = 0;
         this.route = routeOf(6);
-        // 不同车上电电量略有差异，避免曲线完全重叠；任务单由 HIS 调度下行，不在此自产首单
-        this.battery = 76 + rnd.nextInt(17);
+        // 上电电量按设备号固定分配（76~92），不要用随机数：
+        // 每次重启都随机的话，看板上同一台车的电量会平白跳上去，看起来像"自己充了电"又没充电记录
+        this.battery = 76 + Math.floorMod(id.hashCode(), 17);
         declarePower("battery_dock", "电池·回桩充电");
     }
 
@@ -149,7 +154,8 @@ public class DeliveryRobot extends DeviceRuntime {
 
         switch (taskState) {
             case "IDLE" -> {
-                // 只接 HIS 调度下行的任务单；没有派单时空闲待命，不再自产配送任务
+                // 只接 HIS 调度下行的任务单；没有派单时空闲待命，不再自产配送任务。
+                // 待命不补电：真机车是"电量见底才回桩"，闲着就充电会让车队长期挂在桩上，派单没人接。
                 if (pendingOrder != null) {
                     startExternalTask(pendingOrder, now);
                     pendingOrder = null;
@@ -248,8 +254,10 @@ public class DeliveryRobot extends DeviceRuntime {
             case "CHARGING" -> {
                 battery = Math.min(100, battery + perTick(props.getRobotBatteryChargePerHour() / 60.0));
                 if (battery >= 95) {
+                    long mins = chargeStartAt > 0 ? Math.max(1, (now - chargeStartAt) / 60_000) : 0;
                     taskState = "IDLE";
-                    publishEvent("CHARGE_COMPLETE", "充电完成，" + (int) battery + "%", 1);
+                    chargeStartAt = 0;
+                    publishEvent("CHARGE_COMPLETE", String.format("充电完成，%.0f%%，充了 %d 分钟，可接单", battery, mins), 1);
                 }
             }
             default -> taskState = "IDLE";
@@ -368,6 +376,135 @@ public class DeliveryRobot extends DeviceRuntime {
                 elevatorQueueMs / 1000, elevatorRideMs / 1000, meters), 1, data);
     }
 
+    // ================= 状态持久化（重启续跑） =================
+
+    @Override
+    public String phase() {
+        return taskState;
+    }
+
+    /**
+     * 导出续跑检查点：车次单据、当前节点、在车箱数与载重、四个阶段时钟、待接任务。
+     * 里程和电量一起带上——重启不能把今天跑过的里程和掉过的电"归零重来"。
+     */
+    @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("phase", taskState);
+        cp.put("node", node);
+        cp.put("battery", round1(battery));
+        cp.put("odometer", odometer);
+        cp.put("route", String.join("|", route));
+        cp.put("orderNo", orderNo);
+        cp.put("goodsType", goods == null ? null : goods.type());
+        cp.put("goodsItem", goods == null ? null : goods.item());
+        cp.put("goodsFrom", goods == null ? null : goods.from());
+        cp.put("goodsDispatcher", goods == null ? null : goods.dispatcher());
+        cp.put("boxNo", boxNo);
+        cp.put("signer", signer);
+        cp.put("destFloor", destFloor);
+        cp.put("priority", priority);
+        cp.put("boxCount", boxCount);
+        cp.put("boxesOnboard", boxesOnboard);
+        cp.put("loadKg", loadKg);
+        cp.put("tripLoadKg", tripLoadKg);
+        cp.put("boxKg", boxKg);
+        cp.put("taskStartAt", taskStartAt);
+        cp.put("odometerAtStart", odometerAtStart);
+        cp.put("elevatorWaitedMs", elevatorWaitedMs);
+        cp.put("elevatorQueueMs", elevatorQueueMs);
+        cp.put("elevatorRideMs", elevatorRideMs);
+        cp.put("stageDeadline", stageDeadline);
+        cp.put("nextHopAt", nextHopAt);
+        cp.put("boxClock", boxClock);
+        if (pendingOrder != null) {
+            cp.put("pendingOrder", pendingOrder.toString());
+        }
+        return cp;
+    }
+
+    /**
+     * 按检查点续跑：装货装到一半接着装、在梯厅排队接着等、签收签一半接着签。
+     * 空闲/已收车的不恢复——上一趟的尾巴不该被带进新进程。
+     */
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            String phase = str(cp.get("phase"));
+            if (phase == null || "IDLE".equals(phase) || "CHARGING".equals(phase)) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            this.taskState = phase;
+            this.node = intOf(cp.get("node"), 0);
+            String routeText = str(cp.get("route"));
+            if (routeText != null && !routeText.isBlank()) {
+                this.route = routeText.split("\\|");
+            }
+            this.orderNo = str(cp.get("orderNo"));
+            String goodsType = str(cp.get("goodsType"));
+            if (goodsType != null) {
+                this.goods = new Goods(goodsType, str(cp.get("goodsItem")), str(cp.get("goodsFrom")),
+                        str(cp.get("goodsDispatcher")), 0, 0);
+            }
+            this.boxNo = str(cp.get("boxNo"));
+            this.signer = str(cp.get("signer"));
+            this.destFloor = intOf(cp.get("destFloor"), 6);
+            this.priority = str(cp.get("priority"));
+            this.boxCount = intOf(cp.get("boxCount"), 1);
+            this.boxesOnboard = intOf(cp.get("boxesOnboard"), 0);
+            this.tripLoadKg = dbl(cp.get("tripLoadKg"), 0);
+            this.loadKg = dbl(cp.get("loadKg"), 0);
+            this.boxKg = dbl(cp.get("boxKg"), 0);
+            this.taskStartAt = longOf(cp.get("taskStartAt"), now);
+            this.odometerAtStart = dbl(cp.get("odometerAtStart"), 0);
+            this.odometer = dbl(cp.get("odometer"), 0);
+            this.elevatorWaitedMs = longOf(cp.get("elevatorWaitedMs"), 0);
+            this.elevatorQueueMs = longOf(cp.get("elevatorQueueMs"), 0);
+            this.elevatorRideMs = longOf(cp.get("elevatorRideMs"), 0);
+            // 截止时间已经过去的，钉到"现在"——step() 会立刻推进到下一阶段，不会一口气跳完几跳
+            this.stageDeadline = Math.max(longOf(cp.get("stageDeadline"), now), now);
+            this.nextHopAt = Math.max(longOf(cp.get("nextHopAt"), now), now);
+            this.boxClock = Math.max(longOf(cp.get("boxClock"), now), now);
+            String pending = str(cp.get("pendingOrder"));
+            if (pending != null && !pending.isBlank()) {
+                this.pendingOrder = json.readTree(pending);
+            }
+            Object bat = cp.get("battery");
+            if (bat instanceof Number n) {
+                this.battery = n.doubleValue();
+            }
+            publishStatus("RUNNING");
+            publishEvent("TASK_RESUME", String.format(
+                    "进程重启，任务单 %s 从 %s 续跑｜节点 %s｜在车 %d/%d 箱 %.1fkg｜电量 %.0f%%",
+                    orderNo, taskState, route[Math.max(0, Math.min(node, route.length - 1))],
+                    boxesOnboard, boxCount, loadKg, battery), 1);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败：{}", id, e.getMessage());
+            return false;
+        }
+    }
+
+    private static String str(Object v) {
+        return v == null ? null : String.valueOf(v);
+    }
+
+    private static int intOf(Object v, int def) {
+        return v instanceof Number n ? n.intValue() : def;
+    }
+
+    private static long longOf(Object v, long def) {
+        return v instanceof Number n ? n.longValue() : def;
+    }
+
+    private static double dbl(Object v, double def) {
+        return v instanceof Number n ? n.doubleValue() : def;
+    }
+
     // ================= 电量 =================
 
     /*
@@ -397,7 +534,11 @@ public class DeliveryRobot extends DeviceRuntime {
         boolean idle = "IDLE".equals(taskState) || "PAUSED".equals(taskState);
         battery = Math.max(0, battery - perTick(ratePerHour(idle) / 60.0));
 
-        if (battery < 20) {
+        if (battery >= 20) {
+            lowBatteryReported = false;
+        }
+        if (battery < 20 && !lowBatteryReported) {
+            lowBatteryReported = true;
             publishEvent("BATTERY_LOW", String.format("剩余电量 %.0f%%，自动返航充电", battery), 2);
             if (boxesOnboard > 0) {
                 // 车上有货不能直接回桩：先就近卸到药房暂存，再回充
@@ -475,6 +616,9 @@ public class DeliveryRobot extends DeviceRuntime {
                 : switch (taskState) {
                     case "IDLE" -> "IDLE";
                     case "PAUSED" -> "PAUSED";
+                    // 充电单独上报：全映射成 RUNNING 的话，看板上只能看到电量在涨、
+                    // 却看不出这台车在桩上补电，调度也不该派单给它
+                    case "CHARGING" -> "CHARGING";
                     default -> "RUNNING";
                 };
         updateState(uiState);

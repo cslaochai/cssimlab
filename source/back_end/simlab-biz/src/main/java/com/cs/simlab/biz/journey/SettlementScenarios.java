@@ -4,6 +4,7 @@ import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
@@ -44,6 +45,10 @@ public final class SettlementScenarios {
     /** 供后续用例复用的单据：中途结算账单、出院结算账单与对应患者信息。 */
     private long lastPaidBillId;
     private long lastDischargeBillId;
+    /** 住院中途结算账单：按行部分退只在这种单上做（出院结算单必须整单撤销重结） */
+    private long lastMidBillId;
+    /** 出院结算对应的住院号，撤销重结要按它再走一次结算 */
+    private long lastDischargeAdmissionId;
     private long lastPatientId;
     private String lastPatientName = "";
     private String lastPatientNo = "";
@@ -64,6 +69,7 @@ public final class SettlementScenarios {
         out.add(guard("住院中途结算", "记账 3 行 → 中途结算 → 全额收款 → 账单结清", this::midStaySettle));
         out.add(guard("出院结算（余额抵扣+欠费出账）", "余额抵一部分、差额挂欠费；未付清仍可出院", this::dischargeSettle));
         out.add(guard("退费申请审批执行链", "未审批禁执行、审批通过可执行、执行后二次执行被拒", this::refundApplyChain));
+        out.add(guard("出院结算撤销重结", "按行退被拒；整单撤销后原单作废；无待结算费用时重新结算被拒", this::dischargeReverse));
         out.add(guard("发票开具/作废/重开", "一账单一有效票；重复开票被拒；作废后可重开", this::invoiceLifecycle));
         out.add(guard("财务日结（落库+审核+对账）", "昨天的账可日结、重复日结被拒、审核后可查三级对账", this::daySettlement));
         return out;
@@ -216,6 +222,7 @@ public final class SettlementScenarios {
                 return "FAIL:收完款账单状态不是已结清（billStatus=" + status + "）";
             }
             lastPaidBillId = billId;
+            lastMidBillId = billId;
             // 同一段费用再结一次：没有待结算行，必须拒
             CallResult again = http.post("/charge/settlementBill/settle", cashier.token(), settle.toString());
             if (again.bizCode() == 200) {
@@ -274,6 +281,7 @@ public final class SettlementScenarios {
                 return "FAIL:欠费 " + arrears + "，应为 500";
             }
             lastDischargeBillId = billId;
+            lastDischargeAdmissionId = p.admissionId;
             lastPatientId = p.patientId;
             lastPatientName = p.patientName;
             lastPatientNo = p.patientNo;
@@ -290,30 +298,30 @@ public final class SettlementScenarios {
     // ── 退费申请 ───────────────────────────────────────────
 
     private String refundApplyChain() {
-        if (lastDischargeBillId <= 0 || lastPatientId <= 0) {
-            return "SKIP:出院结算账单没造出来，退费申请无单可退";
+        if (lastMidBillId <= 0 || lastPatientId <= 0) {
+            return "SKIP:中途结算账单没造出来，退费申请无单可退";
         }
         RoleSession cashier = pool.one("cashier");
         if (cashier == null) {
             return "FAIL:缺收费员账号";
         }
-        BigDecimal paid = paidAmount(cashier, lastDischargeBillId);
+        BigDecimal paid = paidAmount(cashier, lastMidBillId);
         if (paid.signum() <= 0) {
-            return "SKIP:出院结算账单实收为 0，退不出钱";
+            return "SKIP:中途结算账单实收为 0，退不出钱";
         }
         // 退费按账单行整条退，不能退 1000 这种行内金额
-        Line line = refundableLine(cashier, lastDischargeBillId, paid);
+        Line line = refundableLine(cashier, lastMidBillId, paid);
         if (line == null) {
             return "SKIP:账单里没有可整条退的明细行";
         }
         BigDecimal refundAmount = line.amount;
         ObjectNode apply = http.mapper().createObjectNode();
-        apply.put("billId", lastDischargeBillId);
+        apply.put("billId", lastMidBillId);
         apply.put("patientId", lastPatientId);
         apply.put("patientNo", lastPatientNo);
         apply.put("patientName", lastPatientName);
         apply.put("refundType", 5);
-        apply.put("refundReason", "仿真：出院后退费申请");
+        apply.put("refundReason", "仿真：住院中途结算后退费申请");
         apply.put("refundAmount", refundAmount);
         CallResult applied = http.post("/charge/refund/applyRefund", cashier.token(), apply.toString());
         if (applied.bizCode() != 200) {
@@ -340,29 +348,90 @@ public final class SettlementScenarios {
         }
         CallResult executed = http.post("/charge/refund/executeRefund", cashier.token(), exec.toString());
         if (executed.bizCode() != 200) {
-            // 住院已结算账单走申请链会被「费用已进账单」挡住，这时按收费处直退把行退回
-            String msg = executed.message();
-            if (msg.contains("先作废账单") || msg.contains("已进入结算账单")) {
-                ObjectNode direct = http.mapper().createObjectNode();
-                direct.put("billId", lastDischargeBillId);
-                direct.put("reason", "仿真：住院账单行退费");
-                direct.put("sourceType", 5);
-                direct.putArray("feeIds").add(line.feeId);
-                CallResult dr = http.post("/charge/settlementBill/refund", cashier.token(), direct.toString());
-                if (dr.bizCode() != 200) {
-                    // 闸门本身是对的：已收款账单不能作废、又不能直接退，HIS 侧这条链目前是死锁
-                    return "NOTE:未审批禁执行正常；审批后执行被「该费用已进入结算账单」拦，账单直退同样被拦（"
-                            + dr.message() + "）。住院已收款账单退费需 HIS 先修「退款→作废→红冲」顺序";
-                }
-                return null;
-            }
-            return "FAIL:审批通过后执行退费失败：" + msg;
+            return "FAIL:审批通过后执行退费失败：" + executed.message();
         }
         CallResult twice = http.post("/charge/refund/executeRefund", cashier.token(), exec.toString());
         if (twice.bizCode() == 200) {
             return "FAIL:同一退费申请被执行两次";
         }
         return null;
+    }
+
+    // ── 出院结算撤销重结 ────────────────────────────────────
+
+    private String dischargeReverse() {
+        long billId = lastDischargeBillId;
+        if (billId <= 0) {
+            return "SKIP:出院结算账单没造出来，无从撤销";
+        }
+        RoleSession cashier = pool.one("cashier");
+        if (cashier == null) {
+            return "FAIL:缺收费员账号";
+        }
+        BigDecimal paid = paidAmount(cashier, billId);
+        // ① 出院结算单只能整单撤销，按行退必须在账单层就被拦住
+        Line line = refundableLine(cashier, billId, paid);
+        if (line != null) {
+            ObjectNode part = http.mapper().createObjectNode();
+            part.put("billId", billId);
+            part.put("reason", "仿真：试图按行部分退出院结算单");
+            part.put("sourceType", 5);
+            ArrayNode one = part.putArray("feeIds");
+            one.add(line.feeId);
+            CallResult r = http.post("/charge/settlementBill/refund", cashier.token(), part.toString());
+            if (r.bizCode() == 200) {
+                return "FAIL:出院结算单被按行部分退费了（应整单撤销重结）";
+            }
+            if (!r.message().contains("整单")) {
+                return "FAIL:按行退被拦住但提示不对：" + r.message();
+            }
+        }
+        // ② 整单退 = 撤销结算：钱退完、费用冲完、原账单置作废
+        List<Long> feeIds = allFeeIds(cashier, billId);
+        if (feeIds.isEmpty()) {
+            return "SKIP:出院结算账单没有明细行";
+        }
+        ObjectNode whole = http.mapper().createObjectNode();
+        whole.put("billId", billId);
+        whole.put("reason", "仿真：整单撤销出院结算");
+        whole.put("sourceType", 5);
+        ArrayNode all = whole.putArray("feeIds");
+        feeIds.forEach(all::add);
+        CallResult w = http.post("/charge/settlementBill/refund", cashier.token(), whole.toString());
+        if (w.bizCode() != 200) {
+            return "FAIL:整单撤销失败：" + w.message();
+        }
+        int st = billStatus(cashier, billId);
+        if (st != 4) {
+            return "FAIL:整单撤销后原结算单状态 " + st + "，应为 4-已作废";
+        }
+        // ③ 撤销后若没调整计费，重新结算应被拒（不能凭空再结算一次）
+        if (lastDischargeAdmissionId > 0) {
+            ObjectNode resettle = http.mapper().createObjectNode();
+            resettle.put("admissionId", lastDischargeAdmissionId);
+            resettle.put("settlementMode", 1);
+            resettle.put("remark", "仿真：撤销后未调整计费就重结");
+            CallResult again = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), resettle.toString());
+            if (again.bizCode() == 200) {
+                return "FAIL:撤销结算后没有待结算费用，却重新结算成功";
+            }
+        }
+        return null;
+    }
+
+    private List<Long> allFeeIds(RoleSession who, long billId) {
+        List<Long> ids = new ArrayList<>();
+        CallResult d = http.get("/charge/settlementBill/getDetailById?id=" + billId, who.token());
+        if (d.bizCode() != 200) {
+            return ids;
+        }
+        for (JsonNode it : d.data().path("items")) {
+            long feeId = it.path("feeRecordId").asLong();
+            if (feeId > 0) {
+                ids.add(feeId);
+            }
+        }
+        return ids;
     }
 
     // ── 发票 ───────────────────────────────────────────────

@@ -2,12 +2,16 @@ package com.cs.simlab.persist;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.cs.simlab.persist.entity.SimDeviceEvent;
+import com.cs.simlab.persist.entity.SimDeviceProfile;
 import com.cs.simlab.persist.entity.SimDeviceSnapshot;
+import com.cs.simlab.persist.entity.SimDeviceStateLog;
 import com.cs.simlab.persist.entity.SimMetricDaily;
 import com.cs.simlab.persist.entity.SimRunInstance;
 import com.cs.simlab.persist.entity.SimRunStep;
 import com.cs.simlab.persist.mapper.SimDeviceEventMapper;
+import com.cs.simlab.persist.mapper.SimDeviceProfileMapper;
 import com.cs.simlab.persist.mapper.SimDeviceSnapshotMapper;
+import com.cs.simlab.persist.mapper.SimDeviceStateLogMapper;
 import com.cs.simlab.persist.mapper.SimMetricDailyMapper;
 import com.cs.simlab.persist.mapper.SimRunInstanceMapper;
 import com.cs.simlab.persist.mapper.SimRunStepMapper;
@@ -36,23 +40,32 @@ public class SimPersistService {
     private final SimDeviceSnapshotMapper snapshotMapper;
     private final SimMetricDailyMapper dailyMapper;
     private final SimDeviceEventMapper eventMapper;
+    private final SimDeviceProfileMapper profileMapper;
+    private final SimDeviceStateLogMapper stateLogMapper;
 
     /** 启动时把上次进程遗留的在途实例统一标记为中断（内存态已清空，不可能还在跑）。 */
     @PostConstruct
     public void recoverOnStartup() {
-        recoverInterrupted(30);
+        // 门诊/输液/催办/库存等短链路 30 分钟未动即视为重启遗留；住院是跨天长流程，
+        // 生命周期可达数小时，单独给长阈值，避免重启后把仍在院的仿真患者误判中断。
+        recoverInterrupted(30, null);
+        recoverInterrupted(72 * 60, "INPATIENT");
     }
 
     public SimPersistService(SimRunInstanceMapper instanceMapper,
                              SimRunStepMapper stepMapper,
                              SimDeviceSnapshotMapper snapshotMapper,
                              SimMetricDailyMapper dailyMapper,
-                             SimDeviceEventMapper eventMapper) {
+                             SimDeviceEventMapper eventMapper,
+                             SimDeviceProfileMapper profileMapper,
+                             SimDeviceStateLogMapper stateLogMapper) {
         this.instanceMapper = instanceMapper;
         this.stepMapper = stepMapper;
         this.snapshotMapper = snapshotMapper;
         this.dailyMapper = dailyMapper;
         this.eventMapper = eventMapper;
+        this.profileMapper = profileMapper;
+        this.stateLogMapper = stateLogMapper;
     }
 
     // ------------------------------------------------------------------
@@ -190,12 +203,26 @@ public class SimPersistService {
      * 避免重启后看板上一直显示在途、也避免被当成可复用的在途单。
      */
     public void recoverInterrupted(int staleMinutes) {
+        recoverInterrupted(staleMinutes, null);
+    }
+
+    /**
+     * 启动恢复：上次进程异常退出时仍挂在 RUNNING 的实例，按超时阈值统一置为 INTERRUPTED，
+     * 避免重启后看板上一直显示在途、也避免被当成可复用的在途单。
+     *
+     * @param staleMinutes 超时阈值（分钟）
+     * @param bizType      只回收该链路；null 表示全部链路
+     */
+    public void recoverInterrupted(int staleMinutes, String bizType) {
         try {
             LocalDateTime threshold = LocalDateTime.now().minusMinutes(staleMinutes);
-            List<SimRunInstance> stale = instanceMapper.selectList(
-                    new QueryWrapper<SimRunInstance>()
-                            .eq("status", "RUNNING")
-                            .lt("start_time", threshold));
+            QueryWrapper<SimRunInstance> qw = new QueryWrapper<SimRunInstance>()
+                    .eq("status", "RUNNING")
+                    .lt("start_time", threshold);
+            if (bizType != null && !bizType.isBlank()) {
+                qw.eq("biz_type", bizType);
+            }
+            List<SimRunInstance> stale = instanceMapper.selectList(qw);
             for (SimRunInstance inst : stale) {
                 inst.setStatus("INTERRUPTED");
                 inst.setFailReason("进程重启遗留，自动标记为中断");
@@ -203,7 +230,8 @@ public class SimPersistService {
                 instanceMapper.updateById(inst);
             }
             if (!stale.isEmpty()) {
-                log.info("[simlab-persist] 启动恢复：{} 条在途实例标记为 INTERRUPTED", stale.size());
+                log.info("[simlab-persist] 启动恢复：{} 条在途实例标记为 INTERRUPTED（{}）",
+                        stale.size(), bizType == null ? "全部链路" : bizType);
             }
         } catch (Exception e) {
             log.warn("[simlab-persist] 启动恢复失败: {}", e.getMessage());
@@ -214,7 +242,7 @@ public class SimPersistService {
     // 设备快照
     // ------------------------------------------------------------------
 
-    /** 按设备号 UPSERT 当前态快照。 */
+    /** 按设备号 UPSERT 当前态快照（含阶段、位置、业务单号与续跑检查点）。 */
     public void upsertSnapshot(SnapshotRecord snap) {
         try {
             SimDeviceSnapshot row = snapshotMapper.selectOne(
@@ -223,24 +251,96 @@ public class SimPersistService {
             if (row == null) {
                 row = new SimDeviceSnapshot();
                 row.setDeviceId(snap.deviceId());
-                row.setDeviceType(snap.deviceType());
-                row.setState(snap.state());
-                row.setPowerType(snap.powerType());
-                row.setBattery(snap.battery());
-                row.setMetricsJson(snap.metricsJson());
-                row.setLastReport(snap.lastReport() == null ? now : snap.lastReport());
+                fillSnapshot(row, snap, now);
                 snapshotMapper.insert(row);
             } else {
-                row.setDeviceType(snap.deviceType());
-                row.setState(snap.state());
-                row.setPowerType(snap.powerType());
-                row.setBattery(snap.battery());
-                row.setMetricsJson(snap.metricsJson());
-                row.setLastReport(snap.lastReport() == null ? now : snap.lastReport());
+                fillSnapshot(row, snap, now);
                 snapshotMapper.updateById(row);
             }
         } catch (Exception e) {
             log.warn("[simlab-persist] 设备快照落库失败 {}: {}", snap.deviceId(), e.getMessage());
+        }
+    }
+
+    private void fillSnapshot(SimDeviceSnapshot row, SnapshotRecord snap, LocalDateTime now) {
+        row.setDeviceType(snap.deviceType());
+        row.setState(snap.state());
+        row.setPhase(snap.phase());
+        row.setLocation(snap.location());
+        row.setBizRefNo(snap.bizRefNo());
+        row.setPowerType(snap.powerType());
+        row.setBattery(snap.battery());
+        row.setMetricsJson(snap.metricsJson());
+        row.setCheckpointJson(snap.checkpointJson());
+        row.setCheckpointAt(snap.checkpointJson() == null ? null : now);
+        row.setLastReport(snap.lastReport() == null ? now : snap.lastReport());
+    }
+
+    // ------------------------------------------------------------------
+    // 设备档案
+    // ------------------------------------------------------------------
+
+    /** 台账档案 UPSERT：按设备号覆盖基础信息；首次上线时间只在第一次写。 */
+    public void upsertProfile(ProfileRecord p) {
+        if (p == null || p.deviceId() == null || p.deviceId().isBlank()) {
+            return;
+        }
+        try {
+            LocalDateTime now = LocalDateTime.now();
+            SimDeviceProfile row = profileMapper.selectOne(
+                    new QueryWrapper<SimDeviceProfile>().eq("device_id", p.deviceId()).last("limit 1"));
+            if (row == null) {
+                row = new SimDeviceProfile();
+                row.setDeviceId(p.deviceId());
+                row.setFirstOnline(now);
+                row.setCreateTime(now);
+            }
+            row.setDeviceType(p.deviceType());
+            row.setDeviceName(p.deviceName());
+            row.setDeptName(p.deptName());
+            row.setLocation(p.location());
+            row.setBedNo(p.bedNo());
+            row.setEquipmentId(p.equipmentId());
+            row.setPowerType(p.powerType());
+            row.setSpecJson(p.specJson());
+            row.setSource(p.source() == null ? "HIS_ROSTER" : p.source());
+            row.setRosterTime(now);
+            row.setLastOnline(now);
+            row.setUpdateTime(now);
+            if (row.getId() == null) {
+                profileMapper.insert(row);
+            } else {
+                profileMapper.updateById(row);
+            }
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 设备档案落库失败 {}: {}", p.deviceId(), e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 状态抽样曲线
+    // ------------------------------------------------------------------
+
+    /** 批量写状态抽样（每分钟一批，量级 = 设备台数）。 */
+    public void insertStateLogs(List<StateLogRecord> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        try {
+            for (StateLogRecord r : records) {
+                SimDeviceStateLog row = new SimDeviceStateLog();
+                row.setDeviceId(r.deviceId());
+                row.setDeviceType(r.deviceType());
+                row.setDeptName(r.deptName());
+                row.setState(r.state());
+                row.setPhase(r.phase());
+                row.setBattery(r.battery());
+                row.setMetricsJson(r.metricsJson());
+                row.setLogTime(r.logTime() == null ? LocalDateTime.now() : r.logTime());
+                stateLogMapper.insert(row);
+            }
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 状态抽样落库失败: {}", e.getMessage());
         }
     }
 
@@ -471,8 +571,21 @@ public class SimPersistService {
                               String extraJson, LocalDateTime eventTime) {
     }
 
-    public record SnapshotRecord(String deviceId, String deviceType, String state, String powerType,
-                                 Integer battery, String metricsJson, LocalDateTime lastReport) {
+    public record SnapshotRecord(String deviceId, String deviceType, String state, String phase,
+                                 String location, String bizRefNo, String powerType, Integer battery,
+                                 String metricsJson, String checkpointJson, LocalDateTime lastReport) {
+    }
+
+    /** 台账档案记录。 */
+    public record ProfileRecord(String deviceId, String deviceType, String deviceName, String deptName,
+                                String location, String bedNo, Long equipmentId, String powerType,
+                                String specJson, String source) {
+    }
+
+    /** 状态抽样记录。 */
+    public record StateLogRecord(String deviceId, String deviceType, String deptName, String state,
+                                 String phase, Integer battery, String metricsJson,
+                                 LocalDateTime logTime) {
     }
 
     // ------------------------------------------------------------------

@@ -18,6 +18,13 @@ public final class CertSeeder {
 
     private static final Logger log = LoggerFactory.getLogger(CertSeeder.class);
 
+    /**
+     * [封印 2026-11-29] 仿真侧不再调用 /emr/signCert/changePin：全库签名 PIN 已统一为 246813，
+     * 换 PIN 这件事只由库侧一次性处理。调用点已全部注释，这里再留一道开关兜底，
+     * 防止以后误加调用又把 HIS 的 PIN 洗回去。恢复时改回 true。
+     */
+    private static final boolean CHANGE_PIN_ENABLED = false;
+
     private final JsonHttp http;
     private final String pin;
     /** CA 端审核/签发；为空表示只提交申请、审批留给人工。 */
@@ -29,7 +36,8 @@ public final class CertSeeder {
 
     public CertSeeder(JsonHttp http, String pin, CaApprover caApprover) {
         this.http = http;
-        this.pin = pin == null || pin.isBlank() ? "123456" : pin;
+        // 兜底也用统一 PIN（246813）：123456 是 HIS 的系统初始口令，建出来的证书签不了
+        this.pin = pin == null || pin.isBlank() ? "246813" : pin;
         this.caApprover = caApprover;
     }
 
@@ -141,6 +149,8 @@ public final class CertSeeder {
     /**
      * 把系统下发的初始 PIN 换成本人 PIN：HIS 拒绝用初始口令签名（全网已知，等于没有二次确认）。
      * 已经换过的会报「PIN 错误」，按已就绪处理。
+     *
+     * <p>[封印 2026-11-29] 现由 {@link #CHANGE_PIN_ENABLED} 关闭：PIN 统一在库里处理，仿真不再换 PIN。
      */
     public boolean ensurePin(RoleSession doctor, String oldPin, String newPin) {
         return ensurePin(doctor, newPin, java.util.List.of(oldPin));
@@ -152,6 +162,11 @@ public final class CertSeeder {
      */
     public boolean ensurePin(RoleSession doctor, String newPin, java.util.List<String> oldPinCandidates) {
         if (doctor == null) {
+            return false;
+        }
+        // [封印 2026-11-29] 开关关闭时直接返回，绝不碰 /emr/signCert/changePin
+        if (!CHANGE_PIN_ENABLED) {
+            log.debug("改 PIN 已封印，跳过：{}", doctor.realName());
             return false;
         }
         String lastMessage = "";

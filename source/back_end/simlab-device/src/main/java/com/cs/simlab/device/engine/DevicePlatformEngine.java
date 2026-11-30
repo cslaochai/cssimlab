@@ -5,6 +5,7 @@ import com.cs.simlab.device.event.DeviceEventSink;
 import com.cs.simlab.device.device.AirDisinfector;
 import com.cs.simlab.device.device.AssetBeacon;
 import com.cs.simlab.device.device.BabyTag;
+import com.cs.simlab.device.device.BedOccupancyProvider;
 import com.cs.simlab.device.device.BedSensor;
 import com.cs.simlab.device.device.ColdChainDevice;
 import com.cs.simlab.device.device.DeliveryRobot;
@@ -18,6 +19,7 @@ import com.cs.simlab.device.device.PatientMonitor;
 import com.cs.simlab.device.device.SmartCabinet;
 import com.cs.simlab.device.roster.DeviceRosterEntry;
 import com.cs.simlab.device.roster.DeviceRosterProvider;
+import com.cs.simlab.device.state.DeviceStateStore;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -69,10 +71,14 @@ public class DevicePlatformEngine {
 
     private final DevicePlatformProperties props;
     private final ObjectProvider<DeviceRosterProvider> rosterProvider;
+    private final ObjectProvider<BedOccupancyProvider> bedOccupancyProvider;
     private final ObjectProvider<DeviceEventSink> eventSinkProvider;
+    private final ObjectProvider<DeviceStateStore> stateStoreProvider;
     /** 启动解析到的留痕回调；未装配时为 null，设备事件只走 MQTT。 */
     private DeviceEventSink eventSink;
     private final List<DeviceRuntime> devices = new CopyOnWriteArrayList<>();
+    /** 本轮台账档案（设备基础信息落 profile 表用）；兜底造数时为空。 */
+    private volatile List<DeviceRosterEntry> rosterEntries = List.of();
     /** 由 HIS 台账建起来的设备编号；反向对账只对这些负责，兜底造出来的设备不在此列。 */
     private final Set<String> rosterManaged = ConcurrentHashMap.newKeySet();
     private final AtomicLong startedAt = new AtomicLong();
@@ -84,10 +90,14 @@ public class DevicePlatformEngine {
 
     public DevicePlatformEngine(DevicePlatformProperties props,
                                 ObjectProvider<DeviceRosterProvider> rosterProvider,
-                                ObjectProvider<DeviceEventSink> eventSinkProvider) {
+                                ObjectProvider<BedOccupancyProvider> bedOccupancyProvider,
+                                ObjectProvider<DeviceEventSink> eventSinkProvider,
+                                ObjectProvider<DeviceStateStore> stateStoreProvider) {
         this.props = props;
         this.rosterProvider = rosterProvider;
+        this.bedOccupancyProvider = bedOccupancyProvider;
         this.eventSinkProvider = eventSinkProvider;
+        this.stateStoreProvider = stateStoreProvider;
         this.rnd = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
     }
 
@@ -130,11 +140,14 @@ public class DevicePlatformEngine {
                     log.error("HIS 设备台账不可用，本次不生成任何设备数据；台账恢复后由绑定巡检每 10 秒自动补上线");
                 }
             } else {
+                this.rosterEntries = roster;
                 createFromRoster(roster);
                 log.info("设备清单来自 HIS 台账：{} 台", devices.size());
             }
             // 设备串行建连要十几秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
             connectAll();
+            // 建连完成、开跑之前读检查点：机器人在途车次、输液泵剩余液量、扫描进度就地从这里续上
+            restoreStates();
             devices.forEach(this::wireSink);
             scheduleTicks();
         } catch (Exception e) {
@@ -197,10 +210,11 @@ public class DevicePlatformEngine {
                     case "gas" -> devices.add(new GasTerminal(props, scheduler, String.format("GAS-%02d", n),
                             "医用气体终端" + n, GAS_FLOORS[i % GAS_FLOORS.length], spec.getIntervalMs()));
                     case "bed" -> devices.add(new BedSensor(props, scheduler, String.format("BED-%02d", n),
-                            ICU_BEDS[i % ICU_BEDS.length], "住院楼6F-ICU", spec.getIntervalMs()));
+                            ICU_BEDS[i % ICU_BEDS.length], "住院楼6F-ICU", spec.getIntervalMs(), occupancyOrNull()));
                     case "monitor" -> devices.add(new PatientMonitor(props, scheduler, String.format("MON-%02d", n),
                             ICU_BEDS[i % ICU_BEDS.length], "住院楼6F-ICU",
-                            String.format("ZY-2026-%04d", 1000 + n), spec.getIntervalMs()));
+                            String.format("ZY-2026-%04d", 1000 + n), spec.getIntervalMs(),
+                            ICU_BEDS[i % ICU_BEDS.length], occupancyOrNull()));
                     case "dialysis" -> devices.add(new DialysisMachine(props, scheduler, String.format("HD-%02d", n),
                             "透析机" + n, spec.getIntervalMs()));
                     case "cabinet" -> devices.add(new SmartCabinet(props, scheduler, String.format("CAB-%02d", n),
@@ -219,6 +233,15 @@ public class DevicePlatformEngine {
                     default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot/ct/mri/dr/ultrasound）", type);
                 }
             }
+        }
+    }
+
+    /** 未装配 ADT 门禁时返回 null，设备保持原行为（脱离 HIS 排练时仍能出数）。 */
+    private BedOccupancyProvider occupancyOrNull() {
+        try {
+            return bedOccupancyProvider.getIfAvailable();
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -277,10 +300,10 @@ public class DevicePlatformEngine {
                     extraInterval("gas", 10_000));
             case "bed" -> new BedSensor(props, scheduler, no,
                     orElse(e.bedNo(), e.location()), orElse(e.location(), e.deptName()),
-                    extraInterval("bed", 5_000));
+                    extraInterval("bed", 5_000), occupancyOrNull());
             case "monitor" -> new PatientMonitor(props, scheduler, no,
                     orElse(e.location(), e.bedNo()), orElse(e.deptName(), ""), "",
-                    extraInterval("monitor", 5_000));
+                    extraInterval("monitor", 5_000), e.bedNo(), occupancyOrNull());
             case "dialysis" -> new DialysisMachine(props, scheduler, no,
                     orElse(e.deviceName(), no), extraInterval("dialysis", 5_000));
             case "cabinet" -> new SmartCabinet(props, scheduler, no,
@@ -458,6 +481,45 @@ public class DevicePlatformEngine {
             list.add(d.snapshot());
         }
         return list;
+    }
+
+    /** 留痕层遍历运行时用（快照/检查点落库）：只读拷贝，外部别改集合。 */
+    public List<DeviceRuntime> runtimes() {
+        return List.copyOf(devices);
+    }
+
+    /** 本轮从 HIS 台账拿到的设备档案；兜底造数时为空，profile 表只按台账写。 */
+    public List<DeviceRosterEntry> rosterEntries() {
+        return rosterEntries;
+    }
+
+    /**
+     * 启动恢复：建连后、开跑前把检查点读回来。
+     *
+     * <p>顺序很重要——先建连再恢复，恢复时发的"续跑"事件才有人收；恢复失败只 warn，
+     * 这台设备按初始态上线，不能让一台设备读不出检查点就整个设备池起不来。
+     */
+    private void restoreStates() {
+        DeviceStateStore store = stateStoreProvider.getIfAvailable();
+        if (store == null) {
+            log.info("未装配设备状态存储，本次按初始态启动");
+            return;
+        }
+        int resumed = 0;
+        for (DeviceRuntime d : devices) {
+            try {
+                Map<String, Object> cp = store.loadCheckpoint(d.getId());
+                if (cp != null && d.restoreCheckpoint(cp)) {
+                    resumed++;
+                    log.info("{} 已从检查点续跑：phase={}", d.getId(), d.phase());
+                }
+            } catch (Exception e) {
+                log.warn("{} 检查点恢复异常：{}", d.getId(), e.getMessage());
+            }
+        }
+        if (resumed > 0) {
+            log.info("设备状态恢复：{} 台从检查点续跑，其余按初始态上线", resumed);
+        }
     }
 
     /** 把留痕回调接到单台设备；未装配回调时为空操作。 */

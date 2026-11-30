@@ -30,20 +30,58 @@ public class SimController {
     private final InfusionService infusion;
     private final RobotDispatchDemandService robotDispatch;
     private final InspectionSimService inspectionSim;
+    private final InpatientWardService wardService;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
     public SimController(BizSimulationEngine engine, JourneyService journey,
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
-                         InspectionSimService inspectionSim, BizSimProperties props,
-                         ObjectMapper objectMapper) {
+                         InspectionSimService inspectionSim, InpatientWardService wardService,
+                         BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
         this.infusion = infusion;
         this.robotDispatch = robotDispatch;
         this.inspectionSim = inspectionSim;
+        this.wardService = wardService;
         this.props = props;
         this.objectMapper = objectMapper;
+    }
+
+    /**
+     * 护理排班仿真：按科室护士长账号铺班 → 片区科护士长审核 → 护理部主任备案。
+     *
+     * <p>异步：80 个病区 × 2 周要写几千格，HTTP 同步等会超时。起完立刻返回，
+     * 进度与每个病区的结果走 /nurse-roster/status。
+     */
+    @PostMapping("/nurse-roster/run")
+    public Map<String, Object> nurseRosterRun(@RequestParam(required = false) Long wardId,
+                                              @RequestParam(required = false) Long deptId,
+                                              @RequestParam(defaultValue = "0") int weeks,
+                                              @RequestParam(defaultValue = "true") boolean audit,
+                                              @RequestParam(defaultValue = "true") boolean file) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(journey.nurseRoster().runAsync(wardId, deptId, weeks, audit, file));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 铺班进度：跑到第几个病区、上一次每个病区的提交/审核/备案结果。 */
+    @GetMapping("/nurse-roster/status")
+    public Map<String, Object> nurseRosterStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.nurseRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
     }
 
     /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
@@ -67,6 +105,21 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.enrollOnePerson());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 员工离职全流程：建医生 → CA 签发证书 → 办理离职 → 停账号、吊销证书、医务科备案。 */
+    @PostMapping("/hr/leave/run")
+    public Map<String, Object> hrLeaveRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("message", "已执行");
+            out.put("data", journey.employeeLeave());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());
@@ -276,7 +329,26 @@ public class SimController {
 
     @GetMapping("/journey/status")
     public Map<String, Object> journeyStatus() {
-        return journey.status();
+        Map<String, Object> m = journey.status();
+        m.put("wardWatch", wardService.statusMap());
+        return m;
+    }
+
+    /**
+     * 住院状态机手动触发一轮：准入新收 + 在途患者对账推进。
+     * 页面只读观察，不暴露单独开嘱/出院按钮；这里只是把定时巡检立即跑一遍。
+     */
+    @PostMapping("/journey/inpatient/ward/sweep")
+    public Map<String, Object> inpatientWardSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", wardService.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
     }
 
     /**

@@ -10,6 +10,7 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +35,8 @@ public class BizAutoStarter implements ApplicationRunner {
     private final InfusionService infusion;
     private final RobotDispatchDemandService robotDispatch;
     private ScheduledExecutorService retry;
+    /** 护理排班补铺：独立节拍，不受门诊链路「启动成功就停重试」影响。 */
+    private ScheduledExecutorService rosterTick;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
                           InfusionService infusion, RobotDispatchDemandService robotDispatch) {
@@ -46,6 +49,7 @@ public class BizAutoStarter implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
+        startNurseRoster();
         // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
         // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
         boolean anyAuto = props.isAutoStart()
@@ -117,8 +121,39 @@ public class BizAutoStarter implements ApplicationRunner {
         }
     }
 
+    /**
+     * 护理排班自动补铺。
+     *
+     * <p>补的是「本周 + 下周」：真实护士长每周都要排下一周，仿真进程常驻过夜时，
+     * 周一零点过后上一周就作废了，没人补就是全病区空岗。铺班是幂等的（只填空缺格），
+     * 所以这里按小时巡检，已发布周只会得到一句「无草稿」就过。
+     *
+     * <p>关掉：{@code cs-sim.nurse-roster.auto=false}。
+     */
+    private void startNurseRoster() {
+        if (!props.getNurseRoster().isEnabled() || !props.getNurseRoster().isAuto()) {
+            return;
+        }
+        rosterTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-nurse-roster"));
+        rosterTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = journey.nurseRoster().runAsync(null, null, 0, true, true);
+                if (r.get("code") instanceof Integer code && code == 200) {
+                    log.info("护理排班巡检已触发（本周 + 未来周）");
+                } else {
+                    log.info("护理排班巡检跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("护理排班巡检未成功：{}", e.getMessage());
+            }
+        }, 90, 60 * 60, TimeUnit.SECONDS);
+    }
+
     @PreDestroy
     public void close() {
         shutdown();
+        if (rosterTick != null) {
+            rosterTick.shutdownNow();
+        }
     }
 }

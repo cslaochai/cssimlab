@@ -139,6 +139,34 @@
     </div>
   </div>
 
+  <div class="panel">
+    <h2>超时催办办理 · 草稿待办由仿真定时巡检自动办结（只读，不提供手动办理按钮）</h2>
+    <div class="foot" id="dw-sub" style="margin:4px 0 12px">正在读取催办办理状态…</div>
+    <div class="cards">
+      <div class="card"><div class="k">本轮待办</div><div class="v" id="dw-scanned">—</div><div class="f">名下草稿超时消息</div></div>
+      <div class="card"><div class="k">已办理</div><div class="v ok" id="dw-handled">—</div><div class="f">门诊结诊 / 文书提交</div></div>
+      <div class="card"><div class="k">未办成</div><div class="v" id="dw-failed">—</div><div class="f" id="dw-failed-f">失败原因见下表</div></div>
+    </div>
+    <table>
+      <thead><tr><th>类型</th><th>患者</th><th>办理医生</th><th>结果</th><th>说明</th></tr></thead>
+      <tbody id="dw-rows"><tr><td colspan="5" class="foot">本轮暂无办理动作</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>在院仿真患者 · 住院状态机跨轮次推进（只读，不提供开嘱/出院按钮）</h2>
+    <div class="foot" id="wd-sub" style="margin:4px 0 12px">正在读取在院患者…</div>
+    <div class="cards">
+      <div class="card"><div class="k">当前在院</div><div class="v" id="wd-inward">—</div><div class="f">状态机在途实例</div></div>
+      <div class="card"><div class="k">本轮新收</div><div class="v ok" id="wd-admitted">—</div><div class="f">建档占床入院</div></div>
+      <div class="card"><div class="k">阶段推进</div><div class="v ok" id="wd-advanced">—</div><div class="f">开嘱/校对/评估/执行</div></div>
+      <div class="card"><div class="k">已出院</div><div class="v ok" id="wd-discharged">—</div><div class="f">结算出院释放床位</div></div>
+    </div>
+    <table>
+      <thead><tr><th>患者</th><th>床位</th><th>病区</th><th>阶段</th><th>下一步</th><th>在院时长</th></tr></thead>
+      <tbody id="wd-rows"><tr><td colspan="6" class="foot">暂无在院仿真患者</td></tr></tbody></table>
+  </div>
+
   <div class="panel" id="ins-panel">
     <div class="row" style="justify-content:space-between">
       <div>
@@ -197,6 +225,13 @@
 const $ = id => document.getElementById(id);
 const fmt = n => n === undefined || n === null ? '—' : n.toLocaleString('zh-CN');
 const badCls = (v, fn) => (v == null || Number.isNaN(v)) ? '' : fn(v) ? 'bad' : '';
+
+const WARD_STAGE_LABELS = {
+  ADMITTED: '已入院', ORDER_WRITTEN: '医嘱已开立', ORDER_VERIFIED: '医嘱已校对',
+  ASSESSED: '入院评估', NURSING_RECORDED: '首班护理', ORDERS_EXECUTED: '医嘱执行',
+  BILLED: '账单核对', SETTLED: '已结算', DISCHARGED: '已出院',
+};
+const stageLabel = stage => WARD_STAGE_LABELS[stage] || stage || '—';
 
 /** 拉取监护仪实时快照，渲染数值卡片与三通道波形。 */
 async function renderMonitors() {
@@ -316,6 +351,28 @@ function render(s) {
   $('fails').innerHTML = fails.length
     ? fails.map(r => `<tr><td>${r.time}</td><td>${r.step}</td><td class="bad">${r.reason}</td></tr>`).join('')
     : '<tr><td colspan="3" class="foot">暂无中断</td></tr>';
+
+  const dw = s.draftWatch || {};
+  $('dw-sub').textContent = dw.skipped ? dw.skipped : '每 5 分钟巡检一次医生名下草稿超时待办，用医生本人 token 调 HIS 结诊/提交';
+  $('dw-scanned').textContent = fmt(dw.scanned);
+  $('dw-handled').textContent = fmt(dw.handled);
+  $('dw-failed').textContent = fmt(dw.failed);
+  const dwActions = dw.actions || [];
+  $('dw-rows').innerHTML = dwActions.length
+    ? dwActions.map(a => `<tr><td>${a.kind || ''}</td><td>${a.patientName || '—'}</td><td>${a.doctorName || '—'}</td><td class="${a.ok ? 'ok' : 'bad'}">${a.ok ? '成功' : '失败'}</td><td>${a.result || ''}</td></tr>`).join('')
+    : '<tr><td colspan="5" class="foot">本轮暂无办理动作</td></tr>';
+
+  const wd = s.wardWatch || {};
+  const wdWatch = wd.watch || {};
+  $('wd-sub').textContent = wdWatch.skipped ? wdWatch.skipped : '每轮回读 HIS 住院列表对账，再按阶段推进在院患者';
+  $('wd-inward').textContent = fmt(wd.inWard);
+  $('wd-admitted').textContent = fmt(wdWatch.admitted);
+  $('wd-advanced').textContent = fmt(wdWatch.advanced);
+  $('wd-discharged').textContent = fmt(wdWatch.discharged);
+  const wdPatients = wd.patients || [];
+  $('wd-rows').innerHTML = wdPatients.length
+    ? wdPatients.map(p => `<tr><td>${p.patientName || '—'}</td><td>${p.bedNo || '—'}</td><td>${p.wardName || '—'}</td><td>${stageLabel(p.stage)}</td><td>${p.nextAction || ''}</td><td>${p.hoursInWard != null ? p.hoursInWard + 'h' : '—'}</td></tr>`).join('')
+    : '<tr><td colspan="6" class="foot">暂无在院仿真患者</td></tr>';
 }
 
 async function startWith(conc, min) {

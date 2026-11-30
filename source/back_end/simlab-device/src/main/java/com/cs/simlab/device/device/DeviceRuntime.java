@@ -381,6 +381,39 @@ public abstract class DeviceRuntime implements AutoCloseable {
         return type;
     }
 
+    /**
+     * 仿真阶段（机器人装货/配送/等梯/签收、检查设备扫描/重建中、输液泵输液中…）。
+     * 对外状态 state 只有 IDLE/RUNNING/ALARM 三个值，看板要靠 phase 区分车到底在干什么。
+     */
+    public String phase() {
+        return null;
+    }
+
+    /**
+     * 续跑检查点：把"进程重启后能接着跑"的字段导出来，由留痕层落库。
+     *
+     * <p>默认只导出对外状态和当刻指标；有内部时序的设备（机器人、检查设备、输液泵）
+     * 覆盖本方法，把阶段截止时间、节点、剩余液量等一起带上，重启才能原地续跑而不是从头发车。
+     */
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>();
+        cp.put("state", state);
+        cp.put("metrics", metrics);
+        Integer pct = batteryPct();
+        if (pct != null) {
+            cp.put("battery", pct);
+        }
+        return cp;
+    }
+
+    /**
+     * 按检查点恢复。返回 true 表示这台设备确实从检查点续跑了；
+     * 默认 false（不支持续跑的设备按初始态上线，不做假恢复）。
+     */
+    public boolean restoreCheckpoint(Map<String, Object> checkpoint) {
+        return false;
+    }
+
     /** 给 REST/监控用的实时快照。 */
     public Map<String, Object> snapshot() {
         Map<String, Object> m = new LinkedHashMap<>();

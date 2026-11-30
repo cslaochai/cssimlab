@@ -13,6 +13,7 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.ObjectProvider;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -58,6 +59,7 @@ public class InspectionSimService {
     private static final int FLAG_ABNORMAL = 2;
 
     private final BizSimProperties props;
+    private final ObjectProvider<InspectionMqBridge> mqBridge;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final SecureRandom random = new SecureRandom();
 
@@ -73,8 +75,9 @@ public class InspectionSimService {
     private AuthClient auth;
     private Session session;
 
-    public InspectionSimService(BizSimProperties props) {
+    public InspectionSimService(BizSimProperties props, ObjectProvider<InspectionMqBridge> mqBridge) {
         this.props = props;
+        this.mqBridge = mqBridge;
     }
 
     @PostConstruct
@@ -134,10 +137,14 @@ public class InspectionSimService {
             j.deptName = payload.path("inspectionDeptName").asText("");
             j.clinicalDiagnosis = payload.path("clinicalDiagnosis").asText("");
             if (arrived) {
-                j.arriveAt = Instant.now();
-                j.dueAt = j.arriveAt.plus(Duration.ofMinutes(randomDurationMinutes()));
-                j.state = Job.QUEUED;
-                j.lastError = "";
+                // 重复投递的 ARRIVED（HIS 崩溃补发）不能重置排队计时，否则这单永远排不完
+                boolean alreadyQueued = Job.QUEUED.equals(j.state) && j.dueAt != null;
+                if (!alreadyQueued) {
+                    j.arriveAt = Instant.now();
+                    j.dueAt = j.arriveAt.plus(Duration.ofMinutes(randomDurationMinutes()));
+                    j.state = Job.QUEUED;
+                    j.lastError = "";
+                }
             } else if (j.arriveAt == null) {
                 j.state = Job.ASSIGNED;
             }
@@ -192,6 +199,18 @@ public class InspectionSimService {
         body.put("source", "simlab");
 
         String bodyText = body.toString();
+
+        // MQ 通道：结果直接发到 his/sim/exam/result，HIS 订阅回填；不再回调 HIS REST
+        if ("mq".equalsIgnoreCase(cfg.getTransport())) {
+            boolean published = mqBridge.getObject().publishResult(body);
+            if (published) {
+                onSuccess(job, finding);
+            } else {
+                onFailure(job, "MQ 未连接，结果未发布", "回调失败");
+            }
+            return;
+        }
+
         byte[] bytes = bodyText.getBytes(StandardCharsets.UTF_8);
         String timestamp = String.valueOf(System.currentTimeMillis());
         String nonce = HexFormat.of().formatHex(random.generateSeed(16));
@@ -209,41 +228,48 @@ public class InspectionSimService {
             HttpResponse<String> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             boolean ok = resp.statusCode() / 100 == 2 && resp.body() != null && resp.body().contains("\"code\":200");
             if (ok) {
-                job.state = Job.DONE;
-                job.finishedAt = Instant.now();
-                job.finding = finding;
-                completed.increment();
-                addRecent(job, "已回传");
-                log.info("检查结果已回调 HIS：{} {}（{}）", job.recordNo, job.itemName, job.patientName);
+                onSuccess(job, finding);
             } else {
-                job.retries++;
-                job.lastError = "HTTP " + resp.statusCode() + " " + abbreviate(resp.body());
-                if (job.retries >= cfg.getMaxRetries()) {
-                    job.state = Job.FAILED;
-                    failed.increment();
-                    addRecent(job, "回调失败");
-                    log.warn("检查结果回调失败（已达重试上限）：{} {}", job.recordNo, job.lastError);
-                } else {
-                    job.dueAt = Instant.now().plus(Duration.ofMinutes(2L * job.retries));
-                    log.warn("检查结果回调失败，第 {} 次重试：{} {}", job.retries, job.recordNo, job.lastError);
-                }
+                onFailure(job, "HTTP " + resp.statusCode() + " " + abbreviate(resp.body()), "回调失败");
             }
         } catch (Exception e) {
-            job.retries++;
-            job.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
-            if (job.retries >= cfg.getMaxRetries()) {
-                job.state = Job.FAILED;
-                failed.increment();
-                addRecent(job, "回调异常");
-            } else {
-                job.dueAt = Instant.now().plus(Duration.ofMinutes(2L * job.retries));
-            }
-            log.warn("检查结果回调异常：{} {}", job.recordNo, job.lastError);
+            onFailure(job, e.getClass().getSimpleName() + ": " + e.getMessage(), "回调异常");
         }
     }
 
-    /** 崩溃恢复：拉 HIS 已签到(2)/检查中(3) 且无结果的单子补齐队列。 */
+    /** 结果已成功交给 HIS（HTTP 2xx 或 MQ 已发布）。 */
+    private void onSuccess(Job job, Finding finding) {
+        job.state = Job.DONE;
+        job.finishedAt = Instant.now();
+        job.finding = finding;
+        completed.increment();
+        addRecent(job, "已回传");
+        log.info("检查结果已回传 HIS：{} {}（{}）", job.recordNo, job.itemName, job.patientName);
+    }
+
+    /** 回传失败：按重试次数退避，超过上限置 FAILED。 */
+    private void onFailure(Job job, String error, String recentLabel) {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        job.retries++;
+        job.lastError = error;
+        if (job.retries >= cfg.getMaxRetries()) {
+            job.state = Job.FAILED;
+            failed.increment();
+            addRecent(job, recentLabel);
+            log.warn("检查结果回传失败（已达重试上限）：{} {}", job.recordNo, job.lastError);
+        } else {
+            job.dueAt = Instant.now().plus(Duration.ofMinutes(2L * job.retries));
+            log.warn("检查结果回传失败，第 {} 次重试：{} {}", job.retries, job.recordNo, job.lastError);
+        }
+    }
+
+    /** 崩溃恢复：拉 HIS 已签到(2)/检查中(3) 且无结果的单子补齐队列。MQ 模式下不走这里。 */
     private void reconcile() {
+        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
+        if ("mq".equalsIgnoreCase(cfg.getTransport())) {
+            log.info("检查仿真 MQ 模式：不拉 HIS 列表对账，在检单子由 HIS 端定时重发 ARRIVED 补齐");
+            return;
+        }
         try {
             ensureLogin();
             ObjectNode body = objectMapper.createObjectNode();

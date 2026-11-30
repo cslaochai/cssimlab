@@ -103,8 +103,9 @@ public final class InpatientDayScenarios {
                         doctor.deptId(), "");
                 nurseCert = certSeeder.ensureIssued(itadmin, nurse.employeeId(), nurse.realName(),
                         nurse.deptId(), "");
-                certSeeder.ensurePin(doctor, signPin, List.of("123456"));
-                certSeeder.ensurePin(nurse, signPin, List.of("123456"));
+                // [封印 2026-11-29] 不再调用 /emr/signCert/changePin：PIN 已在库里统一为 246813
+                // certSeeder.ensurePin(doctor, signPin, List.of("123456"));
+                // certSeeder.ensurePin(nurse, signPin, List.of("123456"));
             } catch (Exception e) {
                 cert.put("error", e.getMessage());
             }

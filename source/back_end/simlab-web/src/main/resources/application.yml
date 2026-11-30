@@ -64,13 +64,18 @@ cs-platform:
   infusion-low-battery-pct: 20
 
   # 物流机器人（送药 AGV）电池：行进 %/小时、每 kg 加价、待命 %/小时、回桩充电 %/小时。
-  # 演示口径"一天一充"：4%/h = 空载满跑 25 小时；0.083%/h = 待命一天掉 2%；75%/h = 1 小时回充到 95%。
-  # 载重每加 1kg 每小时多耗 0.08 个点：满载 12kg 约 5%/h，续航缩到 20 小时——重载略费电，不是翻倍。
-  # 想贴近真机（标称 8~10 小时）就把 drain 调到 10~12；想看"低电回桩"演得快就调到 30。
-  robot-battery-drain-per-hour: 4
-  robot-battery-load-factor-per-kg: 0.08
-  robot-battery-idle-drain-per-hour: 0.083
-  robot-battery-charge-per-hour: 75
+  # 标定基线是「可用电量 95%→20% 共 75 个点」：
+  # 空载 3.1%/h → 75/3.1 ≈ 24 小时，空车连跑一天才见底，符合"一天一充"的巡检口径。
+  # 载重追加 0.25%/h/kg → 满载 15kg 加 3.75，整机 6.85%/h，满负荷约 11 小时就得回桩。
+  # 典型一天（跑 16 小时、平均载重 6kg、待机 8 小时）≈ 16×4.6 + 8×0.5 = 77 个点，正好一天一充。
+  # 待命 0.5%/h：终端、激光雷达、待机电源常开，夜间 10 小时掉 5 个点，早班开机肉眼可见。
+  # 回桩 45%/h：20%→95% 约 1 小时 40 分，比真机桩快一点，但不至于让车整天挂在桩上。
+  robot-battery-drain-per-hour: 3.1
+  robot-battery-load-factor-per-kg: 0.25
+  robot-battery-idle-drain-per-hour: 0.5
+  robot-battery-charge-per-hour: 45
+  # 充电只由"电量低于 20%"触发（就是上面 drain() 里那条硬规则），不在待命时机会充电：
+  # 闲置就补电会让整队车长期挂在桩上，调度无车可派。
 
   # 事件强度倍数：1 = 真实节奏（几天才一次故障）；10 = 演示加速，一分钟能看到告警
   event-scale: 1
@@ -223,6 +228,8 @@ cs-sim:
       username: xuedonglu      # 临床药师（处方审核权限）
     - role: itadmin
       username: jianglinhao    # 信息科管理员（签名证书办理/吊销）
+    - role: hr
+      username: tanxiangli     # 医务调配员（员工管理新增/离职；发离职备案前先切到 10045 岗位）
     - role: lab
       username: yaoyue         # 医学检验科 检验技师
     - role: bloodbank
@@ -254,6 +261,103 @@ cs-sim:
     # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
     # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
     # 顶出来的 403 会污染走查结论。
+
+  # ───────────── 住院在院状态机：跨轮次推进在院患者 ─────────────
+  # 真实住院不是点一下从入院到出院：入院后跨班次陆续开嘱、校对、评估、护理巡视、执行计费，
+  # 条件成熟才结算出院。每轮回读 HIS 住院列表对账（在院为准），再按阶段推下一步；编排上下文
+  # 落 hn_simlab 留痕库，业务事实以 HIS 为准，仿真不直连 HIS 库。
+  inpatient-ward:
+    enabled: false                # 默认关：先确认门诊/岗位就绪再开；打开后按轮次自动收人推进
+    watch-minutes: 5              # 状态机巡检间隔（分钟）
+    max-in-ward: 3                # 同时在院仿真患者上限，床位/医护是硬约束，超了本轮不收
+    new-admit-per-round: 1        # 每轮最多新收几位，积压慢慢消化
+    min-stage-gap-minutes: 2      # 相邻阶段最小间隔（仿真压缩口径），不到间隔本轮停留
+    discharge-after-hours: 2      # 入院满多少小时才允许结算出院；要贴近真实可调到 24~72
+    cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
+    max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
+
+  # ───────────── 病区护理排班：护士长铺班 → 科护士长审核 → 护理部备案 ─────────────
+  # 这不是一个超级账号统铺：HIS 三步要三个岗位的权限，且拒「自己提交自己审核」。
+  # 所以按科室配本科室护士长账号（同步自 sys_employee_post role_id=10 + sys_user），
+  # 片区审核人同步自 sys_department.nursing_auditor_id，备案固定护理部主任。
+  # 口令统一走 cs-sim.password（123456）。某科室没配账号 = 该科不排，不拿别科顶。
+  nurse-roster:
+    enabled: true
+    # 起来先手动跑一次看效果；确认没问题再改 true，每小时巡检补「本周+下周」
+    auto: false
+    weeks: 2
+    # 单次最多铺几个病区（0=不限）。先跑一个片区时改 8 之类
+    max-wards: 0
+    # 只铺这些科室（空=配置里有护士长账号的全部）
+    dept-ids: []
+    director: chenmengyu    # 护理部主任 陈梦玉（备案）
+    dispatcher: shenxiuying  # 护理调配员 沈秀莹（岗位到期续聘：org:employee:add 只有调配员有）
+    # 每日班次定额：班次名 → 人数。病区班次册里没有的班次自动跳过
+    posts:
+      "[护理主班]": 1
+      "[护理白班]": 2
+      "[护理帮班]": 1
+      "[护理前夜班]": 1
+      "[护理后夜班]": 1
+    # 科室ID → 护士长账号（46 个科室；呼吸/消化/心内/骨科/护理部有兼职账号，取主账号）
+    head-nurses:
+      "19580003": mengyuni    # 呼吸内科
+      "19580004": kongxinyu    # 消化内科
+      "19580005": caoyaxia    # 心血管内科
+      "19580006": xusue    # 神经内科
+      "19580007": xiangmengzhen    # 内分泌科
+      "19580008": hongfanglin    # 肾内科
+      "19580009": huanglanlin    # 血液内科
+      "19580010": zhuxiajun    # 风湿免疫科
+      "19580011": helinzhen    # 老年病科
+      "19580013": shenmeidan    # 普通外科
+      "19580014": kanglinglan    # 骨科
+      "19580016": qiandanqin    # 心胸外科
+      "19580017": fengchunqing    # 泌尿外科
+      "19580018": mengjiedan    # 烧伤整形外科
+      "19580019": zhulinghui    # 血管外科
+      "19580020": penglanrong    # 肝胆外科
+      "19580022": liyanjun    # 妇科
+      "19580023": rendongjuan    # 产科
+      "19580024": pengdonglian    # 生殖医学中心
+      "19580026": yanaihua    # 小儿内科
+      "19580027": dumeijing    # 小儿外科
+      "19580028": caixueping    # 新生儿科
+      "19580030": luoxiamei    # 眼科
+      "19580031": maojingrong    # 耳鼻喉科
+      "19580032": huyuexia    # 口腔科
+      "19580033": yaohaihong    # 皮肤科
+      "19580050": lisini    # 重症医学科(ICU)
+      "19580053": weidongmei    # 中医内科
+      "19580054": qiwenwei    # 中医骨伤科
+      "19580055": yinxueyuan    # 针灸推拿科
+      "19580056": leilinteng    # 中医妇科
+      "19580057": herongxia    # 中医儿科
+      "19580059": wentingyuan    # 肿瘤内科
+      "19580060": fansixin    # 肿瘤外科
+      "19580062": cenwenna    # 安宁疗护病房
+      "19580064": houwenping    # 精神科门诊
+      "19580065": lujingyan    # 临床心理科
+      "19580066": liuqinjun    # 睡眠医学中心
+      "19580070": guoyuying    # 肝病科
+      "19580078": luoshuying    # 护理部
+      "19580086": qiujieqi    # 全科医学科
+      "19580087": xiehongqi    # 甲乳外科
+      "19580088": xuejunshun    # 肛肠外科
+      "19580089": xuxuehua    # 产前诊断中心
+      "19580090": liuyahong    # 儿童保健科
+      "19580091": tangxiaorong    # 医疗美容科
+    # 片区科室ID → 科护士长账号（9 个片区，与 nursing_auditor_id 一一对应）
+    auditors:
+      "19580002": yangmeimei    # 内科系统
+      "19580012": zhouyufen    # 外科系统
+      "19580021": zhenglanfang    # 妇产科系统
+      "19580025": cuitinglan    # 儿科系统
+      "19580047": qinyarong    # 急危重症中心
+      "19580052": heyanqing    # 中医科系统
+      "19580058": xuxinmin    # 肿瘤科系统
+      "19580063": caoronglu    # 精神心理科
+      "19580067": panxiayu    # 感染疾病科
 
   # ───────────── 门诊链路：多科室排班矩阵 ─────────────
   # HIS 的门诊岗位是「角色 × 科室」：分诊护士(10020)与医生(10013)都是 data_scope=3（本科室），
@@ -310,6 +414,15 @@ cs-sim:
     # 按品种覆盖安全线（真实医院按品规设高低储，这里先只给默认值）
     # stock-watch-lines:
     #   维生素C片: 50
+
+    # 超时催办办理：HIS 定时任务只发催办站内信，草稿仍挂在书写人名下；这里每 N 分钟把
+    # 池内医生名下的草稿超时待办捞出来，用医生本人 token 真实调 HIS 结诊/提交接口办理，
+    # 病历日志、签名锚点、待办闭环都由 HIS 落账，仿真侧只留办理环节痕迹。
+    draft-watch: true
+    draft-watch-minutes: 5
+    draft-watch-max-per-sweep: 5      # 一轮最多办 5 份，积压慢慢消化，别一次清空刷屏
+    draft-watch-cooldown-minutes: 30  # 同一份失败后冷却 30 分钟，避免每轮撞同一个报错
+
     # 医生签名 PIN（不能是系统初始口令 123456，HIS 会拒签）
     sign-pin: "246813"
     previous-sign-pin: ""
@@ -822,8 +935,8 @@ cs-sim:
     # 建单节奏按车队产能倒推，不是拍脑袋：一趟 350s 配送 + 约 100s 空载返程 ≈ 450s 占用，
     # 10 台车满负荷约 1 单/45s。原来 90~240s（均值 165s）只有 27% 利用率，车大部分在待命；
     # 35~70s（均值 52s）对应约 85%，高峰排 1~2 单在待调度队列，接近真实病区高峰的补货节奏。
-    interval-min-seconds: 35
-    interval-max-seconds: 70
+    interval-min-seconds: 25
+    interval-max-seconds: 45
     backlog-ratio: 1.5          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例；1.5=10 台最多排 15 单
     night-urgent-ratio: 0.5     # 夜间把常规单升级为急送的概率
     # 线路池按站点编码配（HIS biz_robot_station.station_code）；楼层、来源类型、总重由 HIS 推导
@@ -898,6 +1011,12 @@ cs-sim:
     reconcile-on-start: true
     max-retries: 3
     poll-interval-seconds: 30
-
+    # 传输方式：mq = 订阅 EMQX 任务、结果回写 EMQX（HIS 订阅回填，不再 REST 回调）；http = 原直连
+    transport: mq
+    mq-broker: tcp://192.168.88.132:1883
+    mq-client-id: his-simlab-inspection
+    mq-task-topic: his/sim/exam/task
+    mq-result-topic: his/sim/exam/result
+    mq-qos: 1
 
 

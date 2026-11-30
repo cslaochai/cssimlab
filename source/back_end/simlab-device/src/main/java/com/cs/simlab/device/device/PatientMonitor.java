@@ -70,6 +70,11 @@ public class PatientMonitor extends DeviceRuntime {
     private final String bed;
     private final String ward;
     private final String patientNo;
+    /** 台账床号（与 location 分开存：bed 里可能是"消化内科一病区 14床"整串位置）。 */
+    private final String bedNo;
+    /** 空床门禁：床上没有在院患者时监护仪停机，不产生任何患者体征/波形。 */
+    private final BedOccupancyProvider occupancy;
+    private volatile boolean standby;
 
     /** 每 tick 进入一次病理状态的概率，由"每小时几次"换算而来。 */
     private final double abnormalProb;
@@ -109,10 +114,18 @@ public class PatientMonitor extends DeviceRuntime {
 
     public PatientMonitor(DevicePlatformProperties props, ScheduledExecutorService scheduler, String id,
                           String bed, String ward, String patientNo, long intervalMs) throws MqttException {
+        this(props, scheduler, id, bed, ward, patientNo, intervalMs, null, null);
+    }
+
+    public PatientMonitor(DevicePlatformProperties props, ScheduledExecutorService scheduler, String id,
+                          String bed, String ward, String patientNo, long intervalMs,
+                          String bedNo, BedOccupancyProvider occupancy) throws MqttException {
         super(props, scheduler, "monitor", id, intervalMs);
         this.bed = bed;
         this.ward = ward;
         this.patientNo = patientNo;
+        this.bedNo = bedNo;
+        this.occupancy = occupancy;
         this.abnormalProb = probPerTick(props.getMonitorVitalAbnormalPerHour(), false, props.getEventScale());
         this.waveEnabled = props.isMonitorWaveEnabled();
         this.waveIntervalMs = props.getMonitorWaveIntervalMs();
@@ -147,6 +160,17 @@ public class PatientMonitor extends DeviceRuntime {
     @Override
     protected void step() {
         long now = System.currentTimeMillis();
+
+        // ADT 门禁：床上没有在院患者，监护仪停机（IDLE），不发数值也不发波形。
+        // 不能发 0/0/0——那会被 HIS 判成心脏停搏/血氧为零，反而是更严重的假告警。
+        Boolean occupied = occupancy == null ? null : occupancy.hasPatient(bed, bedNo);
+        if (Boolean.FALSE.equals(occupied) || (occupied == null && standby)) {
+            enterStandby();
+            return;
+        }
+        if (standby) {
+            leaveStandby();
+        }
 
         // 异常期结束：目标回到基础值，读数靠惯性慢慢回落，报警等回到正常区间再撤
         if (condition != null && now > conditionUntil) {
@@ -210,6 +234,38 @@ public class PatientMonitor extends DeviceRuntime {
         values.put("respPattern", respPattern.name());
 
         publishTelemetry(values, alarming ? alarmCode : null, alarming ? alarmLevel : null);
+    }
+
+    /** 空床停机：状态转 IDLE，清掉在途病理状态与报警，不再推任何读数/波形。 */
+    private void enterStandby() {
+        if (!standby) {
+            standby = true;
+            condition = null;
+            alarming = false;
+            alarmCode = null;
+            alarmLevel = 0;
+            updateState("IDLE");
+            log.info("{} 床位 {} 无在院患者，监护仪转入待机（不采集体征/波形）", id, bed);
+        }
+    }
+
+    /** 床位重新分配患者：从基础体征重新开始，不继承上一位患者的病理状态。 */
+    private void leaveStandby() {
+        standby = false;
+        condition = null;
+        alarming = false;
+        alarmCode = null;
+        alarmLevel = 0;
+        heartRate = 68 + rnd.nextDouble(0, 20);
+        spo2 = 96 + rnd.nextDouble(0, 2);
+        sbp = 108 + rnd.nextDouble(0, 26);
+        dbp = 68 + rnd.nextDouble(0, 14);
+        respRate = 15 + rnd.nextDouble(0, 3);
+        tempC = 36.4 + rnd.nextDouble(0, 0.5);
+        rhythm = Rhythm.SINUS;
+        respPattern = RespPattern.NORMAL;
+        resetTargets();
+        log.info("{} 床位 {} 已分配在院患者，监护仪恢复采集", id, bed);
     }
 
     private void startCondition(long now) {
@@ -380,7 +436,7 @@ public class PatientMonitor extends DeviceRuntime {
 
     /** 波形批次：把本批 ECG/RESP/PLETH 采样推到独立 /wave 主题；数值遥测仍走 5 秒一拍。 */
     private void emitWave() {
-        if (!client.isConnected()) {
+        if (standby || !client.isConnected()) {
             return;
         }
         Map<String, Object> channels = wave.emit(waveIntervalMs);

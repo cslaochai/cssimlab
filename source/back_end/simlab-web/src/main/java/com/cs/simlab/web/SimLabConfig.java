@@ -5,6 +5,7 @@ import com.cs.simlab.biz.engine.BizSimulationEngine;
 import com.cs.simlab.common.scenario.Scenario;
 import com.cs.simlab.common.scenario.ScenarioLoader;
 import com.cs.simlab.device.config.DevicePlatformProperties;
+import com.cs.simlab.device.device.BedOccupancyProvider;
 import com.cs.simlab.device.engine.DevicePlatformEngine;
 import com.cs.simlab.device.roster.DeviceRosterProvider;
 import com.cs.simlab.persist.SimPersistService;
@@ -33,6 +34,15 @@ public class SimLabConfig {
     @Bean
     public DeviceRosterProvider deviceRosterProvider(BizSimProperties props) {
         return new HisRestDeviceRosterProvider(props);
+    }
+
+    /**
+     * 床垫/监护仪的 ADT 门禁：按 HIS 在院名单判断"这张床现在有没有人"。
+     * 空床设备只在线待机，不产生患者体征——设备在跑不等于床上有人。
+     */
+    @Bean
+    public BedOccupancyProvider bedOccupancyProvider(BizSimProperties props) {
+        return new HisRestBedOccupancyProvider(props);
     }
 
     /** 门诊全链路仿真：跨岗位的一条龙，和剧本引擎共用同一个 HIS 地址。 */

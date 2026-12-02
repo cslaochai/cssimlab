@@ -6,6 +6,8 @@ import com.cs.simlab.common.profile.SimProfile;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -25,24 +27,29 @@ import java.util.Map;
 @RequestMapping("/api/sim")
 public class SimController {
 
+    private static final Logger log = LoggerFactory.getLogger(SimController.class);
+
     private final BizSimulationEngine engine;
     private final JourneyService journey;
     private final InfusionService infusion;
     private final RobotDispatchDemandService robotDispatch;
     private final InspectionSimService inspectionSim;
+    private final MwlDispatcher mwlDispatcher;
     private final InpatientWardService wardService;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
     public SimController(BizSimulationEngine engine, JourneyService journey,
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
-                         InspectionSimService inspectionSim, InpatientWardService wardService,
+                         InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
+                         InpatientWardService wardService,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
         this.infusion = infusion;
         this.robotDispatch = robotDispatch;
         this.inspectionSim = inspectionSim;
+        this.mwlDispatcher = mwlDispatcher;
         this.wardService = wardService;
         this.props = props;
         this.objectMapper = objectMapper;
@@ -293,6 +300,8 @@ public class SimController {
             out.put("code", 200);
             out.put("data", journey.inpatientDay(count));
         } catch (Exception e) {
+            // 只回 message 的话，NPE 这种没有一点线索；栈必须留在日志里
+            log.error("住院一日场景执行失败", e);
             out.put("code", 500);
             out.put("message", e.getMessage());
         }
@@ -590,6 +599,15 @@ public class SimController {
         return out;
     }
 
+    /** 影像工作列表派单器状态：在线设备、已派检查号数。只读，供观察台核对"设备在扫谁"。 */
+    @GetMapping("/inspectionSim/mwl")
+    public Map<String, Object> inspectionSimMwl() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", mwlDispatcher.stats());
+        return out;
+    }
+
     private Map<String, Object> receiveInspection(HttpServletRequest request, boolean arrived) {
         Map<String, Object> out = new LinkedHashMap<>();
         try {
@@ -605,6 +623,8 @@ public class SimController {
             JsonNode payload = objectMapper.readTree(body);
             if (arrived) {
                 inspectionSim.arrive(payload);
+                // REST 通道同样要派单，两条通道口径一致
+                mwlDispatcher.dispatch(payload);
             } else {
                 inspectionSim.assign(payload);
             }
@@ -629,6 +649,7 @@ public class SimController {
                     concurrency == null ? 1 : concurrency,
                     minutes == null ? 0 : minutes));
         } catch (Exception e) {
+            log.error("门诊链路启动失败", e);
             out.put("code", 500);
             out.put("message", e.getMessage());
         }

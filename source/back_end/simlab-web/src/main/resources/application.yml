@@ -217,6 +217,8 @@ cs-sim:
       username: admin          # 补号/审核排班要管理员角色
     - role: cashier
       username: fengxuejing    # 财务科 收费员
+    - role: insurance
+      username: gujufen        # 医保结算员（预结算/正式结算/报盘/撤销要 finance:insurance:edit|delete，收费员没有）
     - role: registrar
       username: xushuang       # 门诊部 前台导诊（挂号：opd:appointments:add，全院数据范围）
     - role: doctor
@@ -1007,6 +1009,11 @@ cs-sim:
     enabled: true
     duration-min-minutes: 12
     duration-max-minutes: 20
+    # 影像类检查单：设备不上报完成时的兜底时长（分钟），防止单子永远挂着
+    imaging-fallback-minutes: 30
+    # 设备上报检查完成后，报告书写时延（分钟），在此区间随机取值
+    report-delay-min-minutes: 3
+    report-delay-max-minutes: 8
     abnormal-ratio: 0.15
     # 与 HIS his.simlab.secret 一致，两端 HMAC 签名共用
     secret: his-simlab-shared-secret-2026

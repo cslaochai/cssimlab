@@ -496,9 +496,13 @@ public final class InpatientWardActor {
         }
         long billId = s.data().path("id").asLong(0);
         if (ctx.insured && billId > 0) {
-            CallResult pre = http.get("/charge/insurance/preSettle?billId=" + billId, cashier.token());
-            if (pre.bizCode() == 200) {
-                http.get("/charge/insurance/formalSettle?billId=" + billId, cashier.token());
+            // 医保接口是 POST，且要 finance:insurance:edit（收费员没有），必须走医保结算员会话
+            RoleSession insurance = pool.one("insurance");
+            if (insurance != null) {
+                CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, insurance.token(), "{}");
+                if (pre.bizCode() == 200) {
+                    http.post("/charge/insurance/formalSettle?billId=" + billId, insurance.token(), "{}");
+                }
             }
         }
 

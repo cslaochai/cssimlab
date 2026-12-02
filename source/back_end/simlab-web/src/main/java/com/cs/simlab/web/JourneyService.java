@@ -106,6 +106,9 @@ public class JourneyService {
     /** 当前号源池对应的营业日；跨天后要重铺，否则第二天一早全是昨天的过期号段。 */
     private volatile java.time.LocalDate poolDate;
 
+    /** 上次装配链路的时间；HIS 未就绪时用它给重建降温，避免每个请求都全量重登。 */
+    private volatile long lastInitAt;
+
     public JourneyService(BizSimProperties props, DevicePlatformEngine devices) {
         this.props = props;
         this.devices = devices;
@@ -125,9 +128,19 @@ public class JourneyService {
     }
 
     public synchronized void init(boolean force) {
+        // 上一次装配时 HIS 还没起来，岗位池是空的：这次必须重建，否则号源池永远 0，
+        // 表现就是「门诊怎么点都不开工」，其实造数端一直缺岗位账号。
+        boolean poolEmpty = pool == null || pool.snapshot().isEmpty();
         if (runner != null && !force) {
-            return;
+            if (!poolEmpty) {
+                return;
+            }
+            // HIS 没恢复时别让每个请求都重登四十多个账号
+            if (System.currentTimeMillis() - lastInitAt < 60_000L) {
+                return;
+            }
         }
+        lastInitAt = System.currentTimeMillis();
         String adminToken = null;
         try {
             adminToken = auth.login(props.getUsername(), props.getPassword()).token();

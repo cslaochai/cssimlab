@@ -226,6 +226,28 @@ public final class MasterDataService {
     }
 
     /**
+     * 后端回「该时段号源已约满」时把该号段从本地池里摘掉。
+     *
+     * <p>池子是启动时整批抓的快照，号段的 available_source 在 HIS 侧只减不加；并发 40+ 个患者在
+     * 同一分钟里抢同一批号段，快照里的「还剩 10 个」很快就成了假数。不摘掉满号段的话，
+     * 下一个患者第一步还是会先撞它，一条动线连撞 5 次全是「约满」，看着像「没有可用号源」，
+     * 实际号池里还有一百多个空号。摘掉后低水位刷新/补号会把新号段再灌进来。
+     */
+    public synchronized void markSlotFull(long slotId) {
+        if (slotId <= 0) {
+            return;
+        }
+        // 不原地 removeIf：别的线程正拿着 slots 的旧引用在迭代，换新列表避免并发修改
+        List<SlotInfo> keep = new ArrayList<>();
+        for (SlotInfo s : slots) {
+            if (s.slotId() != slotId) {
+                keep.add(s);
+            }
+        }
+        slots = keep;
+    }
+
+    /**
      * 指定科室的可用号段：门诊输液这类「固定归口科室」的治疗单必须挂在本科室就诊上，
      * 否则护士开单会被 HIS 的科室数据范围拒（10014 是 data_scope=3）。
      */

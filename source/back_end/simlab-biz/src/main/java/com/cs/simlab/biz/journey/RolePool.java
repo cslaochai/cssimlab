@@ -51,7 +51,9 @@ public final class RolePool {
             Map.entry("scheduler", "10038"),
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
-            Map.entry("outpatient", "10035"));
+            Map.entry("outpatient", "10035"),
+            // 医保结算员：预结算/正式结算/报盘/撤销都要 finance:insurance:edit|delete，收费员没有这几个码
+            Map.entry("insurance", "10027"));
 
     private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
     private final Map<String, Integer> cursor = new LinkedHashMap<>();

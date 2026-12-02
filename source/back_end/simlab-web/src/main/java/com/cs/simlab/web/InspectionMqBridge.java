@@ -40,6 +40,8 @@ public class InspectionMqBridge {
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<InspectionSimService> simServiceProvider;
+    /** 到检后按项目类型把检查号派到影像设备（DICOM MWL 等价）。 */
+    private final MwlDispatcher mwlDispatcher;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "inspection-mq-worker");
@@ -51,10 +53,12 @@ public class InspectionMqBridge {
     private MqttAsyncClient client;
 
     public InspectionMqBridge(BizSimProperties props, ObjectMapper objectMapper,
-                              ObjectProvider<InspectionSimService> simServiceProvider) {
+                              ObjectProvider<InspectionSimService> simServiceProvider,
+                              MwlDispatcher mwlDispatcher) {
         this.props = props;
         this.objectMapper = objectMapper;
         this.simServiceProvider = simServiceProvider;
+        this.mwlDispatcher = mwlDispatcher;
     }
 
     private BizSimProperties.InspectionSim cfg() {
@@ -176,6 +180,12 @@ public class InspectionMqBridge {
             InspectionSimService svc = simServiceProvider.getObject();
             if ("ARRIVED".equalsIgnoreCase(event)) {
                 svc.arrive(data);
+                // 到检即排机：检查号下发成设备工作列表，设备随后扫的就是这一单
+                try {
+                    mwlDispatcher.dispatch(data);
+                } catch (Exception e) {
+                    log.warn("工作列表派发异常：{}", e.getMessage());
+                }
             } else if ("ASSIGNED".equalsIgnoreCase(event)) {
                 svc.assign(data);
             } else {

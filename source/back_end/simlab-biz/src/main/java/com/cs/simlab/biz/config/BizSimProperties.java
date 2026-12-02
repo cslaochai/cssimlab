@@ -1016,6 +1016,12 @@ public class BizSimProperties {
         private String mqResultTopic = "his/sim/exam/result";
         /** MQ QoS：1 = 至少一次。 */
         private int mqQos = 1;
+        /** 影像检查完成后，报告书写时长下限（分钟，模拟诊断医师写报告）。 */
+        private int reportDelayMinMinutes = 3;
+        /** 影像检查完成后，报告书写时长上限（分钟）。 */
+        private int reportDelayMaxMinutes = 8;
+        /** 影像类检查等设备上机的最长兜底（分钟）：超时仍未收到检查完成事件才按普通口径出结果。 */
+        private int imagingFallbackMinutes = 30;
 
         public String getTransport() { return transport; }
         public void setTransport(String transport) { this.transport = transport; }
@@ -1029,6 +1035,12 @@ public class BizSimProperties {
         public void setMqResultTopic(String mqResultTopic) { this.mqResultTopic = mqResultTopic; }
         public int getMqQos() { return mqQos; }
         public void setMqQos(int mqQos) { this.mqQos = mqQos; }
+        public int getReportDelayMinMinutes() { return reportDelayMinMinutes; }
+        public void setReportDelayMinMinutes(int reportDelayMinMinutes) { this.reportDelayMinMinutes = reportDelayMinMinutes; }
+        public int getReportDelayMaxMinutes() { return reportDelayMaxMinutes; }
+        public void setReportDelayMaxMinutes(int reportDelayMaxMinutes) { this.reportDelayMaxMinutes = reportDelayMaxMinutes; }
+        public int getImagingFallbackMinutes() { return imagingFallbackMinutes; }
+        public void setImagingFallbackMinutes(int imagingFallbackMinutes) { this.imagingFallbackMinutes = imagingFallbackMinutes; }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }

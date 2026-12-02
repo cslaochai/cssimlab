@@ -157,6 +157,8 @@ public final class JourneyRunner {
             if (!regist.message().contains("约满")) {
                 break;
             }
+            // 这个号段真被约满了：从本地池摘掉，别让下一个患者再撞它
+            master.markSlotFull(use.slotId());
         }
         if (regist == null || !ok(regist)) {
             return fail(s, "挂号", regist == null ? "没有可用号源" : regist.message());
@@ -538,13 +540,27 @@ public final class JourneyRunner {
             lastPayReason = "NO_FEE:账单应缴为 0";
             return true;
         }
+        // 医保分账后个账那部分已经落成一条收款流水，payable 是「患者应负担合计」，
+        // 所以现在能收的只有 payable - 已收 + 已退，照 payable 全额收会被 HIS 判超收。
+        BigDecimal payNow = payable;
+        CallResult fresh = http.get("/charge/settlementBill/getDetailById?id=" + billId, cashier.token());
+        if (ok(fresh)) {
+            BigDecimal p = new BigDecimal(fresh.data().path("payableAmount").asText("0"));
+            BigDecimal d = new BigDecimal(fresh.data().path("paidAmount").asText("0"));
+            BigDecimal r = new BigDecimal(fresh.data().path("refundAmount").asText("0"));
+            payNow = p.subtract(d).add(r);
+        }
+        if (payNow.signum() <= 0) {
+            lastPayReason = "NO_FEE:账单已结清（医保个账已扣）";
+            return true;
+        }
         ObjectNode pay = http.mapper().createObjectNode();
         pay.put("billId", billId);
         pay.put("sourceType", 1);
         pay.put("requestId", UUID.randomUUID().toString());
         ObjectNode item = pay.putArray("items").addObject();
         item.put("payMethod", 1);
-        item.put("amount", payable);
+        item.put("amount", payNow);
         CallResult paid = call("收款", "/charge/settlementBill/pay", cashier, pay);
         if (!ok(paid)) {
             lastPayReason = "收款失败：" + paid.message();
@@ -554,18 +570,25 @@ public final class JourneyRunner {
     }
 
     /**
-     * 收费台把一张自费待付账单转成医保结算：2206 试算 → 2207 正式结算（扣个账/记统筹）
+     * 收费台把一张自费待付账单转成医保结算：2201 试算 → 2301 正式结算（扣个账/记统筹）
      * → 返回剩余现金应缴。失败就保持原应缴金额，患者全额自付，不把缴费链路判死。
      */
     private BigDecimal insuranceSplit(RoleSession cashier, long billId) {
-        CallResult pre = http.get("/charge/insurance/preSettle?billId=" + billId, cashier.token());
+        // 医保接口是 POST，且要 finance:insurance:edit；收费员调只会 403，这里换医保结算员会话
+        RoleSession operator = pool.one("insurance");
+        if (operator == null) {
+            lastPayReason = "缺医保结算员会话（role: insurance），按自费收";
+            log.warn("账单 {} 缺医保结算员会话，跳过医保拆分", billId);
+            return null;
+        }
+        CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, operator.token(), "{}");
         record("医保预结算", pre);
         if (!ok(pre)) {
             lastPayReason = "医保预结算未通过，按自费收：" + pre.message();
             log.warn("账单 {} 医保预结算失败：{}", billId, pre.message());
             return null;
         }
-        CallResult formal = http.get("/charge/insurance/formalSettle?billId=" + billId, cashier.token());
+        CallResult formal = http.post("/charge/insurance/formalSettle?billId=" + billId, operator.token(), "{}");
         record("医保结算", formal);
         if (!ok(formal)) {
             lastPayReason = "医保正式结算未通过，按自费收：" + formal.message();

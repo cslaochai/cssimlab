@@ -64,8 +64,12 @@ public class InspectionSimService {
     private final SecureRandom random = new SecureRandom();
 
     private final ConcurrentHashMap<Long, Job> jobs = new ConcurrentHashMap<>();
+    /** 检查号 → 记录号：影像设备回来的只有检查号（AccessionNumber），要能找回业务单。 */
+    private final ConcurrentHashMap<String, Long> byRecordNo = new ConcurrentHashMap<>();
     private final LongAdder completed = new LongAdder();
     private final LongAdder failed = new LongAdder();
+    /** 影像已完成但 HIS 队列里找不到对应检查单的检查号（孤儿单），只统计不落库。 */
+    private final LongAdder orphanStudies = new LongAdder();
     private final List<Map<String, Object>> recent = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private volatile boolean running;
@@ -96,6 +100,9 @@ public class InspectionSimService {
         log.info("检查仿真排队引擎启动：耗时 {}-{} 分钟、异常比例 {}、回调路径 {}",
                 cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes(),
                 cfg.getAbnormalRatio(), cfg.getCallbackPath());
+        log.info("检查仿真影像口径：设备上报完成后 {}-{} 分钟出报告，设备不上报时兜底 {} 分钟",
+                cfg.getReportDelayMinMinutes(), cfg.getReportDelayMaxMinutes(),
+                cfg.getImagingFallbackMinutes());
         if (cfg.isReconcileOnStart()) {
             Thread.ofPlatform().name("inspection-sim-reconcile").daemon(true).start(this::reconcile);
         }
@@ -141,7 +148,14 @@ public class InspectionSimService {
                 boolean alreadyQueued = Job.QUEUED.equals(j.state) && j.dueAt != null;
                 if (!alreadyQueued) {
                     j.arriveAt = Instant.now();
-                    j.dueAt = j.arriveAt.plus(Duration.ofMinutes(randomDurationMinutes()));
+                    // 影像单要等设备真正扫完（STUDY_COMPLETE 会把 dueAt 提前到报告书写时延），
+                    // 所以兜底拉长；心电、内镜这类没有影像设备的，仍按 12~20 分钟
+                    boolean imaging = ImagingModality.isImaging(payload);
+                    int minutes = imaging
+                            ? Math.max(randomDurationMinutes(), props.getInspectionSim().getImagingFallbackMinutes())
+                            : randomDurationMinutes();
+                    j.imaging = imaging;
+                    j.dueAt = j.arriveAt.plus(Duration.ofMinutes(minutes));
                     j.state = Job.QUEUED;
                     j.lastError = "";
                 }
@@ -150,10 +164,62 @@ public class InspectionSimService {
             }
             return j;
         });
+        if (!job.recordNo.isBlank()) {
+            byRecordNo.put(job.recordNo, recordId);
+        }
         log.info("检查仿真接收 {}：{} {}（{}），到期 {}", arrived ? "签到" : "建单",
                 job.recordNo, job.itemName, job.patientName,
                 job.dueAt == null ? "未排队" : HHMM.format(LocalTime.now()
                         .plusSeconds(Duration.between(Instant.now(), job.dueAt).getSeconds())));
+    }
+
+    /**
+     * 影像设备检查完成事件（STUDY_COMPLETE）。
+     *
+     * <p>把"到点就出报告"改成真实顺序：图先到、报告后写。收到这一单的检查完成，
+     * 按检查号找回业务单，记下设备、StudyUID、图像数，再把出结果时刻改成
+     * "现在 + 报告书写时延"（默认 3~8 分钟），不必再等 12~20 分钟的兜底。
+     *
+     * <p>重复投递（QoS1）按 StudyUID 去重；技师重扫产生新 StudyUID 时重新排报告时间。
+     */
+    public void onStudyComplete(JsonNode data) {
+        String accession = data.path("accessionNumber").asText("").trim();
+        if (accession.isEmpty()) {
+            return;
+        }
+        Long recordId = byRecordNo.get(accession);
+        Job job = recordId == null ? null : jobs.get(recordId);
+        if (job == null) {
+            orphanStudies.increment();
+            log.warn("影像检查完成，但队列里没有这张单（孤儿检查号）：{} 设备 {}",
+                    accession, data.path("deviceId").asText(""));
+            return;
+        }
+        String studyUid = data.path("studyUid").asText("");
+        synchronized (job) {
+            boolean rescan = job.imagingArrived && !studyUid.equals(job.studyUid);
+            if (Job.DONE.equals(job.state) || (job.imagingArrived && !rescan)) {
+                return;
+            }
+            job.deviceId = data.path("deviceId").asText("");
+            job.deviceStartedAt = data.path("startedAt").asText("");
+            job.deviceEndedAt = data.path("endedAt").asText("");
+            job.studyUid = studyUid;
+            job.imageCount = data.path("imageCount").asInt(0);
+            job.imagingArrived = true;
+            int min = Math.max(0, props.getInspectionSim().getReportDelayMinMinutes());
+            int max = Math.max(min, props.getInspectionSim().getReportDelayMaxMinutes());
+            int minutes = max == min ? min : ThreadLocalRandom.current().nextInt(min, max + 1);
+            Instant reportAt = Instant.now().plus(Duration.ofMinutes(minutes));
+            // 只提前不推后：设备扫得慢、原兜底更早时保留更早的时点
+            if (rescan || job.dueAt == null || reportAt.isBefore(job.dueAt)) {
+                job.dueAt = reportAt;
+            }
+            job.state = Job.QUEUED;
+            addRecent(job, "影像到达");
+            log.info("影像检查完成回填：{} {}（{} 张图像，{}），{} 分钟后出报告",
+                    job.recordNo, job.itemName, job.imageCount, job.studyUid, minutes);
+        }
     }
 
     // ── 排队调度 ─────────────────────────────────────────────
@@ -197,6 +263,12 @@ public class InspectionSimService {
         body.put("suggestions", finding.suggestion() == null ? "" : finding.suggestion());
         body.put("positiveFlag", finding.positiveFlag());
         body.put("source", "simlab");
+        // 影像单把 StudyUID / 设备 / 图像数带回 HIS，报告与图像才对得上
+        if (!job.studyUid.isBlank()) {
+            body.put("studyUid", job.studyUid);
+            body.put("deviceId", job.deviceId);
+            body.put("imageCount", job.imageCount);
+        }
 
         String bodyText = body.toString();
 
@@ -356,6 +428,7 @@ public class InspectionSimService {
         metrics.put("failed", failedCount);
         metrics.put("completedTotal", completed.sum());
         metrics.put("failedTotal", failed.sum());
+        metrics.put("orphanStudies", orphanStudies.sum());
         m.put("metrics", metrics);
         m.put("jobs", List.copyOf(recent));
         return m;
@@ -439,6 +512,17 @@ public class InspectionSimService {
         int retries;
         String lastError = "";
         Finding finding;
+
+        // ── 影像 ──
+        /** 是否影像类检查（CT / MR / DR / 超声）。 */
+        boolean imaging;
+        /** 影像是否已到达（收到 STUDY_COMPLETE，报告开始计时）。 */
+        boolean imagingArrived;
+        String deviceId = "";
+        String deviceStartedAt = "";
+        String deviceEndedAt = "";
+        String studyUid = "";
+        int imageCount;
 
         Job(long recordId) {
             this.recordId = recordId;

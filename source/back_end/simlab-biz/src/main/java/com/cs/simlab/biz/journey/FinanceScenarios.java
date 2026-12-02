@@ -46,7 +46,8 @@ public final class FinanceScenarios {
         out.add(guard("全额退费后可再退", "退完的账单不能再退第二次", this::refundTwice));
         out.add(guard("发票开具/重复开票/作废重开", "一账单只一张有效票，作废后可重开", this::invoiceLifecycle));
         out.add(guard("自费账单调医保结算", "非医保结算方式的账单必须拒绝", this::insuranceOnSelfPay));
-        out.add(guard("医保全链", "参保患者可预结算、正式结算、报盘、撤销", this::insuranceChain));
+        out.add(guard("医保全链", "参保患者可预结算、正式结算，且不许重复结算", this::insuranceChain));
+        out.add(guard("出院报销报盘", "已结算清单可 2304 报盘、2305 撤销回写", this::insuranceReport));
         out.add(guard("日结试算", "dryRun 只算不落库", this::dayEndDryRun));
         return out;
     }
@@ -264,7 +265,16 @@ public final class FinanceScenarios {
         if (billId <= 0) {
             return "FAIL:查不到自费账单";
         }
-        CallResult r = http.get("/charge/insurance/preSettle?billId=" + billId, cashierOf());
+        // 必须用医保结算员会话：收费员没有 finance:insurance:edit，请求会先被 403 挡住，
+        // 根本走不到「非医保账单必须拒绝」这条业务校验
+        RoleSession operator = pool.one("insurance");
+        if (operator == null) {
+            return "SKIP:缺医保结算员会话（role: insurance）";
+        }
+        CallResult r = http.post("/charge/insurance/preSettle?billId=" + billId, operator.token(), "{}");
+        if (protocolError(r)) {
+            return "FAIL:预结算请求没发出去（HTTP " + r.httpStatus() + "：" + r.message() + "）";
+        }
         if (r.bizCode() == 200) {
             return "FAIL:自费账单调医保预结算被接受";
         }
@@ -373,11 +383,74 @@ public final class FinanceScenarios {
             return "FAIL:医保单未结清（billStatus=" + status + "，paid=" + paid + "，payable=" + payable + "）";
         }
         // 已经结算过的医保单不能再正式结算一次（重复扣个账）
-        CallResult formalAgain = http.get("/charge/insurance/formalSettle?billId=" + billId, cashier.token());
+        RoleSession operator = pool.one("insurance");
+        if (operator == null) {
+            return "SKIP:缺医保结算员会话（role: insurance）";
+        }
+        CallResult formalAgain = http.post("/charge/insurance/formalSettle?billId=" + billId, operator.token(), "{}");
+        if (protocolError(formalAgain)) {
+            return "FAIL:重复结算请求没发出去（HTTP " + formalAgain.httpStatus() + "：" + formalAgain.message() + "）";
+        }
         if (formalAgain.bizCode() == 200) {
             return "FAIL:同一账单被医保正式结算两次（可能重复扣个账）";
         }
         return null;
+    }
+
+    /**
+     * 出院报销报盘：取一张「已结算(2)」清单 → 2304 上传 → 2305 撤销。
+     *
+     * <p>报盘是唯一真把结算数据送到医保局的动作。这里跑完立刻撤销，
+     * 让清单回到已结算、不留下重复报盘单；下一轮可以继续复跑。
+     */
+    private String insuranceReport() {
+        RoleSession operator = pool.one("insurance");
+        if (operator == null) {
+            return "SKIP:缺医保结算员会话（role: insurance）";
+        }
+        long settlementId = 0;
+        CallResult page = http.get("/charge/settlement/listPage?settlementStatus=2&pageNum=1&pageSize=10", operator.token());
+        if (page.bizCode() != 200) {
+            return "SKIP:查已结算清单失败：" + page.message();
+        }
+        for (JsonNode n : page.data().path("records")) {
+            long id = n.path("id").asLong(0);
+            if (id > 0) {
+                settlementId = id;
+                break;
+            }
+        }
+        if (settlementId <= 0) {
+            return "SKIP:没有待报盘的已结算清单（要等出院结算出账后才产生）";
+        }
+        CallResult up = http.post("/charge/settlement/upload?id=" + settlementId, operator.token(), "{}");
+        if (protocolError(up)) {
+            return "FAIL:报盘请求没发出去（HTTP " + up.httpStatus() + "：" + up.message() + "）";
+        }
+        if (up.bizCode() != 200) {
+            return "FAIL:报盘失败：" + up.message();
+        }
+        CallResult cancelled = http.post("/charge/settlement/cancelUpload", operator.token(),
+                "{\"id\":" + settlementId + ",\"reason\":\"仿真：报盘后撤销回写\"}");
+        if (protocolError(cancelled)) {
+            return "FAIL:撤销请求没发出去（HTTP " + cancelled.httpStatus() + "：" + cancelled.message() + "）";
+        }
+        if (cancelled.bizCode() != 200) {
+            return "FAIL:报盘撤销失败：" + cancelled.message();
+        }
+        return null;
+    }
+
+    /**
+     * 协议层错误（405 请求方法不支持、404 路由不存在）不是业务拒绝。
+     * 之前拿「非 200 即通过」判这类用例，GET 打成 405 也算过，用例等于没跑。
+     */
+    private static boolean protocolError(CallResult r) {
+        if (r == null) {
+            return true;
+        }
+        return r.httpStatus() == 404 || r.httpStatus() == 405
+                || (r.message() != null && r.message().contains("请求方法不支持"));
     }
 
     private String dayEndDryRun() {

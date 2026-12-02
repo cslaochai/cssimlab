@@ -52,6 +52,17 @@
           <el-tag :type="stateTag(d.state)" size="small">{{ imagingStateLabel(d.state) }}</el-tag>
         </div>
 
+        <div class="mt-2 flex items-center justify-between text-xs">
+          <span class="text-slate-500">当前检查</span>
+          <span class="font-mono text-slate-700">
+            {{ d.metrics?.currentAccession || (d.metrics?.manualStudy ? '自由扫描' : '空闲') }}
+          </span>
+        </div>
+        <div class="mb-1 flex items-center justify-between text-xs text-slate-400">
+          <span>{{ d.metrics?.currentPatient || '—' }}</span>
+          <span>排队 {{ d.metrics?.worklistSize ?? 0 }} 单</span>
+        </div>
+
         <div class="mt-2">
           <div class="mb-1 flex items-center justify-between text-xs text-slate-500">
             <span>{{ d.metrics?.examRef || '—' }}</span>
@@ -108,7 +119,8 @@ function stateTag(s) {
 
 function metricEntries(metrics) {
   const map = metrics || {}
-  const omit = ['examRef', 'room', 'progressPct', 'studiesDone', 'imagesDone']
+  const omit = ['examRef', 'room', 'progressPct', 'studiesDone', 'imagesDone',
+    'currentAccession', 'currentPatient', 'worklistSize', 'manualStudy']
   return Object.entries(map)
     .filter(([k]) => !omit.includes(k))
     .map(([k, v]) => ({

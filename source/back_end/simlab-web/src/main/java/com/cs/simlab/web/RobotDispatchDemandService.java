@@ -40,6 +40,8 @@ public class RobotDispatchDemandService {
 
     private static final Logger log = LoggerFactory.getLogger(RobotDispatchDemandService.class);
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm:ss");
+    /** 水位满了只是「缓一拍」，10 秒后再看：积压不是错误，不该像异常分支一样睡 30 秒。 */
+    private static final int BOARD_RETRY_SECONDS = 10;
 
     private final BizSimProperties props;
     private final SimPersistService persist;
@@ -52,6 +54,8 @@ public class RobotDispatchDemandService {
     private volatile Instant startedAt;
     /** 上一次快照的在途单数（待调度+已派单+配送中），给看板看。 */
     private volatile int lastInFlight;
+    /** 上一次快照的待调度单数：这一项才决定要不要继续造单。 */
+    private volatile int lastPending;
     private volatile int lastFleetSize;
     private volatile String boardError = "";
 
@@ -104,9 +108,12 @@ public class RobotDispatchDemandService {
                         sleepSeconds(60);
                         continue;
                     }
-                    if (backlogFull(cfg)) {
+                    // 水位只看「待调度」队列深度，执行中的单不算积压：
+                    // 10 台车同时在跑是正常产能，不能因为它把造单停掉，否则跑完一波就断供。
+                    Board board = loadBoard();
+                    if (board != null && !board.hasRoom(cfg)) {
                         skippedBacklog.increment();
-                        sleepSeconds(30);
+                        sleepSeconds(BOARD_RETRY_SECONDS);
                         continue;
                     }
                     createOrder(pickTrip(cfg));
@@ -320,27 +327,64 @@ public class RobotDispatchDemandService {
     }
 
     /**
-     * 积压水位：在途单（待调度 1 / 已派单 2 / 配送中 3）不超过 车队规模 × backlogRatio。
-     * 车队规模取 HIS 车队接口；取不到时退回本地兜底值，接口异常不阻断补单。
+     * 车队水位快照：待调度单数、执行中单数、车队规模。
+     *
+     * <p>旧逻辑把「待调度 + 已派单 + 配送中」一起当积压，10 台车全在跑就判满、整轮停造单，
+     * 结果车队跑完一波就断供几十秒到几分钟，看板上一会派一会不派。现在只卡两件事：
+     * 一是待调度队列深度（保证车一空就有单可接），二是执行中总数上限（防止真堆成山）。
      */
-    private boolean backlogFull(BizSimProperties.RobotDispatch cfg) {
+    private record Board(int pending, int busy, int fleet) {
+
+        int total() {
+            return pending + busy;
+        }
+
+        boolean hasRoom(BizSimProperties.RobotDispatch cfg) {
+            int f = Math.max(1, fleet);
+            // 待调度队列目标：车队的 40%，最少 3 单，保证车回桩后 10 秒内就能接到下一趟
+            int pendingTarget = Math.max(3, (int) Math.round(f * 0.4));
+            // 执行中总数上限沿用 backlogRatio（车队 × 1.5），超了才真断供
+            int totalCap = (int) Math.ceil(f * cfg.getBacklogRatio());
+            return pending < pendingTarget && total() < totalCap;
+        }
+    }
+
+    /** 拉车队规模与任务单状态分布；HIS 查询失败时返回 null，按「允许建单」处理，不让接口抖动把发生器卡死。 */
+    private Board loadBoard() {
         ensureLogin();
         int fleet = fleetSize();
         lastFleetSize = fleet;
-        int threshold = (int) Math.ceil(Math.max(1, fleet) * cfg.getBacklogRatio());
-
-        JsonNode records = fetchOrders();
-        int inFlight = 0;
-        if (records != null && records.isArray()) {
-            for (JsonNode n : records) {
-                int st = n.path("status").asInt(0);
-                if (st == 1 || st == 2 || st == 3) {
-                    inFlight++;
-                }
-            }
+        int pending = countByStatus(1);
+        int assigned = countByStatus(2);
+        int delivering = countByStatus(3);
+        if (pending < 0 || assigned < 0 || delivering < 0) {
+            return null;
         }
-        lastInFlight = inFlight;
-        return inFlight >= threshold;
+        int busy = assigned + delivering;
+        lastPending = pending;
+        lastInFlight = pending + busy;
+        return new Board(pending, busy, fleet);
+    }
+
+    /**
+     * 按状态取单据总数。
+     *
+     * <p>不能拿 listPage 第一页 records 去数状态：HIS 的列表最多回 200 条且按业务排序，
+     * 新单不一定在第一页；之前误判「在途只有 1 单」，发生器就无脑造单把队列堆到几百张。
+     * 这里直接用分页的 total，每类一次请求，pageSize=1 不拉明细。
+     */
+    private int countByStatus(int status) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("pageNum", 1);
+        body.put("pageSize", 1);
+        body.put("status", status);
+        CallResult r = postWithRelogin("/iot/robotDispatch/listPage", body.toString());
+        if (!r.transportOk() || r.bizCode() != 200 || r.data() == null) {
+            boardError = "任务单统计失败：" + r.bizCode() + " " + r.message();
+            return -1;
+        }
+        boardError = "";
+        return r.data().path("total").asInt(0);
     }
 
     /** 拉取 HIS 任务单列表（最近 500 条）；接口异常时记 boardError 并返回 null，不抛断补单循环。 */
@@ -410,6 +454,7 @@ public class RobotDispatchDemandService {
         m.put("uptimeSec", startedAt == null ? 0 : Duration.between(startedAt, Instant.now()).getSeconds());
         m.put("fleetSize", lastFleetSize);
         m.put("inFlight", lastInFlight);
+        m.put("pending", lastPending);
         Map<String, Object> conf = new LinkedHashMap<>();
         conf.put("intervalSeconds", cfg.getIntervalMinSeconds() + "-" + cfg.getIntervalMaxSeconds());
         conf.put("backlogRatio", cfg.getBacklogRatio());

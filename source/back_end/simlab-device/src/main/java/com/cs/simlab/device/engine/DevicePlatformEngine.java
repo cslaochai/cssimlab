@@ -9,14 +9,20 @@ import com.cs.simlab.device.device.BedOccupancyProvider;
 import com.cs.simlab.device.device.BedSensor;
 import com.cs.simlab.device.device.ColdChainDevice;
 import com.cs.simlab.device.device.DeliveryRobot;
+import com.cs.simlab.device.device.DefibrillatorDevice;
 import com.cs.simlab.device.device.DeviceRuntime;
 import com.cs.simlab.device.device.DialysisMachine;
 import com.cs.simlab.device.device.EnvironmentSensor;
 import com.cs.simlab.device.device.GasTerminal;
 import com.cs.simlab.device.device.ImagingScanner;
+import com.cs.simlab.device.device.IncubatorDevice;
 import com.cs.simlab.device.device.InfusionDevice;
 import com.cs.simlab.device.device.PatientMonitor;
+import com.cs.simlab.device.device.PowerCabinetDevice;
+import com.cs.simlab.device.device.RespiratorDevice;
 import com.cs.simlab.device.device.SmartCabinet;
+import com.cs.simlab.device.device.SterilizerDevice;
+import com.cs.simlab.device.device.WaterSystemDevice;
 import com.cs.simlab.device.roster.DeviceRosterEntry;
 import com.cs.simlab.device.roster.DeviceRosterProvider;
 import com.cs.simlab.device.state.DeviceStateStore;
@@ -230,7 +236,20 @@ public class DevicePlatformEngine {
                     case "ct", "mri", "dr", "ultrasound" -> devices.add(new ImagingScanner(props, scheduler,
                             type, String.format(imagingPrefix(type) + "-%02d", n), imagingRoom(type, i),
                             spec.getIntervalMs()));
-                    default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot/ct/mri/dr/ultrasound）", type);
+                    case "respirator" -> devices.add(new RespiratorDevice(props, scheduler,
+                            String.format("RESP-%02d", n), "ICU 病区", spec.getIntervalMs(), "SIMV"));
+                    case "defibrillator" -> devices.add(new DefibrillatorDevice(props, scheduler,
+                            String.format("DEF-%02d", n), "急诊抢救室", spec.getIntervalMs(), false));
+                    case "incubator" -> devices.add(new IncubatorDevice(props, scheduler,
+                            String.format("INC-%02d", n), "NICU", spec.getIntervalMs(), i % 2 == 0));
+                    case "sterilizer" -> devices.add(new SterilizerDevice(props, scheduler,
+                            String.format("STER-%02d", n), "CSSD 灭菌间", spec.getIntervalMs(), i % 2 == 1));
+                    case "water" -> devices.add(new WaterSystemDevice(props, scheduler,
+                            String.format("WATER-%02d", n), "水处理间", spec.getIntervalMs()));
+                    case "power" -> devices.add(new PowerCabinetDevice(props, scheduler,
+                            String.format("PWR-%02d", n), "配电房", spec.getIntervalMs(), i % 2 == 0 ? 80 : 400));
+                    default -> log.warn("未知设备类型 {}，跳过（支持 env/gas/bed/monitor/dialysis/cabinet/uv/robot/"
+                            + "ct/mri/dr/ultrasound/respirator/defibrillator/incubator/sterilizer/water/power）", type);
                 }
             }
         }
@@ -289,9 +308,28 @@ public class DevicePlatformEngine {
             case "infusion" -> new InfusionDevice(props, scheduler, no,
                     orElse(e.bedNo(), e.location()),
                     new double[]{30, 45, 60, 80}[rnd.nextInt(4)], rnd.nextDouble(60, 500));
-            case "coldchain" -> new ColdChainDevice(props, scheduler, no,
-                    orElse(e.deptName(), e.location()), orElse(e.deviceName(), no),
-                    3.5 + rnd.nextDouble(2.5));
+            case "coldchain" -> {
+                // 同是冷链，药房冰箱(4℃)/血小板箱(22℃)/血浆解冻箱(37℃) 的设定点差一个数量级，
+                // 按设备名里的温度标记取，取不到才退回药房冰箱的 4℃ 区间。
+                String cab = orElse(e.deviceName(), no);
+                double base;
+                Double upper;
+                if (cab.contains("37")) {
+                    base = 37.0;
+                    upper = 40.0;
+                } else if (cab.contains("22")) {
+                    base = 22.0;
+                    upper = 24.0;
+                } else if (cab.contains("4℃") || cab.contains("4度")) {
+                    base = 4.0;
+                    upper = 8.0;
+                } else {
+                    base = 3.5 + rnd.nextDouble(2.5);
+                    upper = null;
+                }
+                yield new ColdChainDevice(props, scheduler, no,
+                        orElse(e.deptName(), e.location()), cab, base, upper);
+            }
             case "env" -> new EnvironmentSensor(props, scheduler, no,
                     orElse(e.location(), e.deptName()), orElse(e.deptName(), "病区"),
                     extraInterval("env", 10_000));
@@ -315,6 +353,25 @@ public class DevicePlatformEngine {
                     orElse(e.location(), e.deptName()), extraInterval("robot", 3_000));
             case "ct", "mri", "dr", "ultrasound" -> new ImagingScanner(props, scheduler, type, no,
                     orElse(e.location(), e.deptName()), extraInterval(type, 8_000));
+            // 生命支持与后勤：台账类型直接映射到运行时，位置取档案 location，缺了退回科室名
+            case "respirator" -> new RespiratorDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("respirator", 10_000),
+                    anesthesiaMode(e.deviceName()));
+            case "defibrillator" -> new DefibrillatorDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("defibrillator", 30_000),
+                    contains(e.deviceName(), "AED"));
+            case "incubator" -> new IncubatorDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("incubator", 10_000),
+                    contains(e.deviceName(), "辐射") || contains(e.deviceName(), "保暖"));
+            case "sterilizer" -> new SterilizerDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("sterilizer", 15_000),
+                    contains(e.deviceName(), "等离子") || contains(e.deviceName(), "环氧乙烷")
+                            || contains(e.deviceName(), "内镜"));
+            case "water" -> new WaterSystemDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("water", 10_000));
+            case "power" -> new PowerCabinetDevice(props, scheduler, no,
+                    orElse(e.location(), e.deptName()), extraInterval("power", 10_000),
+                    powerCapacity(e.deviceName()));
             default -> {
                 log.warn("未知设备类型 {}（{}），跳过", type, no);
                 yield null;
@@ -434,6 +491,36 @@ public class DevicePlatformEngine {
             case "dr" -> "DR室" + (i % 2 + 1);
             default -> "超声诊室" + (i % 2 + 1);
         };
+    }
+
+    /** 名称里带关键字的设备走对应子模型；null 安全。 */
+    private static boolean contains(String name, String keyword) {
+        return name != null && name.contains(keyword);
+    }
+
+    /** 呼吸机按名称选通气模式：麻醉机走 PCV，无创走 CPAP，其余默认 SIMV。 */
+    private static String anesthesiaMode(String name) {
+        if (name == null) {
+            return "SIMV";
+        }
+        if (name.contains("麻醉")) {
+            return "PCV";
+        }
+        if (name.contains("无创")) {
+            return "CPAP";
+        }
+        return "SIMV";
+    }
+
+    /** 配电设备按名称取容量：柴发 400kW、UPS 80kVA，其余按 100kW 配电柜估。 */
+    private static int powerCapacity(String name) {
+        if (name != null && name.contains("400")) {
+            return 400;
+        }
+        if (name != null && name.contains("80")) {
+            return 80;
+        }
+        return 100;
     }
 
     private static String floorOf(String location) {

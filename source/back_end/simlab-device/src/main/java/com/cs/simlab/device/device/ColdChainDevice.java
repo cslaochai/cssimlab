@@ -20,6 +20,9 @@ public class ColdChainDevice extends DeviceRuntime {
     /** 事件强度按"每小时/每天几次"配，这里换算成本设备的每 tick 概率，只算一次。 */
     private final double doorProb;
     private final double faultProb;
+    /** 超温上限：药房冰箱 8℃，血小板箱 24℃，血浆解冻箱 40℃，按设备用途区分。 */
+    private final double maxTemp;
+    private final String tempRange;
 
     private double temp;
     private double baseTemp;
@@ -32,10 +35,25 @@ public class ColdChainDevice extends DeviceRuntime {
 
     public ColdChainDevice(DevicePlatformProperties props, ScheduledExecutorService scheduler,
                            String id, String area, String cabinet, double baseTemp) throws MqttException {
+        this(props, scheduler, id, area, cabinet, baseTemp, null);
+    }
+
+    /**
+     * @param maxTempOverride 超温上限；null 时沿用配置里的药房冰箱上限（8℃）。
+     *                        输血科的 4℃ 冰箱/22℃ 血小板箱/37℃ 血浆解冻箱必须显式给上限，
+     *                        否则按 8℃ 判会把 22℃ 的正常读数当成持续超温。
+     */
+    public ColdChainDevice(DevicePlatformProperties props, ScheduledExecutorService scheduler,
+                           String id, String area, String cabinet, double baseTemp,
+                           Double maxTempOverride) throws MqttException {
         super(props, scheduler, "coldchain", id, props.getColdchainIntervalMs());
         this.area = area;
         this.cabinet = cabinet;
         this.baseTemp = baseTemp;
+        this.maxTemp = maxTempOverride == null ? props.getColdchainMaxTemp() : maxTempOverride;
+        this.tempRange = maxTempOverride == null
+                ? String.format("<%.0f℃", this.maxTemp)
+                : String.format("%.0f±%.0f℃", baseTemp, Math.max(1, this.maxTemp - baseTemp));
         this.doorProb = probPerTick(props.getColdchainDoorPerHour(), false, props.getEventScale());
         this.faultProb = probPerTick(props.getColdchainCompressorFaultPerDay(), true, props.getFaultScale());
         this.temp = baseTemp + gaussian() * 0.2;
@@ -47,7 +65,7 @@ public class ColdChainDevice extends DeviceRuntime {
         Map<String, Object> m = new LinkedHashMap<>(super.statusExtra());
         m.put("area", area);
         m.put("cabinet", cabinet);
-        m.put("tempRange", "2~8℃");
+        m.put("tempRange", tempRange);
         return m;
     }
 
@@ -80,7 +98,7 @@ public class ColdChainDevice extends DeviceRuntime {
         temp += 0.12 * (target - temp) + gaussian() * 0.12;
         humidity += 0.1 * (52 - humidity) + gaussian() * 0.5;
 
-        double max = props.getColdchainMaxTemp();
+        double max = maxTemp;
         if (temp > max) {
             overLimitTicks++;
         } else {

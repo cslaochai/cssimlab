@@ -45,6 +45,19 @@ public final class MasterDataService {
     }
 
     /**
+     * 注入全院排班权限的岗位（医务调配员 10045）：补排班必须用它写，
+     * 科室排班员是 data_scope=3，写别的科室会被 HIS 拒成「无权新增该科室的排班」。
+     */
+    public void setHospitalScheduler(RoleSession session) {
+        seeder.setHospitalScheduler(session);
+    }
+
+    /** 按科室取本科室排班员：开班优先用本人岗位，跨科才退回全院排班岗。 */
+    public void setDeptScheduler(java.util.function.LongFunction<RoleSession> deptScheduler) {
+        seeder.setDeptScheduler(deptScheduler);
+    }
+
+    /**
      * 刷一遍当日号源；不足低水位时补排班并重新取。多科室时按科室各自判断低水位。
      *
      * @param reader 能看全院的读取账号（前台导诊/管理员）。排班员是 data_scope=3，

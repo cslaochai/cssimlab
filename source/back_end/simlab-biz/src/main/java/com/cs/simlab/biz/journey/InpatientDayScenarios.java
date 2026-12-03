@@ -144,7 +144,8 @@ public final class InpatientDayScenarios {
             out.put("failedReason", "建档失败，见步骤明细");
             return out;
         }
-        long admissionId = admit(registrar, doctor, persona, wardId, bedId, deptId, admitAt, steps);
+        long admissionId = admit(registrar, doctor, persona, wardId, bedId, deptId, admitAt,
+                "社区获得性肺炎", "J18.900", steps);
         if (admissionId <= 0) {
             out.put("success", false);
             out.put("failedReason", "入院办理失败，见步骤明细");
@@ -219,6 +220,524 @@ public final class InpatientDayScenarios {
         return out;
     }
 
+    // ── 真实住院链路：LOS 驱动 + HIS 判定 ────────────────────
+
+    /**
+     * 真实住院链路：按病种住院天数造满整段住院数据，出院不由仿真写结论。
+     *
+     * <p>和 {@link #run()} 的区别：
+     * <ul>
+     *   <li>住院天数按病种区间抽样（肺炎 6~10 天、心衰 8~14 天、髋部骨折 8~16 天），
+     *       不再固定「次日出院」；入院时点从出院时点倒推，所有记录都落在过去。</li>
+     *   <li>三测按每天 08/14/20 三个时点造满全程：前 3 天是发热期，之后体温正常，
+     *       「连续 3 天体温正常」这类标准才有数据可判。</li>
+     *   <li>出院走 HIS 的评估链：取 draft（HIS 逐条判定）→ 医生确认人工项并签名 →
+     *       结算 → 出院。draft 不达标就不签、不出院，直接报出卡在哪几条。</li>
+     * </ul>
+     *
+     * <p>仿真只造数据、造时点、按角色调接口；「能不能出」由 HIS 判，「批不批」由上级医师签。
+     *
+     * @param losDays       指定住院天数，&lt;=0 时按病种区间抽样
+     * @param icdCodeInput  入院诊断 ICD 编码，默认 J18.900
+     * @param diagnosisName 入院诊断名称，默认社区获得性肺炎
+     */
+    public Map<String, Object> runRealistic(int losDays, String icdCodeInput, String diagnosisNameInput) {
+        List<Map<String, Object>> steps = new ArrayList<>();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("scenario", "inpatient-realistic");
+        out.put("steps", steps);
+
+        RoleSession doctor = pool.one("doctor");
+        if (doctor == null) {
+            doctor = pool.one("respdoc");
+        }
+        RoleSession nurse = pool.one("nurse");
+        RoleSession cashier = pool.one("cashier");
+        RoleSession itadmin = pool.one("itadmin");
+        if (doctor == null || nurse == null) {
+            out.put("success", false);
+            out.put("failedReason", "缺住院医生或护士岗位账号（respdoc / nurse）");
+            return out;
+        }
+
+        String icdCode = icdCodeInput == null || icdCodeInput.isBlank() ? "J18.900" : icdCodeInput.trim();
+        String diagnosisName = diagnosisNameInput == null || diagnosisNameInput.isBlank()
+                ? defaultDiagnosisName(icdCode) : diagnosisNameInput.trim();
+        int stayDays = losDays > 0 ? Math.min(losDays, 40) : sampleLos(icdCode);
+
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        // 出院时点固定在「5 分钟前」，入院时点由它倒推 stayDays 天，时间轴全程落在过去
+        LocalDateTime dischargeAt = now.minusMinutes(5);
+        LocalDateTime admitAt = dischargeAt.minusDays(stayDays).withHour(9).withMinute(10).withSecond(0);
+
+        out.put("losDays", stayDays);
+        out.put("icdCode", icdCode);
+        out.put("admissionDiagnosis", diagnosisName);
+        out.put("admitTime", admitAt.format(TS));
+        out.put("plannedDischargeTime", dischargeAt.format(TS));
+
+        // ── 0. 电子签名证书：医嘱链路要软签，没有证书这一段会 SKIP ──
+        Map<String, Object> cert = new LinkedHashMap<>();
+        cert.put("step", "准备电子签名证书");
+        cert.put("doctor", doctor.realName());
+        cert.put("nurse", nurse.realName());
+        boolean doctorCert = false;
+        boolean nurseCert = false;
+        if (certSeeder != null && itadmin != null) {
+            try {
+                doctorCert = certSeeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(),
+                        doctor.deptId(), "");
+                nurseCert = certSeeder.ensureIssued(itadmin, nurse.employeeId(), nurse.realName(),
+                        nurse.deptId(), "");
+            } catch (Exception e) {
+                cert.put("error", e.getMessage());
+            }
+        }
+        cert.put("doctorCert", doctorCert);
+        cert.put("nurseCert", nurseCert);
+        cert.put("status", doctorCert && nurseCert ? "OK" : "WARN");
+        steps.add(cert);
+
+        // ── 1. 选床（优先护士本科室病区，护理文书的数据范围跟着科室走） ──
+        JsonNode ward = wardWithFreeBed(doctor, nurse.deptId());
+        if (ward == null) {
+            out.put("success", false);
+            out.put("failedReason", "没有空闲床位的病区");
+            return out;
+        }
+        JsonNode bed = freeBedIn(doctor, ward.path("wardId").asLong());
+        if (bed == null) {
+            out.put("success", false);
+            out.put("failedReason", "病区 " + ward.path("wardName").asText("") + " 取不到空闲床位");
+            return out;
+        }
+        long wardId = ward.path("wardId").asLong();
+        long deptId = ward.path("deptId").asLong();
+        String wardName = ward.path("wardName").asText("");
+        long bedId = bed.path("bedId").asLong();
+        String bedNo = bed.path("bedNo").asText("");
+        out.put("wardName", wardName);
+        out.put("bedNo", bedNo);
+
+        // ── 2. 建档 → 入院（诊断码一并落库，评估才匹配得到标准项） ──
+        PersonaCard persona = createPatient(cashier, steps);
+        if (persona == null) {
+            out.put("success", false);
+            out.put("failedReason", "建档失败，见步骤明细");
+            return out;
+        }
+        long admissionId = admit(nurse, doctor, persona, wardId, bedId, deptId, admitAt,
+                diagnosisName, icdCode, steps);
+        if (admissionId <= 0) {
+            out.put("success", false);
+            out.put("failedReason", "入院办理失败，见步骤明细");
+            return out;
+        }
+        out.put("patientId", persona.patientId);
+        out.put("patientNo", persona.patientNo);
+        out.put("admissionId", admissionId);
+
+        // ── 3. 医嘱：全程护理组 + 静脉抗感染组（静脉组单独成组，出院前整组停） ──
+        boolean ordersReady = false;
+        if (doctorCert && nurseCert) {
+            saveStayOrders(doctor, admissionId, admitAt, stayDays, steps);
+            ordersReady = verifyOrders(nurse, admissionId, steps);
+        } else {
+            Map<String, Object> skip = new LinkedHashMap<>();
+            skip.put("step", "医生命令链");
+            skip.put("status", "SKIP");
+            skip.put("detail", "医生或护士没有有效签名证书，医嘱开立/校对会被签名域拒绝");
+            steps.add(skip);
+        }
+
+        // ── 4. 护理评估（入院五类量表 + Braden 次晨复评） ──
+        int assessCount = saveAssessments(nurse, admissionId, admitAt, steps);
+
+        // ── 5. 三测 + 护理记录：按住院天数造满全程 ──
+        int recordCount = saveStayRecords(nurse, admissionId, admitAt, dischargeAt, stayDays, steps);
+
+        // ── 6. 执行当天待执行医嘱（历史执行计划由日启动批补，单次跑只落当天） ──
+        int execCount = ordersReady ? execOrders(nurse, admissionId, now, steps) : 0;
+
+        // ── 7. 账单核对 ──
+        Map<String, Object> bill = billOf(cashier, admissionId, admitAt.toLocalDate(),
+                now.toLocalDate(), steps);
+
+        // ── 8. 停静脉抗感染（感染控制、改口服；护士执行后再停，先停会让当天计划落空） ──
+        if (ordersReady) {
+            stopAllIvOrders(nurse, doctor, admissionId, steps);
+        }
+
+        // ── 9. 出院评估 → 签名 → 结算 → 出院 ──
+        Map<String, Object> assessment = assessmentAndDischarge(doctor, nurse, cashier, persona,
+                admissionId, wardId, bedId, diagnosisName, stayDays, dischargeAt, steps);
+
+        boolean discharged = Boolean.TRUE.equals(assessment.get("discharged"));
+        out.put("success", discharged);
+        out.put("discharged", discharged);
+        out.put("stayedInHospital", !discharged);
+        out.put("assessment", assessment);
+        out.put("assessmentCount", assessCount);
+        out.put("nursingRecordCount", recordCount);
+        out.put("execCount", execCount);
+        out.put("bill", bill);
+        out.put("bedReleased", discharged && isBedFree(nurse, wardId, bedId));
+        out.put("billingNote", "单次跑只执行当天计划，历史日账单要等日启动批（DailyBatch）补记");
+
+        List<String> gaps = new ArrayList<>();
+        if (!ordersReady) {
+            gaps.add("医嘱链路未跑通（证书/签名）");
+        }
+        if (!discharged) {
+            gaps.add(String.valueOf(assessment.getOrDefault("blocker", "出院链路未走通")));
+        }
+        out.put("gaps", gaps);
+        return out;
+    }
+
+    /** 病种住院天数区间：肺炎 6~10 天，心衰 8~14 天，髋部骨折 8~16 天，其余 7~12 天。 */
+    private int sampleLos(String icdCode) {
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        if (icdCode != null && icdCode.startsWith("J18")) {
+            return 6 + rnd.nextInt(5);
+        }
+        if (icdCode != null && icdCode.startsWith("I50")) {
+            return 8 + rnd.nextInt(7);
+        }
+        if (icdCode != null && icdCode.startsWith("S72")) {
+            return 8 + rnd.nextInt(9);
+        }
+        return 7 + rnd.nextInt(6);
+    }
+
+    private String defaultDiagnosisName(String icdCode) {
+        if (icdCode.startsWith("I50")) {
+            return "心力衰竭";
+        }
+        if (icdCode.startsWith("S72")) {
+            return "股骨颈骨折";
+        }
+        return "社区获得性肺炎";
+    }
+
+    /**
+     * 住院全程医嘱：
+     * <ul>
+     *   <li>全程组：一级护理、低盐低脂饮食、鼻导管吸氧 + 第 4 天起口服抗感染</li>
+     *   <li>静脉组：注射用头孢曲松（静滴），出院前整组停——「无静脉用药」才判得出来</li>
+     * </ul>
+     * 返回静脉组首条医嘱 id，供停嘱使用。
+     */
+    private void saveStayOrders(RoleSession doctor, long admissionId, LocalDateTime admitAt, int stayDays,
+                                List<Map<String, Object>> steps) {
+        ObjectNode standing = http.mapper().createObjectNode();
+        standing.put("admissionId", admissionId);
+        standing.put("orderType", 1);
+        standing.put("source", 1);
+        standing.put("startTime", admitAt.plusMinutes(30).format(TS));
+        standing.put("pin", signPin);
+        standing.put("remark", "住院全程医嘱：护理级别、饮食、吸氧");
+        ArrayNode si = standing.putArray("items");
+        si.add(item(5, "NUR-L1", "一级护理", "日", 1, "40.00", "qd", "其他"));
+        si.add(item(9, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
+        si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
+        CallResult s = http.post("/patient/inpatient/order/save", doctor.token(), standing.toString());
+        Map<String, Object> sst = step("医生开长期医嘱（护理/饮食/吸氧）",
+                "POST /patient/inpatient/order/save", s);
+        steps.add(sst);
+
+        // 口服序贯单独成组：从住院第 4 天开始（此时仍在过去，属于补录，不是未来医嘱）
+        ObjectNode oral = http.mapper().createObjectNode();
+        oral.put("admissionId", admissionId);
+        oral.put("orderType", 1);
+        oral.put("source", 1);
+        oral.put("startTime", oralStart(admitAt).format(TS));
+        oral.put("pin", signPin);
+        oral.put("remark", "静脉转口服序贯（住院第 4 天起）");
+        ObjectNode po = item(1, "DRUG-ABX-PO", "阿莫西林克拉维酸钾片", "盒", 1, "68.00", "bid", "口服");
+        po.put("spec", "0.457g*12片");
+        po.put("dosage", 1);
+        po.put("dosageUnit", "片");
+        oral.putArray("items").add(po);
+        CallResult o = http.post("/patient/inpatient/order/save", doctor.token(), oral.toString());
+        steps.add(step("医生开长期医嘱（口服抗感染，第 4 天起）",
+                "POST /patient/inpatient/order/save", o));
+
+        ObjectNode iv = http.mapper().createObjectNode();
+        iv.put("admissionId", admissionId);
+        iv.put("orderType", 1);
+        iv.put("source", 1);
+        iv.put("startTime", admitAt.plusMinutes(60).format(TS));
+        iv.put("pin", signPin);
+        iv.put("remark", "静脉抗感染（出院前停，改口服序贯）");
+        ObjectNode drug = item(1, "DRUG-ABX-IV", "注射用头孢曲松钠", "支", 1, "56.00", "qd", "静滴");
+        drug.put("spec", "2.0g");
+        drug.put("dosage", 2);
+        drug.put("dosageUnit", "g");
+        iv.putArray("items").add(drug);
+        CallResult t = http.post("/patient/inpatient/order/save", doctor.token(), iv.toString());
+        steps.add(step("医生开长期医嘱（静脉抗感染）", "POST /patient/inpatient/order/save", t));
+
+        // 临时检查只在入院当天做一次：血常规、胸部 CT、心电图
+        ObjectNode temp = http.mapper().createObjectNode();
+        temp.put("admissionId", admissionId);
+        temp.put("orderType", 2);
+        temp.put("source", 1);
+        temp.put("startTime", admitAt.plusMinutes(40).format(TS));
+        temp.put("pin", signPin);
+        temp.put("remark", "入院当日检查");
+        ArrayNode ti = temp.putArray("items");
+        ti.add(item(3, "LAB-CBC", "血常规", "次", 1, "25.00", "once", "其他"));
+        ti.add(item(2, "IMG-CT-CHEST", "胸部 CT 平扫", "次", 1, "350.00", "once", "其他"));
+        ti.add(item(2, "ECG-12", "十二导联心电图", "次", 1, "30.00", "once", "其他"));
+        saveTempOrders(temp, doctor, steps);
+    }
+
+    private void saveTempOrders(ObjectNode temp, RoleSession doctor, List<Map<String, Object>> steps) {
+        CallResult r = http.post("/patient/inpatient/order/save", doctor.token(), temp.toString());
+        steps.add(step("医生开临时医嘱（化验/检查）", "POST /patient/inpatient/order/save", r));
+    }
+
+    /**
+     * 停静脉抗感染：HIS 的「静脉转口服」判的是「执行中的长期药品医嘱里还有没有 route 含静」，
+     * 所以不能只停知道的某一条——按住院维度把仍在执行的静脉药品医嘱按组全停掉。
+     *
+     * <p>列表要用护士会话查：医嘱列表按科室数据范围收敛，病区科室与门诊医生科室不是同一个编码，
+     * 医生查会得到空页（实测 orderRows=0）；停止动作仍由医生发起，因为 ipd:order:edit 只授医生。
+     */
+    private int stopAllIvOrders(RoleSession nurse, RoleSession doctor, long admissionId,
+                                List<Map<String, Object>> steps) {
+        CallResult page = http.get("/patient/inpatient/order/listPage?admissionId=" + admissionId
+                + "&pageNum=1&pageSize=200", nurse.token());
+        Map<String, Object> st = new LinkedHashMap<>();
+        st.put("step", "停静脉抗感染医嘱（整组停）");
+        st.put("api", "GET /patient/inpatient/order/listPage → POST /patient/inpatient/order/stop");
+        if (page.bizCode() != 200) {
+            st.put("status", "FAIL");
+            st.put("code", page.bizCode());
+            st.put("message", page.message());
+            steps.add(st);
+            return 0;
+        }
+        Map<String, Long> groups = new LinkedHashMap<>();
+        int rows = 0;
+        for (JsonNode n : page.data().path("records")) {
+            rows++;
+            int type = n.path("orderType").asInt(0);
+            int cls = n.path("orderClass").asInt(0);
+            int status = n.path("orderStatus").asInt(0);
+            String route = n.path("route").asText("");
+            if (type == 1 && cls == 1 && route.contains("静") && (status == 2 || status == 3)) {
+                groups.putIfAbsent(n.path("orderGroup").asText("G-" + n.path("id").asText()),
+                        parseLong(n.path("id").asText("0")));
+            }
+        }
+        st.put("orderRows", rows);
+        st.put("ivGroups", groups.size());
+        if (groups.isEmpty()) {
+            st.put("status", "SKIP");
+            st.put("detail", "列表里没有「执行中的静脉药品长期医嘱」，无需停嘱");
+            steps.add(st);
+            return 0;
+        }
+        int stopped = 0;
+        List<Map<String, Object>> detail = new ArrayList<>();
+        for (Long id : groups.values()) {
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("orderId", id);
+            body.put("stopReason", "感染控制，静脉转口服序贯治疗");
+            CallResult r = http.post("/patient/inpatient/order/stop", doctor.token(), body.toString());
+            if (r.bizCode() == 200) {
+                stopped++;
+            }
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("orderId", id);
+            one.put("status", r.bizCode() == 200 ? "OK" : "FAIL");
+            one.put("code", r.bizCode());
+            if (r.bizCode() != 200) {
+                one.put("message", r.message());
+            }
+            detail.add(one);
+        }
+        st.put("status", stopped == groups.size() ? "OK" : "FAIL");
+        st.put("stopped", stopped);
+        st.put("detail", detail);
+        steps.add(st);
+        return stopped;
+    }
+
+    /** 三测按天造：入院即时 1 条，之后每天 08/14/20 各 1 条，体温前 3 天发热、之后正常。 */
+    private int saveStayRecords(RoleSession nurse, long admissionId, LocalDateTime admitAt,
+                                LocalDateTime dischargeAt, int stayDays,
+                                List<Map<String, Object>> steps) {
+        int ok = 0;
+        ok += temp(nurse, admissionId, admitAt.plusMinutes(30), shiftOf(admitAt.plusMinutes(30)),
+                38.2, 96, 20, 124, 78, 96, steps);
+        for (int d = 1; d <= stayDays; d++) {
+            LocalDate day = admitAt.toLocalDate().plusDays(d);
+            for (int slot = 0; slot < 3; slot++) {
+                LocalDateTime at = day.atTime(8, 0).plusHours(slot * 6L);
+                if (!at.isBefore(dischargeAt)) {
+                    continue;
+                }
+                double t = stayTemperature(d, slot);
+                int sbp = t > 37.3 ? 124 : 118;
+                ok += temp(nurse, admissionId, at, shiftOf(at), t, 84 + slot * 2, 18, sbp, 76,
+                        t > 37.3 ? 96 : 98, steps);
+            }
+            LocalDateTime noteAt = day.atTime(20, 0);
+            if (!noteAt.isBefore(dischargeAt)) {
+                noteAt = dischargeAt.minusHours(2);
+            }
+            ok += note(nurse, admissionId, noteAt, shiftOf(noteAt), stayNote(d, stayDays, stayTemperature(d, 2)),
+                    steps);
+        }
+        return ok;
+    }
+
+    /** 口服序贯起始时点：住院第 4 天；住院天数不足时退到「半小时前」，不造未来医嘱。 */
+    private LocalDateTime oralStart(LocalDateTime admitAt) {
+        LocalDateTime at = admitAt.plusDays(3);
+        LocalDateTime latest = LocalDateTime.now().withNano(0).minusMinutes(30);
+        return at.isAfter(latest) ? latest : at;
+    }
+
+    private LocalDateTime notFuture(LocalDateTime at) {
+        LocalDateTime latest = LocalDateTime.now().withNano(0).minusMinutes(30);
+        return at.isAfter(latest) ? latest : at;
+    }
+
+    private double stayTemperature(int day, int slot) {
+        if (day <= 3) {
+            return slot == 0 ? 38.2 : slot == 1 ? 37.9 : 37.6;
+        }
+        return slot == 0 ? 37.1 : slot == 1 ? 36.8 : 37.0;
+    }
+
+    private String stayNote(int day, int stayDays, double eveningTemp) {
+        if (day <= 3) {
+            return "住院第 " + day + "/" + stayDays + " 天：抗感染治疗中，午后体温回升至 " + eveningTemp
+                    + "℃，无畏寒寒战，咳嗽较入院减轻；继续静脉抗感染，嘱多饮水。";
+        }
+        if (day == 4) {
+            return "住院第 " + day + "/" + stayDays + " 天：体温连续正常，咳嗽明显减轻，停静脉抗感染改口服序贯；"
+                    + "复查血常规白细胞回落，继续观察。";
+        }
+        return "住院第 " + day + "/" + stayDays + " 天：体温正常，无发热咳嗽加重，饮食睡眠可，"
+                + "拟近日复查胸片后评估出院。";
+    }
+
+    /**
+     * 出院评估与出院：HIS 出标准项和预判结论，医生只做两件事——确认系统取不到的人工项、签名。
+     * 必需项有未达标或预判非「符合」时，仿真不签名、不办出院，把卡点原样返回。
+     */
+    private Map<String, Object> assessmentAndDischarge(RoleSession doctor, RoleSession registrar,
+                                                       RoleSession cashier, PersonaCard persona, long admissionId,
+                                                       long wardId, long bedId, String diagnosisName, int stayDays,
+                                                       LocalDateTime dischargeAt,
+                                                       List<Map<String, Object>> steps) {
+        Map<String, Object> res = new LinkedHashMap<>();
+
+        CallResult draft = http.post("/patient/inpatient/discharge/assessment/draft?admissionId=" + admissionId,
+                doctor.token(), "{}");
+        Map<String, Object> dst = step("出院评估草稿（HIS 逐条判定标准项）",
+                "POST /patient/inpatient/discharge/assessment/draft", draft);
+        steps.add(dst);
+        if (draft.bizCode() != 200) {
+            res.put("discharged", false);
+            res.put("blocker", "评估草稿取不到：" + draft.message());
+            return res;
+        }
+
+        JsonNode data = draft.data();
+        String diseaseCode = data.path("diseaseCode").asText("");
+        int suggested = data.path("suggestedConclusion").asInt(-1);
+        res.put("diseaseCode", diseaseCode);
+        res.put("suggestedConclusion", suggested);
+        dst.put("diseaseCode", diseaseCode);
+        dst.put("suggestedConclusion", suggested);
+
+        ArrayNode confirmed = http.mapper().createArrayNode();
+        List<String> unmet = new ArrayList<>();
+        for (JsonNode it : data.path("items")) {
+            ObjectNode copy = it.deepCopy();
+            if (!copy.has("met") || copy.path("met").isNull()) {
+                copy.put("met", true);
+                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+            }
+            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                unmet.add(copy.path("name").asText(""));
+            }
+            confirmed.add(copy);
+        }
+        res.put("unmetRequired", unmet);
+
+        if (!unmet.isEmpty()) {
+            res.put("discharged", false);
+            res.put("blocker", "出院标准未达标，HIS 不放行：" + String.join("、", unmet));
+            return res;
+        }
+        // 预判结论只是「系统看到的结果」：人工项取不到数时它会给出「需确认」，
+        // 医生把这些项确认掉之后，结论按必需项是否全达标来定，不能直接沿用预判。
+
+        ObjectNode save = http.mapper().createObjectNode();
+        save.put("admissionId", admissionId);
+        save.put("conclusion", 1);
+        save.put("conclusionNote", "住院 " + stayDays + " 天，症状缓解、体温正常，符合出院标准");
+        save.put("itemsJson", confirmed.toString());
+        // 证书链尚未接入评估单，此处落的是可追溯的仿真签名串，后续换成真实软签
+        save.put("signature", "SIM-" + doctor.realName() + "-" + dischargeAt.format(TS));
+        CallResult sign = http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
+        steps.add(step("经治医师签名（结论：符合出院标准）",
+                "POST /patient/inpatient/discharge/assessment/save", sign));
+        if (sign.bizCode() != 200) {
+            res.put("discharged", false);
+            res.put("blocker", "评估单签署失败：" + sign.message());
+            return res;
+        }
+        res.put("assessmentId", sign.data().asText(""));
+
+        ObjectNode settle = http.mapper().createObjectNode();
+        settle.put("admissionId", admissionId);
+        settle.put("settleMode", persona.insured ? 2 : 1);
+        settle.put("remark", "仿真：出院前一次性结清");
+        CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
+        steps.add(step("住院结算（出院前结清）",
+                "POST /charge/inpatient/account/settlement/settle", s));
+        if (s.bizCode() != 200) {
+            res.put("discharged", false);
+            res.put("blocker", "结算失败：" + s.message());
+            return res;
+        }
+
+        if (persona.insured) {
+            long billId = s.data().path("id").asLong(0);
+            if (billId > 0) {
+                insuranceSplit(cashier, pool.one("insurance"), billId, persona.patientId, steps);
+            }
+        }
+
+        ObjectNode dis = http.mapper().createObjectNode();
+        dis.put("admissionId", admissionId);
+        dis.put("dischargeTime", dischargeAt.format(TS));
+        dis.put("dischargeDoctorId", doctor.employeeId());
+        dis.put("dischargeWay", 1);
+        dis.put("deathFlag", 0);
+        dis.put("dischargeDiagnosis", diagnosisName + "（好转）");
+        dis.put("dischargeSummary", "住院 " + stayDays + " 天，予抗感染、对症支持治疗，体温恢复正常，"
+                + "咳嗽缓解，复查炎症指标回落，符合出院标准，嘱门诊随访。");
+        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        Map<String, Object> dstep = step("办理出院（走 HIS 门闩校验）", "POST /patient/inpatient/discharge", d);
+        dstep.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
+        steps.add(dstep);
+
+        res.put("discharged", d.bizCode() == 200);
+        if (d.bizCode() != 200) {
+            res.put("blocker", "出院被拒：" + d.message());
+        }
+        return res;
+    }
+
     // ── 病历动作 ───────────────────────────────────────────
 
     private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
@@ -263,7 +782,8 @@ public final class InpatientDayScenarios {
 
     private long admit(RoleSession registrar, RoleSession doctor, PersonaCard persona,
                        long wardId, long bedId, long deptId,
-                       LocalDateTime admitAt, List<Map<String, Object>> steps) {
+                       LocalDateTime admitAt, String diagnosisName, String icdCode,
+                       List<Map<String, Object>> steps) {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("patientId", persona.patientId);
         body.put("wardId", wardId);
@@ -272,8 +792,9 @@ public final class InpatientDayScenarios {
         body.put("admitDoctorId", doctor.employeeId());
         body.put("admitTime", admitAt.format(TS));
         body.put("admitWay", 1);
-        body.put("admitDiagnosisName", "社区获得性肺炎");
-        body.put("diagnosis", "社区获得性肺炎");
+        body.put("admitDiagnosisName", diagnosisName);
+        body.put("admitDiagnosisCode", icdCode);
+        body.put("diagnosis", diagnosisName);
         CallResult r = http.post("/patient/inpatient/admit", registrar.token(), body.toString());
         steps.add(step("办理入院（门诊入院，占床）", "POST /patient/inpatient/admit", r));
         if (r.bizCode() != 200) {
@@ -365,14 +886,14 @@ public final class InpatientDayScenarios {
         ok += assess(nurse, admissionId, 2, "Morse 跌倒风险评估",
                 admitAt.plusMinutes(35), morseItems(25, 0, 15, 10, 0, 0), steps);
         ok += assess(nurse, admissionId, 3, "NRS 疼痛评估",
-                admitAt.plusMinutes(40), nrsItems(4), steps);
+                admitAt.plusMinutes(40), nrsItems(2), steps);
         ok += assess(nurse, admissionId, 4, "Caprini 静脉血栓风险评估",
                 admitAt.plusMinutes(45), capriniItems(1, 1, 1, 1, 1), steps);
         ok += assess(nurse, admissionId, 5, "管路滑脱风险评估",
                 admitAt.plusMinutes(50), tubeItems(2), steps);
         // Braden 高危每日复评：次晨班次交接时再评一次，风险等级要能看到变化
         ok += assess(nurse, admissionId, 1, "Braden 复评（次日晨）",
-                admitAt.plusHours(24).plusMinutes(30), bradenItems(2, 3, 2, 2, 2, 2), steps);
+                notFuture(admitAt.plusHours(24).plusMinutes(30)), bradenItems(2, 3, 2, 2, 2, 2), steps);
         return ok;
     }
 

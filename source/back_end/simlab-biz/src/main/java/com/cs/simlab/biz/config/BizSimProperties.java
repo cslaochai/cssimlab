@@ -632,6 +632,14 @@ public class BizSimProperties {
             private String name;
             /** 本科室门诊分诊护士的登录账号：签到与分诊要它。 */
             private String triageUsername;
+            /**
+             * 本科室排班员的登录账号：开当天的门诊班要它。
+             *
+             * <p>HIS 的「科室排班员」是 data_scope=3（本科室），拿一名心内科排班员去给呼吸内科
+             * 建班会被服务端判「科室不在当前岗位的数据范围内」，所以矩阵里每个科室都得有自己的
+             * 排班员岗位。留空 = 该科不自动开班（不拿别科账号顶，免得造出越权数据）。
+             */
+            private String schedulerUsername;
             private List<Clinic> clinics = new ArrayList<>();
 
             public Long getId() { return id; }
@@ -640,6 +648,8 @@ public class BizSimProperties {
             public void setName(String name) { this.name = name; }
             public String getTriageUsername() { return triageUsername; }
             public void setTriageUsername(String triageUsername) { this.triageUsername = triageUsername; }
+            public String getSchedulerUsername() { return schedulerUsername; }
+            public void setSchedulerUsername(String schedulerUsername) { this.schedulerUsername = schedulerUsername; }
             public List<Clinic> getClinics() { return clinics; }
             public void setClinics(List<Clinic> clinics) { this.clinics = clinics; }
         }

@@ -40,7 +40,8 @@ public class InfusionDevice extends DeviceRuntime {
     private boolean stopped;
     private boolean nearEmptyNotified;
     private boolean doneNotified;
-    private long refillAt;
+    /** 输空时刻：输空后泵一直停着等护士换瓶，这个时间就是「等待换瓶」的起点。 */
+    private long doneAt;
     /** 已下机、在设备科待用：只报电量，不再推进输液。 */
     private boolean retired;
 
@@ -130,18 +131,14 @@ public class InfusionDevice extends DeviceRuntime {
             remaining = Math.max(0, remaining - actualRate * seconds / 3600.0);
         }
 
-        // 输完 → 等护士换瓶 → 继续（模拟连续运行）
+        // 输完 → 停在 DONE 等换瓶。泵不会自己续上：真实泵输空就停，等护士到床旁换袋、
+        // 按「继续」才恢复。这里把「按继续」翻译成 HIS 下行的 BAG_CHANGED 指令，见 onCommand。
         if (remaining <= 0) {
             if (!doneNotified) {
                 doneNotified = true;
+                doneAt = now;
                 publishEvent("INFUSION_DONE", "剩余液量耗尽，等待换瓶", 2);
-                refillAt = now + rnd.nextLong(20_000, 60_000);
             }
-        } else if (doneNotified && now > refillAt) {
-            remaining = rnd.nextDouble(250, 500);
-            doneNotified = false;
-            nearEmptyNotified = false;
-            publishEvent("BAG_REPLACED", String.format("护士已更换输液瓶，余量 %.0f ml", remaining), 1);
         }
 
         if (remaining > 0 && remaining <= 20 && !nearEmptyNotified) {
@@ -187,6 +184,10 @@ public class InfusionDevice extends DeviceRuntime {
         values.put("remainingMl", round1(remaining));
         values.put("battery", (int) Math.round(battery));
         values.put("occluded", occluded);
+        if (doneNotified) {
+            // 等待换瓶时长：看板上能直接看出「这台泵空了几分钟」，也方便算响应时长
+            values.put("waitingSec", Math.max(0, (now - doneAt) / 1000));
+        }
 
         publishTelemetry(values, occluded ? "OCCLUSION" : null, occluded ? 2 : null);
     }
@@ -257,6 +258,7 @@ public class InfusionDevice extends DeviceRuntime {
         this.lowNotified = false;
         this.emptyNotified = false;
         this.doneNotified = false;
+        this.doneAt = 0;
         this.nearEmptyNotified = false;
         this.battery = 100;
         updateState("RUNNING");
@@ -272,6 +274,17 @@ public class InfusionDevice extends DeviceRuntime {
 
     public boolean isRetired() {
         return retired;
+    }
+
+    /** 演示/联调用：把余量压到指定值，不做任何「换瓶」动作，下一 tick 按真实速率继续滴。 */
+    public synchronized void setRemaining(double ml) {
+        this.remaining = Math.max(0, Math.min(1000, ml));
+        this.stopped = false;
+        if (this.remaining > 20) {
+            this.nearEmptyNotified = false;
+            this.doneNotified = false;
+            this.doneAt = 0;
+        }
     }
 
     public synchronized double rateValue() {
@@ -318,6 +331,39 @@ public class InfusionDevice extends DeviceRuntime {
                 stopped = false;
                 updateState("RUNNING");
                 publishAck(requestId, true, "已恢复输注");
+            }
+            case "BAG_CHANGED" -> {
+                // 护士换完瓶、在 HIS 上点了「执行换瓶」，HIS 才下发这条指令。
+                // 泵不认识「护士是谁」，只认「新袋多少毫升」——患者归属与换瓶记录都在 HIS。
+                if (retired) {
+                    publishAck(requestId, false, "设备已下机送设备科，不接受换瓶");
+                    return;
+                }
+                if (batteryDead) {
+                    publishAck(requestId, false, "后备电池耗尽，需接回市电后恢复输注");
+                    return;
+                }
+                JsonNode body = payload.path("payload");
+                double bag = body.path("newBagVolumeMl").asDouble(Double.NaN);
+                if (Double.isNaN(bag)) {
+                    bag = payload.path("newBagVolumeMl").asDouble(Double.NaN);
+                }
+                if (Double.isNaN(bag)) {
+                    bag = value;
+                }
+                if (Double.isNaN(bag) || bag <= 0 || bag > 1000) {
+                    publishAck(requestId, false, "新袋容量不合法（允许 1~1000 ml）");
+                    return;
+                }
+                remaining = bag;
+                doneNotified = false;
+                doneAt = 0;
+                nearEmptyNotified = false;
+                stopped = false;
+                updateState("RUNNING");
+                publishEvent("BAG_REPLACED",
+                        String.format("护士已更换输液瓶（%d ml 新袋），余量 %.0f ml", (int) bag, remaining), 1);
+                publishAck(requestId, true, "已更换新袋 " + (int) bag + " ml，恢复输注");
             }
             default -> publishAck(requestId, false, "未知指令 " + cmd);
         }

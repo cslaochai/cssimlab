@@ -43,6 +43,8 @@ public final class ClinicRosterService {
             try {
                 List<BizSimProperties.Journey.Dept> roster = fetch(adminToken);
                 if (!roster.isEmpty()) {
+                    // 花名册只带分诊护士：排班员是岗位授权，不在花名册字段里，按科室从 yml 补齐
+                    mergeSchedulerUsers(roster);
                     log.info("已从 HIS 拉取出诊花名册：{} 个科室", roster.size());
                     return roster;
                 }
@@ -52,6 +54,32 @@ public final class ClinicRosterService {
         }
         List<BizSimProperties.Journey.Dept> fallback = props.getJourney().getDepts();
         return fallback == null ? new ArrayList<>() : fallback;
+    }
+
+    /**
+     * 把 yml 矩阵里的排班员账号按科室贴回花名册。
+     *
+     * <p>HIS 的 simClinicRoster 只返回分诊护士，没有排班员字段——排班员是「岗位」不是花名册属性。
+     * 不补这一步，RolePool 里就只剩 accounts 里那一个排班员，开班又会退回跨科被拒的老路。
+     */
+    private void mergeSchedulerUsers(List<BizSimProperties.Journey.Dept> roster) {
+        Map<Long, String> fromYml = new LinkedHashMap<>();
+        for (BizSimProperties.Journey.Dept d : props.getJourney().getDepts()) {
+            if (d.getId() != null && d.getSchedulerUsername() != null && !d.getSchedulerUsername().isBlank()) {
+                fromYml.put(d.getId(), d.getSchedulerUsername());
+            }
+        }
+        int merged = 0;
+        for (BizSimProperties.Journey.Dept d : roster) {
+            if (d.getSchedulerUsername() == null || d.getSchedulerUsername().isBlank()) {
+                String user = fromYml.get(d.getId());
+                if (user != null) {
+                    d.setSchedulerUsername(user);
+                    merged++;
+                }
+            }
+        }
+        log.info("按科室补齐排班员账号：{} 个", merged);
     }
 
     private List<BizSimProperties.Journey.Dept> fetch(String token) {

@@ -451,6 +451,8 @@ cs-sim:
       - id: 19580003
         name: 呼吸内科
         triage-username: yangqinyun
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: mengyuni
         clinics:
           - doctor-id: 897001001
             doctor-name: 沈春国
@@ -461,6 +463,8 @@ cs-sim:
       - id: 19580013
         name: 普通外科
         triage-username: qinjingna
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: shenmeidan
         clinics:
           - doctor-id: 897001071
             doctor-name: 肖卫才
@@ -471,6 +475,8 @@ cs-sim:
       - id: 19580022
         name: 妇科
         triage-username: wangwenqing
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: liyanjun
         clinics:
           - doctor-id: 897001141
             doctor-name: 许秀云
@@ -481,6 +487,8 @@ cs-sim:
       - id: 19580026
         name: 小儿内科
         triage-username: wenmengxia
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: yanaihua
         clinics:
           - doctor-id: 897001170
             doctor-name: 向耀礼
@@ -491,6 +499,8 @@ cs-sim:
       - id: 19580030
         name: 眼科
         triage-username: momeinan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: luoxiamei
         clinics:
           - doctor-id: 897001197
             doctor-name: 郭长峰
@@ -501,6 +511,8 @@ cs-sim:
       - id: 19580053
         name: 中医内科
         triage-username: mayayun
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: weidongmei
         clinics:
           - doctor-id: 897001233
             doctor-name: 谢少景
@@ -511,6 +523,8 @@ cs-sim:
       - id: 19580064
         name: 精神科门诊
         triage-username: longzhen
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: houwenping
         clinics:
           - doctor-id: 897001288
             doctor-name: 石爱芬
@@ -521,6 +535,8 @@ cs-sim:
       - id: 19580004
         name: 消化内科
         triage-username: jiangjingjing
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: kongxinyu
         clinics:
           - doctor-id: 897001008
             doctor-name: 温玉海
@@ -531,6 +547,8 @@ cs-sim:
       - id: 19580014
         name: 骨科
         triage-username: dongjingjuan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: kanglinglan
         clinics:
           - doctor-id: 897001078
             doctor-name: 杜金荣
@@ -541,6 +559,8 @@ cs-sim:
       - id: 19580023
         name: 产科
         triage-username: zengjingting
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: rendongjuan
         clinics:
           - doctor-id: 897001148
             doctor-name: 胡立山
@@ -551,6 +571,8 @@ cs-sim:
       - id: 19580027
         name: 小儿外科
         triage-username: qiuxiaorong
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: dumeijing
         clinics:
           - doctor-id: 897001176
             doctor-name: 钱云元
@@ -561,6 +583,8 @@ cs-sim:
       - id: 19580031
         name: 耳鼻喉科
         triage-username: yangfangyuan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: maojingrong
         clinics:
           - doctor-id: 897001204
             doctor-name: 陈秋信
@@ -571,6 +595,8 @@ cs-sim:
       - id: 19580054
         name: 中医骨伤科
         triage-username: ludanwei
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: qiwenwei
         clinics:
           - doctor-id: 897001239
             doctor-name: 郑锦学
@@ -581,6 +607,8 @@ cs-sim:
       - id: 19580065
         name: 临床心理科
         triage-username: xiaxiaofeng
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: lujingyan
         clinics:
           - doctor-id: 897001295
             doctor-name: 何有贵
@@ -591,6 +619,8 @@ cs-sim:
       - id: 19580005
         name: 心血管内科
         triage-username: kangqindan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: qiulifeng
         clinics:
           - doctor-id: 897001015
             doctor-name: 施志庆
@@ -601,6 +631,8 @@ cs-sim:
       - id: 19580015
         name: 神经外科
         triage-username: shenhuidan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: wandanying
         clinics:
           - doctor-id: 897001085
             doctor-name: 谢建成
@@ -611,6 +643,8 @@ cs-sim:
       - id: 19580024
         name: 生殖医学中心
         triage-username: huangjienan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: pengdonglian
         clinics:
           - doctor-id: 897001155
             doctor-name: 龙耀永
@@ -621,6 +655,8 @@ cs-sim:
       - id: 19580028
         name: 新生儿科
         triage-username: wanyurong
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: caixueping
         clinics:
           - doctor-id: 897001183
             doctor-name: 冯建福
@@ -631,6 +667,8 @@ cs-sim:
       - id: 19580032
         name: 口腔科
         triage-username: panyalan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: huyuexia
         clinics:
           - doctor-id: 897001211
             doctor-name: 邱治生
@@ -641,6 +679,8 @@ cs-sim:
       - id: 19580055
         name: 针灸推拿科
         triage-username: suzhi
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: yinxueyuan
         clinics:
           - doctor-id: 897001246
             doctor-name: 叶兰萍
@@ -651,6 +691,8 @@ cs-sim:
       - id: 19580066
         name: 睡眠医学中心
         triage-username: dongyuanni
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: liuqinjun
         clinics:
           - doctor-id: 897001302
             doctor-name: 谭兰花
@@ -661,6 +703,8 @@ cs-sim:
       - id: 19580070
         name: 肝病科
         triage-username: maqianqin
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: guoyuying
         clinics:
           - doctor-id: 897001309
             doctor-name: 余兴峰
@@ -671,6 +715,8 @@ cs-sim:
       - id: 19580006
         name: 神经内科
         triage-username: jinyingwei
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: xusue
         clinics:
           - doctor-id: 897001022
             doctor-name: 倪金堂
@@ -681,6 +727,8 @@ cs-sim:
       - id: 19580016
         name: 心胸外科
         triage-username: xuruiyang
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: qiandanqin
         clinics:
           - doctor-id: 897001092
             doctor-name: 廖玉成
@@ -691,6 +739,8 @@ cs-sim:
       - id: 19580033
         name: 皮肤科
         triage-username: shiyun
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: yaohaihong
         clinics:
           - doctor-id: 897001218
             doctor-name: 任卫政
@@ -701,6 +751,8 @@ cs-sim:
       - id: 19580056
         name: 中医妇科
         triage-username: rongdanqing
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: leilinteng
         clinics:
           - doctor-id: 897001253
             doctor-name: 康定明
@@ -711,6 +763,8 @@ cs-sim:
       - id: 19580089
         name: 产前诊断中心
         triage-username: yinderan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: xuxuehua
         clinics:
           - doctor-id: 897001162
             doctor-name: 康秋元
@@ -721,6 +775,8 @@ cs-sim:
       - id: 19580090
         name: 儿童保健科
         triage-username: cuixiaolin
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: liuyahong
         clinics:
           - doctor-id: 897001190
             doctor-name: 黄建平
@@ -731,6 +787,8 @@ cs-sim:
       - id: 19580007
         name: 内分泌科
         triage-username: luojingyu
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: xiangmengzhen
         clinics:
           - doctor-id: 897001029
             doctor-name: 杨长祥
@@ -741,6 +799,8 @@ cs-sim:
       - id: 19580017
         name: 泌尿外科
         triage-username: yangminni
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: fengchunqing
         clinics:
           - doctor-id: 897001099
             doctor-name: 肖春芝
@@ -751,6 +811,8 @@ cs-sim:
       - id: 19580057
         name: 中医儿科
         triage-username: wangyanna
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: herongxia
         clinics:
           - doctor-id: 897001260
             doctor-name: 钱长海
@@ -761,6 +823,8 @@ cs-sim:
       - id: 19580091
         name: 医疗美容科
         triage-username: guoyingyan
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: tangxiaorong
         clinics:
           - doctor-id: 897001225
             doctor-name: 吕福堂
@@ -771,6 +835,8 @@ cs-sim:
       - id: 19580008
         name: 肾内科
         triage-username: shenxiaomei
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: hongfanglin
         clinics:
           - doctor-id: 897001036
             doctor-name: 郭锦生
@@ -781,6 +847,8 @@ cs-sim:
       - id: 19580018
         name: 烧伤整形外科
         triage-username: pengjun
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: mengjiedan
         clinics:
           - doctor-id: 897001106
             doctor-name: 罗德永
@@ -791,6 +859,8 @@ cs-sim:
       - id: 19580009
         name: 血液内科
         triage-username: dongpingyu
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: huanglanlin
         clinics:
           - doctor-id: 897001043
             doctor-name: 吕立邦
@@ -801,6 +871,8 @@ cs-sim:
       - id: 19580019
         name: 血管外科
         triage-username: humingwen
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: zhulinghui
         clinics:
           - doctor-id: 897001113
             doctor-name: 严吉邦
@@ -811,6 +883,8 @@ cs-sim:
       - id: 19580010
         name: 风湿免疫科
         triage-username: moleini
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: zhuxiajun
         clinics:
           - doctor-id: 897001050
             doctor-name: 胡荣邦
@@ -821,6 +895,8 @@ cs-sim:
       - id: 19580020
         name: 肝胆外科
         triage-username: hemengyi
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: penglanrong
         clinics:
           - doctor-id: 897001120
             doctor-name: 徐宝信
@@ -831,6 +907,8 @@ cs-sim:
       - id: 19580011
         name: 老年病科
         triage-username: yuyanting
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: helinzhen
         clinics:
           - doctor-id: 897001057
             doctor-name: 钱贵生
@@ -841,6 +919,8 @@ cs-sim:
       - id: 19580087
         name: 甲乳外科
         triage-username: dengyingqi
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: xiehongqi
         clinics:
           - doctor-id: 897001127
             doctor-name: 崔锦军
@@ -851,6 +931,8 @@ cs-sim:
       - id: 19580086
         name: 全科医学科
         triage-username: hehongying
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: qiujieqi
         clinics:
           - doctor-id: 897001065
             doctor-name: 冯玉荣
@@ -861,6 +943,8 @@ cs-sim:
       - id: 19580088
         name: 肛肠外科
         triage-username: duyuxia
+        # 本科室排班员：HIS 科室排班员是 data_scope=3，只能给本科室开班
+        scheduler-username: xuejunshun
         clinics:
           - doctor-id: 897001134
             doctor-name: 于志明
@@ -878,7 +962,7 @@ cs-sim:
   # 进程起来就自动起业务流量，不用上页面点启动。
   # HIS 没在线、或口令没配时启动会失败，后台每 60 秒重试一次，直到成功。
   # loop = 几个死循环不停造人（每次之间停顿几百毫秒）；steady 走日内曲线；burst 是压测。
-  auto-start: false
+  auto-start: true
   auto-mode: loop
   auto-concurrency: 4
   auto-minutes: 0
@@ -886,7 +970,7 @@ cs-sim:
   # 门诊输液室（M10）：一条持续在院的流，不是点一下就完。
   # 到院间隔/输液时长都按真实口径配；想把 1~3 小时压成几分钟看周转，把 time-scale 调到 10。
   infusion:
-    auto-start: false            # 随进程自动开输液室（配合上面的 auto-start 一起用）
+    auto-start: true             # 随进程自动开输液室（配合上面的 auto-start 一起用）
     nurse-dept-id: 19580005      # 输液室归口科室（治疗单由该科护士开，HIS 按科室数据范围校验）
     nurse-username: luweibin     # 心血管内科护士：medtech:infusion:* + opd:treatmentStation:*
     with-treatment: true         # 连「挂号→治疗申请→打卡计费→缴费」一起造；false 只造输液单

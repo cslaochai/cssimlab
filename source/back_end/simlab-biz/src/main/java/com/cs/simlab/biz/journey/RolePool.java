@@ -59,6 +59,8 @@ public final class RolePool {
     private final Map<String, Integer> cursor = new LinkedHashMap<>();
     /** 科室 → 本科室门诊分诊护士会话；分诊护士是本科室数据范围，跨科分诊会被 HIS 拒。 */
     private final Map<Long, RoleSession> triageByDept = new LinkedHashMap<>();
+    /** 科室 → 本科室排班员会话；排班员是 data_scope=3，只能给本科室开班。 */
+    private final Map<Long, RoleSession> schedulerByDept = new LinkedHashMap<>();
 
     public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth,
                                  List<BizSimProperties.Journey.Dept> rosterDepts) {
@@ -111,6 +113,19 @@ public final class RolePool {
                     log.info("分诊护士已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
                 } catch (Exception e) {
                     log.warn("分诊护士 {}（{}）登录/切岗失败：{}", dept.getTriageUsername(), dept.getName(), e.getMessage());
+                }
+            }
+            // 每个科室自己的排班员：HIS 的科室排班员是本科室数据范围，跨科建班会被拒。
+            String schedUser = dept.getSchedulerUsername();
+            String schedKey = "scheduler@" + dept.getId() + "@" + schedUser;
+            if (schedUser != null && !schedUser.isBlank() && logged.add(schedKey)) {
+                try {
+                    RoleSession s = loginAs(http, auth, schedUser, pwd, "scheduler", "10038", dept.getId());
+                    byRole.computeIfAbsent("scheduler", k -> new ArrayList<>()).add(s);
+                    schedulerByDept.putIfAbsent(dept.getId(), s);
+                    log.info("科室排班员已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
+                } catch (Exception e) {
+                    log.warn("科室排班员 {}（{}）登录/切岗失败：{}", schedUser, dept.getName(), e.getMessage());
                 }
             }
             for (BizSimProperties.Journey.Clinic c : dept.getClinics()) {
@@ -239,6 +254,20 @@ public final class RolePool {
             return s;
         }
         for (RoleSession r : all("triage")) {
+            if (r.deptId() == deptId) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    /** 本科室排班员；没有则返回 null（由调用方决定用全院兜底账号还是干脆不开班）。 */
+    public RoleSession schedulerFor(long deptId) {
+        RoleSession s = schedulerByDept.get(deptId);
+        if (s != null) {
+            return s;
+        }
+        for (RoleSession r : all("scheduler")) {
             if (r.deptId() == deptId) {
                 return r;
             }

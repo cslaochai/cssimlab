@@ -36,13 +36,14 @@ public class SimController {
     private final InspectionSimService inspectionSim;
     private final MwlDispatcher mwlDispatcher;
     private final InpatientWardService wardService;
+    private final BagNurseService bagNurse;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
     public SimController(BizSimulationEngine engine, JourneyService journey,
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
                          InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
-                         InpatientWardService wardService,
+                         InpatientWardService wardService, BagNurseService bagNurse,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -51,6 +52,7 @@ public class SimController {
         this.inspectionSim = inspectionSim;
         this.mwlDispatcher = mwlDispatcher;
         this.wardService = wardService;
+        this.bagNurse = bagNurse;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -294,11 +296,14 @@ public class SimController {
      * count = 同日入院患者数（1~10，默认 1）；返回逐步明细与自检缺口，可直接对照护士站页面看数据。
      */
     @PostMapping("/journey/inpatient/day")
-    public Map<String, Object> journeyInpatientDay(@RequestParam(defaultValue = "1") int count) {
+    public Map<String, Object> journeyInpatientDay(@RequestParam(defaultValue = "1") int count,
+                                                   @RequestParam(defaultValue = "0") int losDays,
+                                                   @RequestParam(required = false) String icdCode,
+                                                   @RequestParam(required = false) String diagnosisName) {
         Map<String, Object> out = new LinkedHashMap<>();
         try {
             out.put("code", 200);
-            out.put("data", journey.inpatientDay(count));
+            out.put("data", journey.inpatientDay(count, losDays, icdCode, diagnosisName));
         } catch (Exception e) {
             // 只回 message 的话，NPE 这种没有一点线索；栈必须留在日志里
             log.error("住院一日场景执行失败", e);
@@ -404,6 +409,24 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.forceBattery(device, pct));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 演示用：把在输的泵余量压到指定 ml，不用等几小时就能看到「余量不足/输空 → 换瓶待办」。
+     * 只改余量，不代替护士换瓶；后续仍要 HIS 执行换瓶、下发 BAG_CHANGED 才会恢复输注。
+     */
+    @PostMapping("/device/infusion/remaining")
+    public Map<String, Object> deviceInfusionRemaining(@RequestParam String device,
+                                                       @RequestParam(defaultValue = "10") double ml) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.forceInfusionRemaining(device, ml));
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());
@@ -527,6 +550,41 @@ public class SimController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("code", 200);
         out.put("data", infusion.roomSnapshot());
+        return out;
+    }
+
+    /**
+     * 换瓶护士：轮询 HIS 换瓶待办，模拟护士到床旁换袋并在 HIS 上执行。
+     * 常驻服务启动即自动轮询，这里只留起停与观察口给联调用；看板不暴露按钮。
+     */
+    @PostMapping("/bagNurse/start")
+    public Map<String, Object> bagNurseStart(@RequestParam(required = false, defaultValue = "0") Integer minutes) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("message", "已启动");
+            out.put("data", bagNurse.start(minutes == null ? 0 : minutes));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    @PostMapping("/bagNurse/stop")
+    public Map<String, Object> bagNurseStop() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("message", "已停止轮询（已在路上的护士继续换完）");
+        out.put("data", bagNurse.stop());
+        return out;
+    }
+
+    @GetMapping("/bagNurse/status")
+    public Map<String, Object> bagNurseStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", bagNurse.status());
         return out;
     }
 

@@ -151,6 +151,15 @@ public class JourneyService {
         pool = RolePool.build(props, http, auth, rosterDepts);
         master = new MasterDataService(props, http);
         master.setRosterDepts(rosterDepts);
+        // 开班按科室用自己的排班员：科室排班员是 data_scope=3，跨科开班会被 HIS 判越权。
+        master.setDeptScheduler(pool::schedulerFor);
+        // 补排班按「科室 × 医生」逐条写，必须用不受科室范围限制的岗位（医务调配员 10045）。
+        // 科室排班员 data_scope=3，只能排本科室：用它给全院补班会 41/42 个科被拒，
+        // 结果全天的号源、预约、分诊全挤在一个科室。
+        master.setHospitalScheduler(pool.one("hr"));
+        if (!pool.has("hr")) {
+            log.warn("没有配置全院排班岗位（医务调配员 10045）：只能给排班员本科室补班，其余科室当天不开诊");
+        }
         master.refreshSlots(pool.one("admin"), pool.one("scheduler"), pool.one("outpatient"), pool.registrar());
         ensureDoctorCerts();
         runner = new JourneyRunner(props, http, master, pool, metrics, insurance);
@@ -472,6 +481,17 @@ public class JourneyService {
      * 每位患者走同一套链路、各自出院释放床位，串行跑避免抢同一张床。
      */
     public synchronized Map<String, Object> inpatientDay(int count) {
+        return inpatientDay(count, 0, null, null);
+    }
+
+    /**
+     * 住院链路：按病种住院天数造满整段在院数据，出院由 HIS 判定（见 {@code runRealistic}）。
+     *
+     * <p>count 是同日入院患者数（默认 1）；losDays 为 0 时按病种区间抽样；
+     * icdCode 决定评估时匹配哪套标准项（J18 肺炎 / I50 心衰 / S72 髋部骨折）。
+     */
+    public synchronized Map<String, Object> inpatientDay(int count, int losDays, String icdCode,
+                                                         String diagnosisName) {
         init();
         int n = Math.max(1, Math.min(count, 10));
         com.cs.simlab.biz.config.BizSimProperties.Journey cfg = props.getJourney();
@@ -490,7 +510,7 @@ public class JourneyService {
         int records = 0;
         int execs = 0;
         for (int i = 0; i < n; i++) {
-            Map<String, Object> one = day.run();
+            Map<String, Object> one = day.runRealistic(losDays, icdCode, diagnosisName);
             runs.add(one);
             if (Boolean.TRUE.equals(one.get("success"))) {
                 ok++;
@@ -1278,13 +1298,27 @@ public class JourneyService {
     }
 
     /** 演示用：把电池款设备的电量压到指定值，下一次上报就会触发换电提醒。 */
-    public Map<String, Object> forceBattery(String deviceId, double pct) {
-        Map<String, Object> out = new LinkedHashMap<>();
+    public Map<String, Object> forceBattery(String deviceId, double pct) {        Map<String, Object> out = new LinkedHashMap<>();
         boolean ok = devices.forceBatteryPct(deviceId, pct);
         out.put("ok", ok);
         out.put("device", deviceId);
         out.put("battery", batteryOf(deviceId));
         out.put("message", ok ? "" : "该设备没有电池或编号不存在");
+        return out;
+    }
+
+    /**
+     * 演示用：把一台在输的泵余量压到指定值。
+     * 换瓶闭环要走「余量不足 → 输空 → 护士换瓶 → 泵恢复」整段，正常速率下要等几个小时，
+     * 这个口只改余量、不伪造换瓶动作，后面仍然是真实的滴速下降与告警上报。
+     */
+    public Map<String, Object> forceInfusionRemaining(String deviceId, double ml) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ok = devices.forceInfusionRemaining(deviceId, ml);
+        out.put("ok", ok);
+        out.put("device", deviceId);
+        out.put("remainingMl", ml);
+        out.put("message", ok ? "" : "编号不存在，或该设备不是输液泵");
         return out;
     }
 

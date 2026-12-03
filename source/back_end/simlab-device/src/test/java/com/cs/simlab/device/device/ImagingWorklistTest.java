@@ -60,9 +60,12 @@ class ImagingWorklistTest {
         assertEquals(1, scanner.statusExtra().get("worklistSize"));
 
         advanceToScanning();
-        assertEquals("JY20261130000001", scanner.statusExtra().get("currentAccession"));
+        assertEquals("JY20261130000001", scanner.currentAccession());
         assertEquals(0, scanner.statusExtra().get("worklistSize"));
-        assertTrue(String.valueOf(scanner.statusExtra().get("examRef")).startsWith("JY"));
+        assertTrue(scanner.localExamRef().startsWith("JY"));
+        // 检查号不进设备状态：遥测只报设备自身
+        assertFalse(scanner.statusExtra().containsKey("currentAccession"));
+        assertFalse(scanner.statusExtra().containsKey("examRef"));
     }
 
     @DisplayName("正在扫描的检查不能被撤销，排队的可以")
@@ -74,7 +77,7 @@ class ImagingWorklistTest {
 
         scanner.onCommand(cancel("JY20261130000002"));
         // 在扫的那一单不能被撤掉
-        assertEquals("JY20261130000002", scanner.statusExtra().get("currentAccession"));
+        assertEquals("JY20261130000002", scanner.currentAccession());
 
         scanner.onCommand(cancel("JY20261130000003"));
         // 排队的那一单被移除
@@ -85,8 +88,8 @@ class ImagingWorklistTest {
     @Test
     void freeScanWithoutWorklist() {
         advanceToScanning();
-        assertEquals("", scanner.statusExtra().get("currentAccession"));
-        String ref = String.valueOf(scanner.statusExtra().get("examRef"));
+        assertEquals("", scanner.currentAccession());
+        String ref = scanner.localExamRef();
         assertTrue(ref.startsWith("EX-"), "无单时检查号应为本地序列，实际 " + ref);
         assertFalse(ref.startsWith("JY"), "无单时不应出现 HIS 检查号");
     }

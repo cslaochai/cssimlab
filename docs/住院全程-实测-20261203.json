@@ -1,0 +1,1062 @@
+{
+  "code": 200,
+  "data": {
+    "count": 2,
+    "successCount": 2,
+    "totalAssessment": 12,
+    "totalNursingRecord": 60,
+    "totalExec": 16,
+    "runs": [
+      {
+        "scenario": "inpatient-realistic",
+        "steps": [
+          {
+            "step": "准备电子签名证书",
+            "doctor": "温玉海",
+            "nurse": "陆伟斌",
+            "doctorCert": true,
+            "nurseCert": true,
+            "status": "OK"
+          },
+          {
+            "step": "建档（门诊患者档案）",
+            "api": "POST /patient/patientUpsert",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 38,
+            "insuranceType": "城镇职工医保"
+          },
+          {
+            "step": "办理入院（门诊入院，占床）",
+            "api": "POST /patient/inpatient/admit",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 257
+          },
+          {
+            "step": "医生开长期医嘱（护理/饮食/吸氧）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 2520
+          },
+          {
+            "step": "医生开长期医嘱（口服抗感染，第 4 天起）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 889
+          },
+          {
+            "step": "医生开长期医嘱（静脉抗感染）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 863
+          },
+          {
+            "step": "医生开临时医嘱（化验/检查）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 2541
+          },
+          {
+            "step": "护士批量校对医嘱",
+            "api": "POST /patient/inpatient/order/verify",
+            "orderIds": 8,
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 6593,
+            "status": "OK"
+          },
+          {
+            "step": "Braden 压疮风险评估（11 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 13,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "Morse 跌倒风险评估（50 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 14,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "NRS 疼痛评估（2 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16,
+            "riskLevel": 1,
+            "riskLevelText": "低风险"
+          },
+          {
+            "step": "Caprini 静脉血栓风险评估（5 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 14,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "管路滑脱风险评估（2 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15,
+            "riskLevel": 1,
+            "riskLevelText": "低风险"
+          },
+          {
+            "step": "Braden 复评（次日晨）（13 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16,
+            "riskLevel": 2,
+            "riskLevelText": "中风险"
+          },
+          {
+            "step": "三测单 2026-11-26 09:40:00（38.2℃ 124/78）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-27 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-27 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-27 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "护理记录单 2026-11-27 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-28 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-28 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-28 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15
+          },
+          {
+            "step": "护理记录单 2026-11-28 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-29 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "三测单 2026-11-29 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 20
+          },
+          {
+            "step": "三测单 2026-11-29 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-11-29 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-11-30 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-30 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 23
+          },
+          {
+            "step": "三测单 2026-11-30 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-11-30 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-12-01 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-12-01 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-12-01 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "护理记录单 2026-12-01 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-12-02 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-12-02 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-12-02 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-12-02 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-12-03 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 21
+          },
+          {
+            "step": "三测单 2026-12-03 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "护理记录单 2026-12-03 13:58:58（白班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "读取护士待执行队列",
+            "api": "GET /patient/inpatient/order/execPendingList",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 57,
+            "pendingCount": 8
+          },
+          {
+            "step": "护士执行医嘱并计费（8 条）",
+            "api": "POST /patient/inpatient/order/exec/complete",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 95,
+            "execCount": 8
+          },
+          {
+            "step": "核对住院日清单（账随执行长出来）",
+            "api": "GET /charge/inpatient/account/dailyBill",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 6,
+            "totalAmount": 606.0,
+            "itemCount": 8
+          },
+          {
+            "step": "停静脉抗感染医嘱（整组停）",
+            "api": "GET /patient/inpatient/order/listPage → POST /patient/inpatient/order/stop",
+            "orderRows": 8,
+            "ivGroups": 1,
+            "status": "OK",
+            "stopped": 1,
+            "detail": [
+              {
+                "orderId": 2128399849295462401,
+                "status": "OK",
+                "code": 200
+              }
+            ]
+          },
+          {
+            "step": "出院评估草稿（HIS 逐条判定标准项）",
+            "api": "POST /patient/inpatient/discharge/assessment/draft",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 12,
+            "diseaseCode": "SD-J18",
+            "suggestedConclusion": 3
+          },
+          {
+            "step": "经治医师签名（结论：符合出院标准）",
+            "api": "POST /patient/inpatient/discharge/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 13
+          },
+          {
+            "step": "住院结算（出院前结清）",
+            "api": "POST /charge/inpatient/account/settlement/settle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 335
+          },
+          {
+            "step": "医保预结算（2201）",
+            "api": "POST /charge/insurance/preSettle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 88
+          },
+          {
+            "step": "医保正式结算（2301）",
+            "api": "POST /charge/insurance/formalSettle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 125,
+            "splits": [
+              "260.1",
+              "138.36",
+              "207.54"
+            ]
+          },
+          {
+            "step": "收个人自付差额（现金 207.54）",
+            "api": "POST /charge/settlementBill/pay",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 50
+          },
+          {
+            "step": "医保清单结算（2-已结算）",
+            "api": "POST /charge/settlement/settle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15
+          },
+          {
+            "step": "出院报销报盘（2304）",
+            "api": "POST /charge/settlement/upload",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 107,
+            "settlementId": 2128399898515619841
+          },
+          {
+            "step": "办理出院（走 HIS 门闩校验）",
+            "api": "POST /patient/inpatient/discharge",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 100,
+            "bedReleased": true
+          }
+        ],
+        "losDays": 7,
+        "icdCode": "J18.900",
+        "admissionDiagnosis": "社区获得性肺炎",
+        "admitTime": "2026-11-26 09:10:00",
+        "plannedDischargeTime": "2026-12-03 15:58:58",
+        "wardName": "心血管内科二病区",
+        "bedNo": "11",
+        "patientId": 2128399833726205953,
+        "patientNo": "PA2026120321042",
+        "admissionId": 2128399834879639554,
+        "success": true,
+        "discharged": true,
+        "stayedInHospital": false,
+        "assessment": {
+          "diseaseCode": "SD-J18",
+          "suggestedConclusion": 3,
+          "unmetRequired": [],
+          "assessmentId": "2128399896229724161",
+          "discharged": true
+        },
+        "assessmentCount": 6,
+        "nursingRecordCount": 28,
+        "execCount": 8,
+        "bill": {
+          "totalAmount": 606.0,
+          "itemCount": 8
+        },
+        "bedReleased": true,
+        "billingNote": "单次跑只执行当天计划，历史日账单要等日启动批（DailyBatch）补记",
+        "gaps": []
+      },
+      {
+        "scenario": "inpatient-realistic",
+        "steps": [
+          {
+            "step": "准备电子签名证书",
+            "doctor": "施志庆",
+            "nurse": "陆伟斌",
+            "doctorCert": true,
+            "nurseCert": true,
+            "status": "OK"
+          },
+          {
+            "step": "建档（门诊患者档案）",
+            "api": "POST /patient/patientUpsert",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 38,
+            "insuranceType": "城镇职工医保"
+          },
+          {
+            "step": "办理入院（门诊入院，占床）",
+            "api": "POST /patient/inpatient/admit",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 218
+          },
+          {
+            "step": "医生开长期医嘱（护理/饮食/吸氧）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 2577
+          },
+          {
+            "step": "医生开长期医嘱（口服抗感染，第 4 天起）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 853
+          },
+          {
+            "step": "医生开长期医嘱（静脉抗感染）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 796
+          },
+          {
+            "step": "医生开临时医嘱（化验/检查）",
+            "api": "POST /patient/inpatient/order/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 2427
+          },
+          {
+            "step": "护士批量校对医嘱",
+            "api": "POST /patient/inpatient/order/verify",
+            "orderIds": 8,
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 6699,
+            "status": "OK"
+          },
+          {
+            "step": "Braden 压疮风险评估（11 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "Morse 跌倒风险评估（50 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "NRS 疼痛评估（2 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15,
+            "riskLevel": 1,
+            "riskLevelText": "低风险"
+          },
+          {
+            "step": "Caprini 静脉血栓风险评估（5 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17,
+            "riskLevel": 3,
+            "riskLevelText": "高风险"
+          },
+          {
+            "step": "管路滑脱风险评估（2 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16,
+            "riskLevel": 1,
+            "riskLevelText": "低风险"
+          },
+          {
+            "step": "Braden 复评（次日晨）（13 分）",
+            "api": "POST /patient/inpatient/nursing/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16,
+            "riskLevel": 2,
+            "riskLevelText": "中风险"
+          },
+          {
+            "step": "三测单 2026-11-25 09:40:00（38.2℃ 124/78）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 22
+          },
+          {
+            "step": "三测单 2026-11-26 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-26 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-11-26 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "护理记录单 2026-11-26 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-27 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15
+          },
+          {
+            "step": "三测单 2026-11-27 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-27 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 20
+          },
+          {
+            "step": "护理记录单 2026-11-27 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 20
+          },
+          {
+            "step": "三测单 2026-11-28 08:00:00（38.2℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 15
+          },
+          {
+            "step": "三测单 2026-11-28 14:00:00（37.9℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-11-28 20:00:00（37.6℃ 124/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "护理记录单 2026-11-28 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-11-29 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-29 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-29 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 20
+          },
+          {
+            "step": "护理记录单 2026-11-29 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "三测单 2026-11-30 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-30 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 16
+          },
+          {
+            "step": "三测单 2026-11-30 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-11-30 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-12-01 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "三测单 2026-12-01 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "三测单 2026-12-01 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-12-01 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "三测单 2026-12-02 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 21
+          },
+          {
+            "step": "三测单 2026-12-02 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 20
+          },
+          {
+            "step": "三测单 2026-12-02 20:00:00（37.0℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "护理记录单 2026-12-02 20:00:00（小夜班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 19
+          },
+          {
+            "step": "三测单 2026-12-03 08:00:00（37.1℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 23
+          },
+          {
+            "step": "三测单 2026-12-03 14:00:00（36.8℃ 118/76）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "护理记录单 2026-12-03 13:59:14（白班）",
+            "api": "POST /patient/inpatient/nursing/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 18
+          },
+          {
+            "step": "读取护士待执行队列",
+            "api": "GET /patient/inpatient/order/execPendingList",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 54,
+            "pendingCount": 8
+          },
+          {
+            "step": "护士执行医嘱并计费（8 条）",
+            "api": "POST /patient/inpatient/order/exec/complete",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 109,
+            "execCount": 8
+          },
+          {
+            "step": "核对住院日清单（账随执行长出来）",
+            "api": "GET /charge/inpatient/account/dailyBill",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 8,
+            "totalAmount": 606.0,
+            "itemCount": 8
+          },
+          {
+            "step": "停静脉抗感染医嘱（整组停）",
+            "api": "GET /patient/inpatient/order/listPage → POST /patient/inpatient/order/stop",
+            "orderRows": 8,
+            "ivGroups": 1,
+            "status": "OK",
+            "stopped": 1,
+            "detail": [
+              {
+                "orderId": 2128399916089753601,
+                "status": "OK",
+                "code": 200
+              }
+            ]
+          },
+          {
+            "step": "出院评估草稿（HIS 逐条判定标准项）",
+            "api": "POST /patient/inpatient/discharge/assessment/draft",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 13,
+            "diseaseCode": "SD-J18",
+            "suggestedConclusion": 3
+          },
+          {
+            "step": "经治医师签名（结论：符合出院标准）",
+            "api": "POST /patient/inpatient/discharge/assessment/save",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 14
+          },
+          {
+            "step": "住院结算（出院前结清）",
+            "api": "POST /charge/inpatient/account/settlement/settle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 349
+          },
+          {
+            "step": "医保预结算（2201）",
+            "api": "POST /charge/insurance/preSettle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 82
+          },
+          {
+            "step": "医保正式结算（2301）",
+            "api": "POST /charge/insurance/formalSettle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 141,
+            "splits": [
+              "260.1",
+              "138.36",
+              "207.54"
+            ]
+          },
+          {
+            "step": "收个人自付差额（现金 207.54）",
+            "api": "POST /charge/settlementBill/pay",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 49
+          },
+          {
+            "step": "医保清单结算（2-已结算）",
+            "api": "POST /charge/settlement/settle",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 17
+          },
+          {
+            "step": "出院报销报盘（2304）",
+            "api": "POST /charge/settlement/upload",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 120,
+            "settlementId": 2128399965515431937
+          },
+          {
+            "step": "办理出院（走 HIS 门闩校验）",
+            "api": "POST /patient/inpatient/discharge",
+            "status": "OK",
+            "code": 200,
+            "httpStatus": 200,
+            "costMs": 102,
+            "bedReleased": true
+          }
+        ],
+        "losDays": 8,
+        "icdCode": "J18.900",
+        "admissionDiagnosis": "社区获得性肺炎",
+        "admitTime": "2026-11-25 09:10:00",
+        "plannedDischargeTime": "2026-12-03 15:59:14",
+        "wardName": "心血管内科二病区",
+        "bedNo": "11",
+        "patientId": 2128399900612771842,
+        "patientNo": "PA2026120321058",
+        "admissionId": 2128399901606821889,
+        "success": true,
+        "discharged": true,
+        "stayedInHospital": false,
+        "assessment": {
+          "diseaseCode": "SD-J18",
+          "suggestedConclusion": 3,
+          "unmetRequired": [],
+          "assessmentId": "2128399963124678657",
+          "discharged": true
+        },
+        "assessmentCount": 6,
+        "nursingRecordCount": 32,
+        "execCount": 8,
+        "bill": {
+          "totalAmount": 606.0,
+          "itemCount": 8
+        },
+        "bedReleased": true,
+        "billingNote": "单次跑只执行当天计划，历史日账单要等日启动批（DailyBatch）补记",
+        "gaps": []
+      }
+    ]
+  }
+}

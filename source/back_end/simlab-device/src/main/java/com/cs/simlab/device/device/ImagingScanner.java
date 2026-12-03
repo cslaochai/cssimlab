@@ -94,15 +94,28 @@ public class ImagingScanner extends DeviceRuntime {
         enterPhase("WARMING");
     }
 
+    /**
+     * 状态/遥测只报设备自身：机房、累计例数、本机排队深度。
+     * 检查号、患者姓名、患者检查状态一律不进设备通道——那些走业务 MQ（MWL 下发、MPPS 回传、
+     * his/sim/exam/result 回写），由 HIS 消费后自己展示。
+     */
     @Override
     protected Map<String, Object> statusExtra() {
         Map<String, Object> m = new LinkedHashMap<>(super.statusExtra());
         m.put("room", room);
         m.put("studiesDone", studiesDone);
-        m.put("examRef", examRef);
-        m.put("currentAccession", current == null ? "" : current.accessionNumber());
         m.put("worklistSize", peekWorklistSize());
         return m;
+    }
+
+    /** 当前上机检查号：仅供本机逻辑与单元测试使用，不对外发布。 */
+    String currentAccession() {
+        return current == null ? "" : current.accessionNumber();
+    }
+
+    /** 本机检查引用：仅供本机逻辑与单元测试使用，不对外发布。 */
+    String localExamRef() {
+        return examRef;
     }
 
     private void enterPhase(String next) {
@@ -310,12 +323,8 @@ public class ImagingScanner extends DeviceRuntime {
         v.put("progressPct", (int) Math.round(progress));
         v.put("studiesDone", studiesDone);
         v.put("imagesDone", imagesDone);
-        v.put("examRef", examRef);
         v.put("room", room);
-        v.put("currentAccession", current == null ? "" : current.accessionNumber());
-        v.put("currentPatient", current == null ? "" : maskName(current.patientName()));
         v.put("worklistSize", peekWorklistSize());
-        v.put("manualStudy", manualStudy);
         switch (type) {
             case "ct" -> {
                 v.put("kvp", (int) Math.round(kvp));

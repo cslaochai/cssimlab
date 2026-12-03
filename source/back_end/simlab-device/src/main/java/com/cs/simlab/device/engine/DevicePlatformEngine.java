@@ -679,6 +679,16 @@ public class DevicePlatformEngine {
         return false;
     }
 
+    /** 演示用：把某台泵的余量压到指定值，不用等几个小时的输液过程就能验证换瓶闭环。 */
+    public boolean forceInfusionRemaining(String deviceId, double ml) {
+        DeviceRuntime d = find(deviceId);
+        if (d instanceof InfusionDevice pump) {
+            pump.setRemaining(ml);
+            return true;
+        }
+        return false;
+    }
+
     /**
      * 演示用：把任意"电池款"设备的电量压到指定值（0~100），等下一次上报触发换电提醒。
      * 泵是插电款，压电量前要先 unplug，否则电池本来就在涓流满电。

@@ -3,6 +3,7 @@ package com.cs.simlab.biz.journey;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.time.LocalDateTime;
@@ -26,6 +27,7 @@ public final class InpatientEdgeScenarios {
     private static final int BED_FREE = 1;
     private static final int ADMIT_IN_HOSPITAL = 1;
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
     private final JsonHttp http;
     private final RolePool pool;
@@ -48,6 +50,7 @@ public final class InpatientEdgeScenarios {
         out.add(guard("出院时间不能早于入院", "倒填出院时间必须被拒", this::dischargeTimeBackwards));
         out.add(guard("跨病区换床被拒", "换床只能在本病区内，跨科要走转科", this::transferCrossWardRejects));
         out.add(guard("出院后床位放回池子", "出院结算完成后床位回到空闲，下一位患者能直接入住", this::bedReleasedAfterDischarge));
+        out.add(guard("未签评估不放行", "结算完成但没有已签的出院评估单，出院必须被拒", this::dischargeWithoutAssessment));
         return out;
     }
 
@@ -232,6 +235,38 @@ public final class InpatientEdgeScenarios {
         return null;
     }
 
+    /** 结算做完、评估单没签，出院必须被拒；被拒之后床位也不能被提前释放。 */
+    private String dischargeWithoutAssessment() {
+        RoleSession doctor = doc();
+        if (doctor == null) {
+            return "FAIL:缺医生岗位账号";
+        }
+        Placement p = place(doctor);
+        if (p == null) {
+            return "SKIP:" + (lastReason.isEmpty() ? "找不到空床或可入院患者" : lastReason);
+        }
+        try {
+            String settleErr = settle(p);
+            if (settleErr != null) {
+                return "FAIL:" + settleErr;
+            }
+            CallResult r = http.post("/patient/inpatient/discharge", doctor.token(),
+                    dischargeBody(p, LocalDateTime.now()).toString());
+            if (r.bizCode() == 200) {
+                return "FAIL:没签出院评估单就出院成功了（判定被绕过）";
+            }
+            if (!contains(r.message(), "评估")) {
+                return "FAIL:拒单原因不是缺评估：" + r.message();
+            }
+            if (isBedFree(doctor, p.wardId, p.bedId)) {
+                return "FAIL:出院被拒但床位被提前释放";
+            }
+        } finally {
+            settleAndDischarge(p);
+        }
+        return null;
+    }
+
     // ── 脚手架 ─────────────────────────────────────────────
 
     private static final class Placement {
@@ -345,7 +380,7 @@ public final class InpatientEdgeScenarios {
             candidate.wardId = wardId;
             candidate.bedId = freeBed.path("bedId").asLong();
             candidate.deptId = deptId;
-            candidate.admitTime = LocalDateTime.now().minusMinutes(1);
+            candidate.admitTime = LocalDateTime.now().minusDays(3).withHour(6).withMinute(0).withSecond(0).withNano(0);
             admitted = admit(doctor, patientId, candidate);
             if (admitted.bizCode() == 200) {
                 break;
@@ -388,10 +423,8 @@ public final class InpatientEdgeScenarios {
     /** 已在院的患者不能重复办理入院，取候选时先排除，省得每次靠接口报错兜。 */
     private Set<Long> inHospitalPatients(RoleSession doctor) {
         Set<Long> ids = new HashSet<>();
-        ObjectNode q = http.mapper().createObjectNode();
-        q.put("pageNum", 1);
-        q.put("pageSize", 200);
-        CallResult r = http.post("/patient/inpatient/listPage", doctor.token(), q.toString());
+        // listPage 只有 GET（InpatientController 是 @GetMapping），用 POST 会 405 且静默返回空集
+        CallResult r = http.get("/patient/inpatient/listPage?pageNum=1&pageSize=200", doctor.token());
         if (r.bizCode() != 200) {
             return ids;
         }
@@ -443,6 +476,7 @@ public final class InpatientEdgeScenarios {
         body.put("admitTime", p.admitTime.format(TS));
         body.put("admitWay", 1);
         body.put("admitDiagnosisName", "社区获得性肺炎");
+        body.put("admitDiagnosisCode", "J18.900");
         body.put("diagnosis", "社区获得性肺炎");
         return http.post("/patient/inpatient/admit", doctor.token(), body.toString());
     }
@@ -487,10 +521,70 @@ public final class InpatientEdgeScenarios {
         if (doctor == null) {
             return;
         }
+        // 出院现在要过评估门闩：先把「出院前 3 天体温 + 已签评估单」补齐，再结算、再出院
+        seedAssessment(doctor, p);
         settle(p);
         http.post("/patient/inpatient/discharge", doctor.token(),
                 dischargeBody(p, LocalDateTime.now()).toString());
         p.disposed = true;
+    }
+
+    /**
+     * 边角用例的出院前证据。HIS 的出院闸门要求有已签评估单，评估里的体温项要连续 3 天正常，
+     * 所以边角患者统一按「3 天前入院」造，出院前 3 个自然日各补一条 36.8℃ 的三测记录。
+     * 系统取不到数的人工项（疗程、影像等）按医生临床确认处理，这是仿真在扮演医生，不是 HIS 在判。
+     */
+    private void seedAssessment(RoleSession doctor, Placement p) {
+        RoleSession nurse = pool.one("nurse");
+        if (nurse != null) {
+            for (int i = 3; i >= 1; i--) {
+                LocalDateTime at = LocalDateTime.now().minusDays(i)
+                        .withHour(8).withMinute(0).withSecond(0).withNano(0);
+                ObjectNode body = http.mapper().createObjectNode();
+                body.put("admissionId", p.admissionId);
+                body.put("nursingType", 1);
+                body.put("measureTime", at.format(ISO));
+                body.put("shift", 1);
+                body.put("temperature", 36.8);
+                body.put("pulse", 78);
+                body.put("respiration", 18);
+                body.put("systolicPressure", 118);
+                body.put("diastolicPressure", 76);
+                body.put("spo2", 98);
+                body.put("remark", "边角用例：出院前体温");
+                http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
+            }
+        }
+        CallResult draft = http.post("/patient/inpatient/discharge/assessment/draft?admissionId=" + p.admissionId,
+                doctor.token(), "{}");
+        if (draft.bizCode() != 200) {
+            lastReason = "评估草稿取不到：" + draft.message();
+            return;
+        }
+        ArrayNode items = http.mapper().createArrayNode();
+        boolean allMet = true;
+        for (JsonNode it : draft.data().path("items")) {
+            ObjectNode copy = it.deepCopy();
+            if (!copy.has("met") || copy.path("met").isNull()) {
+                copy.put("met", true);
+                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+            }
+            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                allMet = false;
+            }
+            items.add(copy);
+        }
+        if (!allMet) {
+            lastReason = "评估必需项未达标";
+            return;
+        }
+        ObjectNode save = http.mapper().createObjectNode();
+        save.put("admissionId", p.admissionId);
+        save.put("conclusion", 1);
+        save.put("conclusionNote", "边角用例：符合出院标准");
+        save.put("itemsJson", items.toString());
+        save.put("signature", "SIM-EDGE-" + doctor.realName());
+        http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
     }
 
     private boolean isBedFree(RoleSession doctor, long wardId, long bedId) {

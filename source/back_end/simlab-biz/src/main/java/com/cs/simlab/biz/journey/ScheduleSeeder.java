@@ -30,6 +30,36 @@ public final class ScheduleSeeder {
     private final JsonHttp http;
     /** 启动时从 HIS 花名册解析出的矩阵；为空时退回 yml 配置。 */
     private List<BizSimProperties.Journey.Dept> rosterDepts;
+    /**
+     * 按科室取本科室排班员；未注入时退回调用方传进来的单一排班员。
+     *
+     * <p>为什么必须按科室取：科室排班员是 data_scope=3，心内科的排班员给别的科室建班会被
+     * HIS 判「科室不在当前岗位的数据范围内」。一名全院账号顶 42 个科，只会得到 41 条 500。
+     */
+    private java.util.function.LongFunction<RoleSession> deptScheduler;
+
+    public void setDeptScheduler(java.util.function.LongFunction<RoleSession> deptScheduler) {
+        this.deptScheduler = deptScheduler;
+    }
+
+    private RoleSession schedulerFor(long deptId, RoleSession fallback) {
+        if (deptScheduler != null) {
+            RoleSession s = deptScheduler.apply(deptId);
+            if (s != null) {
+                return s;
+            }
+        }
+        return fallback;
+    }
+
+    /**
+     * 有全院排班权限的岗位（医务调配员 10045，data_scope=1）。
+     *
+     * <p>科室排班员（10038）是 data_scope=3，排班页的「新增/提交」都带科室范围校验；
+     * 拿他去给别的科室补班，HIS 直接回「无权新增该科室的排班」，全天的门诊就只剩他那一个科室
+     * 能开诊——挂号页、预约分布全挤在一个科，看着就像造数只跑了一个诊室。
+     */
+    private volatile RoleSession hospitalScheduler;
 
     public ScheduleSeeder(BizSimProperties props, JsonHttp http) {
         this.props = props;
@@ -38,6 +68,44 @@ public final class ScheduleSeeder {
 
     public void setRosterDepts(List<BizSimProperties.Journey.Dept> rosterDepts) {
         this.rosterDepts = rosterDepts;
+    }
+
+    public void setHospitalScheduler(RoleSession session) {
+        this.hospitalScheduler = session;
+    }
+
+    /**
+     * 写排班的候选人：先本科室排班员，再全院排班岗位，最后调用方给的兜底账号。
+     *
+     * <p>顺序反了就会像之前那样：全院那一个排班员给别的科建班，41 个科全被 HIS 判越权。
+     */
+    private List<RoleSession> writers(long deptId, RoleSession fallback) {
+        List<RoleSession> out = new ArrayList<>(3);
+        java.util.Set<String> tokens = new java.util.HashSet<>();
+        RoleSession dept = deptScheduler == null ? null : deptScheduler.apply(deptId);
+        if (dept != null && dept.token() != null && !dept.token().isBlank() && tokens.add(dept.token())) {
+            out.add(dept);
+        }
+        RoleSession wide = hospitalScheduler;
+        if (wide != null && wide.token() != null && !wide.token().isBlank() && tokens.add(wide.token())) {
+            out.add(wide);
+        }
+        if (fallback != null && fallback.token() != null && !fallback.token().isBlank() && tokens.add(fallback.token())) {
+            out.add(fallback);
+        }
+        return out;
+    }
+
+    /** 同一个写请求按候选人依次试：HIS 按登录岗位判数据范围，换个人可能就过了。 */
+    private CallResult postAsWriters(List<RoleSession> writers, String path, String body) {
+        CallResult last = null;
+        for (RoleSession w : writers) {
+            last = http.post(path, w.token(), body);
+            if (last.bizCode() == 200) {
+                return last;
+            }
+        }
+        return last;
     }
 
     /** 一个出诊单元：科室 + 医生 + 诊室 + 号源数（配置里的 depts[].clinics[] 摊平后的视图）。 */
@@ -93,7 +161,7 @@ public final class ScheduleSeeder {
             body.put("scheduleId", id);
             body.put("addNum", num);
             body.put("reason", "仿真补号");
-            CallResult r = http.post("/schedule/addSource", scheduler.token(), body.toString());
+            CallResult r = postAsWriters(writers(p.deptId(), scheduler), "/schedule/addSource", body.toString());
             if (r.bizCode() == 200) {
                 added += num;
             } else {
@@ -144,7 +212,7 @@ public final class ScheduleSeeder {
     private boolean seedOne(RoleSession scheduler, RoleSession outpatient, RoleSession reader, LocalDate date, Plan p) {
         long existing = findScheduleId(reader, p.deptId(), date, p.doctorId());
         if (existing > 0) {
-            submitAndPublish(scheduler, outpatient, existing);
+            submitAndPublish(p.deptId(), scheduler, outpatient, existing);
             return true;
         }
         BizSimProperties.Journey cfg = props.getJourney();
@@ -172,7 +240,7 @@ public final class ScheduleSeeder {
         body.put("roomName", p.roomName());
         body.put("status", 1);
 
-        CallResult created = http.post("/schedule/scheduleUpsert", scheduler.token(), body.toString());
+        CallResult created = postAsWriters(writers(p.deptId(), scheduler), "/schedule/scheduleUpsert", body.toString());
         if (created.bizCode() != 200) {
             log.warn("补排班失败 {}/{}：{} {}", p.deptName(), p.doctorName(), created.bizCode(), created.message());
             return false;
@@ -182,13 +250,13 @@ public final class ScheduleSeeder {
             log.warn("补排班成功但没查到排班 ID：{}/{}", p.deptName(), p.doctorName());
             return false;
         }
-        submitAndPublish(scheduler, outpatient, id);
+        submitAndPublish(p.deptId(), scheduler, outpatient, id);
         log.info("已补当天排班：{}（{}，{} 个号）", p.doctorName(), p.roomName(), p.totalSource());
         return true;
     }
 
-    private void submitAndPublish(RoleSession scheduler, RoleSession outpatient, long scheduleId) {
-        CallResult submit = http.post("/schedule/submit?scheduleId=" + scheduleId, scheduler.token(), "{}");
+    private void submitAndPublish(long deptId, RoleSession scheduler, RoleSession outpatient, long scheduleId) {
+        CallResult submit = postAsWriters(writers(deptId, scheduler), "/schedule/submit?scheduleId=" + scheduleId, "{}");
         if (submit.bizCode() != 200) {
             // 已经是待审核/已发布时提交会拒，这不是错误
             log.debug("提交排班 {}：{} {}", scheduleId, submit.bizCode(), submit.message());
@@ -200,7 +268,40 @@ public final class ScheduleSeeder {
         }
     }
 
+    /**
+     * 查当天同科室同医生的排班主键。
+     *
+     * <p>/schedule/list 的权限和写不是一套：前台导诊、门诊办都会 403「没有权限访问」，
+     * 系统管理员能查全院，本科室排班员只查得动自己科。所以按「传入读取人 → 全院排班岗 →
+     * 本科室排班员」依次试，别因为一个 403 就以为当天没班、把班重复开一遍。
+     */
     private long findScheduleId(RoleSession reader, long deptId, LocalDate date, long doctorId) {
+        List<RoleSession> candidates = new ArrayList<>(3);
+        if (reader != null) {
+            candidates.add(reader);
+        }
+        if (hospitalScheduler != null) {
+            candidates.add(hospitalScheduler);
+        }
+        RoleSession own = deptScheduler == null ? null : deptScheduler.apply(deptId);
+        if (own != null) {
+            candidates.add(own);
+        }
+        for (RoleSession cand : candidates) {
+            if (cand == null || cand.token() == null || cand.token().isBlank()) {
+                continue;
+            }
+            long id = findScheduleIdAs(cand, deptId, date, doctorId);
+            if (id >= 0) {
+                return id;
+            }
+        }
+        log.warn("查当天排班失败（候选账号均无权限）：科室 {} 医生 {}", deptId, doctorId);
+        return -1;
+    }
+
+    /** 单次查询：200 时返回找到的排班 ID（0 = 当天没有班），非 200 返回 -1。 */
+    private long findScheduleIdAs(RoleSession reader, long deptId, LocalDate date, long doctorId) {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("deptId", deptId);
         q.put("startDate", date.toString());
@@ -210,10 +311,10 @@ public final class ScheduleSeeder {
         }
         CallResult r = http.post("/schedule/list", reader.token(), q.toString());
         if (r.bizCode() != 200) {
-            log.warn("查当天排班失败：{} {}", r.bizCode(), r.message());
+            log.debug("查排班 {} 失败：{} {}", reader.realName(), r.bizCode(), r.message());
             return -1;
         }
-        long maxId = -1;
+        long maxId = 0;
         for (JsonNode n : r.data()) {
             long id = n.path("id").asLong();
             long doc = n.path("doctorId").asLong();

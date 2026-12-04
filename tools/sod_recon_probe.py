@@ -82,7 +82,10 @@ payload = ('{"ts":"%s","deviceId":"DR-01","deviceType":"dr","event":"STUDY_RECON
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"sod-probe-{os.getpid()}")
 client.connect(BROKER, 1883, 15)
-client.publish("his/iot/dr/DR-01/event", payload, qos=1).wait_for_publish()
+client.loop_start()
+info = client.publish("his/iot/dr/DR-01/event", payload, qos=1)
+info.wait_for_publish(timeout=10)
+client.loop_stop()
 client.disconnect()
 print("已补发 STUDY_RECON，reconAt =", recon_at)
 

@@ -89,6 +89,9 @@ public class BizSimProperties {
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
+    /** 手术室：当天铺台 + 按计划时段把台次推进到术中、完成，公告屏才有东西可动。 */
+    private Operation operation = new Operation();
+
     public NurseRoster getNurseRoster() {
         return nurseRoster;
     }
@@ -103,6 +106,14 @@ public class BizSimProperties {
 
     public void setInpatientWard(InpatientWard inpatientWard) {
         this.inpatientWard = inpatientWard;
+    }
+
+    public Operation getOperation() {
+        return operation;
+    }
+
+    public void setOperation(Operation operation) {
+        this.operation = operation;
     }
 
     public Insurance getInsurance() {
@@ -1397,5 +1408,61 @@ public class BizSimProperties {
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
         public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
+    }
+
+    /**
+     * 手术室仿真：每天铺几台、排在哪些间和时段、谁主刀、多久巡检一次。
+     *
+     * <p>rooms / slots 用逗号串而不是 YAML 列表：这两项在演示里经常临时改，
+     * 一行写完不用缩进对齐，也免得中文逗号写错解析失败。
+     */
+    public static class Operation {
+        /** 总开关：关掉不铺台、不推进。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（秒）：开台/收台的时间误差就在这个量级。 */
+        private int tickSeconds = 30;
+        /** 每天排几台（取在院患者，铺满即止）。 */
+        private int casesPerDay = 6;
+        /** 主刀医师员工ID（要有手术技术授权，级别不低于术式级别）。 */
+        private long surgeonId = 9302L;
+        /** 麻醉医师账号：申请/排台/核对/开台/完成这一串动作只用她这一个岗位。 */
+        private String doctorUsername = "yuanfengzhi";
+        /** 手术间，逗号分隔；台次按 序号 % 间数 轮着排。 */
+        private String rooms = "1号手术间,2号手术间,3号手术间";
+        /** 计划时段，逗号分隔，格式 HH:mm-HH:mm；第 i 台用第 i 个时段。 */
+        private String slots = "08:30-10:30,09:00-11:00,09:30-11:30,13:30-15:30,14:00-16:00,14:30-16:30";
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickSeconds() { return tickSeconds; }
+        public void setTickSeconds(int tickSeconds) { this.tickSeconds = tickSeconds; }
+        public int getCasesPerDay() { return casesPerDay; }
+        public void setCasesPerDay(int casesPerDay) { this.casesPerDay = casesPerDay; }
+        public long getSurgeonId() { return surgeonId; }
+        public void setSurgeonId(long surgeonId) { this.surgeonId = surgeonId; }
+        public String getDoctorUsername() { return doctorUsername; }
+        public void setDoctorUsername(String doctorUsername) { this.doctorUsername = doctorUsername; }
+        public String getRooms() { return rooms; }
+        public void setRooms(String rooms) { this.rooms = rooms; }
+        public String getSlots() { return slots; }
+        public void setSlots(String slots) { this.slots = slots; }
+
+        /** 手术间清单（去空、去重）。 */
+        public java.util.List<String> roomList() {
+            return java.util.Arrays.stream(rooms.split(","))
+                    .map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
+        }
+
+        /** 时段清单；格式不对的项直接丢掉，宁可少排一台也不排一个没有时段的手术。 */
+        public java.util.List<String> slotList() {
+            return java.util.Arrays.stream(slots.split(","))
+                    .map(String::trim)
+                    .filter(s -> s.matches("\\d{1,2}:\\d{2}-\\d{1,2}:\\d{2}"))
+                    .toList();
+        }
     }
 }

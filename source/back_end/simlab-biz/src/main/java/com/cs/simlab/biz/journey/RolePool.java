@@ -49,6 +49,9 @@ public final class RolePool {
             Map.entry("asset", "10049"),
             Map.entry("inspection", "10023"),
             Map.entry("scheduler", "10038"),
+            // 麻醉医师：ipd:surgery:add/edit/delete 与 ipd:anesthesia:* 都在这个岗位，手术室链路靠它
+            Map.entry("anesthesia", "10041"),
+            Map.entry("surgerynurse", "10042"),
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
             Map.entry("outpatient", "10035"),

@@ -132,7 +132,9 @@ public class ImagingStudyBridge {
     private void onEvent(String topic, String payload) {
         try {
             JsonNode node = json.readTree(payload);
-            if (!"STUDY_COMPLETE".equals(node.path("event").asText(""))) {
+            String event = node.path("event").asText("");
+            // 扫描完成（STUDY_RECON）只用来补链路时点；报告计时看 STUDY_COMPLETE
+            if (!"STUDY_COMPLETE".equals(event) && !"STUDY_RECON".equals(event)) {
                 return;
             }
             String type = node.path("deviceType").asText("");
@@ -146,7 +148,11 @@ public class ImagingStudyBridge {
                 return;
             }
             received.increment();
-            simService.onStudyComplete(data);
+            if ("STUDY_RECON".equals(event)) {
+                simService.onStudyRecon(data);
+            } else {
+                simService.onStudyComplete(data);
+            }
         } catch (Exception e) {
             log.warn("[STUDY] 事件处理失败 {}：{}", topic, e.getMessage());
         }

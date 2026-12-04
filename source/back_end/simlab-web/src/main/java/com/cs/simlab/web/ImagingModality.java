@@ -48,8 +48,16 @@ public final class ImagingModality {
         if (text.contains("CT")) {
             return "ct";
         }
+        // DR 的编码前缀与项目名都不带「DR」二字：XR001 / CR002 是放射摄片编码，
+        // 「正位片 / 侧位片 / 平片 / 钼靶」是摄片项目名，只认字面 DR 会把九成放射单漏掉
+        if (code.startsWith("XR") || code.startsWith("CR") || code.startsWith("DR")) {
+            return "dr";
+        }
         if (text.contains("DR") || text.contains("摄片") || text.contains("X线")
-                || text.contains("X光") || text.contains("平片")) {
+                || text.contains("X光") || text.contains("平片")
+                || text.contains("正位片") || text.contains("侧位片")
+                || text.contains("斜位片") || text.contains("轴位片")
+                || text.contains("钼靶") || text.contains("透视")) {
             return "dr";
         }
         if (text.contains("超声") || text.contains("彩超") || text.contains("B超")

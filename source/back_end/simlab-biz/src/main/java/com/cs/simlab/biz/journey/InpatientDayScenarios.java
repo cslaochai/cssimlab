@@ -172,7 +172,7 @@ public final class InpatientDayScenarios {
             steps.add(skip);
         }
 
-        // ── 4. 护理评估：入院 8 小时内完成，Braden 高危次日晨复评 ──
+        // ── 4. 护理评估：入科当班一张入院评估单一次填完，Braden 高危次日晨复评 ──
         int assessCount = saveAssessments(nurse, admissionId, admitAt, steps);
 
         // ── 5. 三测单 + 护理记录单：白班 / 小夜 / 大夜 ──
@@ -881,16 +881,18 @@ public final class InpatientDayScenarios {
     private int saveAssessments(RoleSession nurse, long admissionId, LocalDateTime admitAt,
                                 List<Map<String, Object>> steps) {
         int ok = 0;
+        // 一张入院评估单填完一次性提交：五类量表同一动作时刻（入院 +30 分），只有秒级先后
+        LocalDateTime formAt = admitAt.plusMinutes(30);
         ok += assess(nurse, admissionId, 1, "Braden 压疮风险评估",
-                admitAt.plusMinutes(30), bradenItems(2, 2, 1, 2, 2, 2), steps);
+                formAt.minusSeconds(40), bradenItems(2, 2, 1, 2, 2, 2), steps);
         ok += assess(nurse, admissionId, 2, "Morse 跌倒风险评估",
-                admitAt.plusMinutes(35), morseItems(25, 0, 15, 10, 0, 0), steps);
+                formAt.minusSeconds(30), morseItems(25, 0, 15, 10, 0, 0), steps);
         ok += assess(nurse, admissionId, 3, "NRS 疼痛评估",
-                admitAt.plusMinutes(40), nrsItems(2), steps);
+                formAt.minusSeconds(20), nrsItems(2), steps);
         ok += assess(nurse, admissionId, 4, "Caprini 静脉血栓风险评估",
-                admitAt.plusMinutes(45), capriniItems(1, 1, 1, 1, 1), steps);
+                formAt.minusSeconds(10), capriniItems(1, 1, 1, 1, 1), steps);
         ok += assess(nurse, admissionId, 5, "管路滑脱风险评估",
-                admitAt.plusMinutes(50), tubeItems(2), steps);
+                formAt, tubeItems(2), steps);
         // Braden 高危每日复评：次晨班次交接时再评一次，风险等级要能看到变化
         ok += assess(nurse, admissionId, 1, "Braden 复评（次日晨）",
                 notFuture(admitAt.plusHours(24).plusMinutes(30)), bradenItems(2, 3, 2, 2, 2, 2), steps);

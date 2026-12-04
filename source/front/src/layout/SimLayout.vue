@@ -82,7 +82,10 @@ const navGroups = [
   },
   {
     title: '影像设备',
-    items: [{ path: '/imaging', label: 'CT / MRI / DR / 超声', icon: 'Picture' }],
+    items: [
+      { path: '/imaging', label: 'CT / MRI / DR / 超声', icon: 'Picture' },
+      { path: '/imaging-journey', label: '影像链路八时点', icon: 'Connection' },
+    ],
   },
   {
     title: '设备仿真',

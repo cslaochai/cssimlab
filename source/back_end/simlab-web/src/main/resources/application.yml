@@ -272,7 +272,7 @@ cs-sim:
   # 条件成熟才结算出院。每轮回读 HIS 住院列表对账（在院为准），再按阶段推下一步；编排上下文
   # 落 hn_simlab 留痕库，业务事实以 HIS 为准，仿真不直连 HIS 库。
   inpatient-ward:
-    enabled: false                # 默认关：先确认门诊/岗位就绪再开；打开后按轮次自动收人推进
+    enabled: true                 # 打开后按轮次自动收人推进（在院上限 3、每轮新收 1，慢慢消化）
     watch-minutes: 5              # 状态机巡检间隔（分钟）
     max-in-ward: 3                # 同时在院仿真患者上限，床位/医护是硬约束，超了本轮不收
     new-admit-per-round: 1        # 每轮最多新收几位，积压慢慢消化

@@ -344,16 +344,17 @@ public final class InpatientWardActor {
         if (nurse == null) {
             return StageResult.fail(STAGE_ASSESSED, "找不到护士岗位", null);
         }
-        LocalDateTime admitAt = ctx.admitAt();
+        // 真床旁是一张入院评估单填完一次性提交：五类量表同一动作时刻，只有秒级先后
+        LocalDateTime formAt = admissionAssessAt(ctx);
         int ok = 0;
-        ok += assess(nurse, ctx, 1, "Braden 压疮风险评估", admitAt.plusMinutes(30),
+        ok += assess(nurse, ctx, 1, "Braden 压疮风险评估", formAt.minusSeconds(40),
                 bradenItems(2, 2, 1, 2, 2, 2));
-        ok += assess(nurse, ctx, 2, "Morse 跌倒风险评估", admitAt.plusMinutes(35),
+        ok += assess(nurse, ctx, 2, "Morse 跌倒风险评估", formAt.minusSeconds(30),
                 morseItems(25, 0, 15, 10, 0, 0));
-        ok += assess(nurse, ctx, 3, "NRS 疼痛评估", admitAt.plusMinutes(40), nrsItems(4));
-        ok += assess(nurse, ctx, 4, "Caprini 静脉血栓风险评估", admitAt.plusMinutes(45),
+        ok += assess(nurse, ctx, 3, "NRS 疼痛评估", formAt.minusSeconds(20), nrsItems(4));
+        ok += assess(nurse, ctx, 4, "Caprini 静脉血栓风险评估", formAt.minusSeconds(10),
                 capriniItems(1, 1, 1, 1, 1));
-        ok += assess(nurse, ctx, 5, "管路滑脱风险评估", admitAt.plusMinutes(50), tubeItems(2));
+        ok += assess(nurse, ctx, 5, "管路滑脱风险评估", formAt, tubeItems(2));
         ctx.assessCount = ok;
         if (ok <= 0) {
             return StageResult.fail(STAGE_ASSESSED, "护理评估全部失败", null);
@@ -565,6 +566,22 @@ public final class InpatientWardActor {
     }
 
     // ── 量表与项目 ──────────────────────────────────────────
+
+    /**
+     * 入院评估的动作时刻：入科接诊当班（计划入院后 20 分钟），但绝不写未来时间。
+     *
+     * <p>状态机是压缩推进（相邻阶段 2 分钟），真实调接口发生在入院后几分钟，
+     * 时间戳跟动作走：计划时刻还没到就取当前时刻，别在库里躺一张「未来的评估单」。
+     */
+    private LocalDateTime admissionAssessAt(WardContext ctx) {
+        LocalDateTime admitAt = ctx.admitAt();
+        LocalDateTime planned = admitAt.plusMinutes(20);
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        LocalDateTime at = planned.isAfter(now) ? now : planned;
+        // 后面还要按秒倒推开出前四张，起点不能早于入院本身（链路极快时兜住）
+        LocalDateTime earliest = admitAt.plusSeconds(40);
+        return at.isBefore(earliest) ? earliest : at;
+    }
 
     private int assess(RoleSession nurse, WardContext ctx, int type, String label,
                        LocalDateTime at, ArrayNode items) {

@@ -70,6 +70,18 @@ public class ImagingScanner extends DeviceRuntime {
     private double depthMm;
     private double frameRate;
 
+    // CT 球管与剂量质控：CTDIvol / DLP 是剂量质控的通用口径，没有这两个数就没法做质控台账
+    private double tubeHours;
+    private double tubeTempC;
+    private double ctdiVol;
+    private double dlp;
+    // MRI 低温系统：液氦液位决定能不能开机，冷头小时决定保养窗口
+    private double heliumLevel;
+    private double coldheadHours;
+
+    /** 扫描完成（进入重建）的时刻，作为链路页"扫描"时点。 */
+    private String studyReconAt = "";
+
     private static final String[] MRI_SEQUENCES = {"T1WI", "T2WI", "DWI", "FLAIR", "T1WI增强"};
     private static final String[] US_PROBES = {"凸阵探头", "线阵探头", "腔内探头"};
 
@@ -90,6 +102,11 @@ public class ImagingScanner extends DeviceRuntime {
         this.gradientTemp = 18 + gaussian() * 0.5;
         this.depthMm = 120 + gaussian() * 10;
         this.frameRate = 30 + gaussian() * 3;
+        // 球管寿命与低温系统是装机时就有的存量，不是从零开始
+        this.tubeHours = 1800 + rnd.nextInt(900);
+        this.tubeTempC = 32.5 + gaussian() * 0.6;
+        this.heliumLevel = 97.5 + gaussian() * 0.4;
+        this.coldheadHours = 6000 + rnd.nextInt(3000);
         // 开局先预热，避免一上来全是待机
         enterPhase("WARMING");
     }
@@ -228,6 +245,7 @@ public class ImagingScanner extends DeviceRuntime {
             manualStudy = true;
         }
         studyStartedAt = now();
+        studyReconAt = "";
         progress = 0;
         sliceCount = 0;
         views = 0;
@@ -272,7 +290,8 @@ public class ImagingScanner extends DeviceRuntime {
                 progress = Math.min(100, progress + 100.0 / scanTicks);
                 driftTypeMetrics();
                 if (progress >= 100) {
-                    publishEvent("STUDY_RECON", examRef + " 扫描完成，进入图像重建", 1);
+                    studyReconAt = now();
+                    publishEvent("STUDY_RECON", examRef + " 扫描完成，进入图像重建", 1, reconData());
                     enterPhase("PROCESSING");
                 }
             }
@@ -300,7 +319,29 @@ public class ImagingScanner extends DeviceRuntime {
             publishEvent("TUBE_HOT", "球管温度偏高，暂停扫描散热", 2);
         }
 
+        driftMachineMetrics();
         publishTelemetry(metricsForType(), null, null);
+    }
+
+    /**
+     * 球管与低温系统随运行缓慢漂移：这两类指标在真实设备上是"慢变量"，
+     * 每 tick 变一点点，观察台看趋势，不看瞬时值。
+     */
+    private void driftMachineMetrics() {
+        double hoursPerTick = intervalMs / 3_600_000.0;
+        if ("ct".equals(type)) {
+            if ("SCANNING".equals(phase)) {
+                tubeTempC = Math.min(60, tubeTempC + 0.7 + gaussian() * 0.2);
+                tubeHours += hoursPerTick;
+            } else {
+                // 停机散热：向待机温度回落，越热回得越快
+                tubeTempC += 0.08 * (33 - tubeTempC) + gaussian() * 0.1;
+            }
+        } else if ("mri".equals(type)) {
+            coldheadHours += hoursPerTick;
+            // 液氦正常泄漏极慢（每天零点几个百分点），仿真按 tick 折算
+            heliumLevel = Math.max(60, heliumLevel - 0.0008);
+        }
     }
 
     private void driftTypeMetrics() {
@@ -308,6 +349,9 @@ public class ImagingScanner extends DeviceRuntime {
             kvp += 0.1 * (120 - kvp) + gaussian() * 1.5;
             ma += 0.1 * (200 - ma) + gaussian() * 5;
             mas = kvp * ma / 1000.0;
+            // 剂量质控口径：CTDIvol 按 mAs 折算，DLP = CTDIvol × 扫描长度（层厚 5mm 折算成 cm）
+            ctdiVol = mas * 0.35;
+            dlp = ctdiVol * Math.max(1, sliceCount) * 0.6;
         } else if ("mri".equals(type)) {
             gradientTemp += 0.1 * (18 - gradientTemp) + gaussian() * 0.2;
         } else if ("dr".equals(type)) {
@@ -318,7 +362,7 @@ public class ImagingScanner extends DeviceRuntime {
         }
     }
 
-    private Map<String, Object> metricsForType() {
+    Map<String, Object> metricsForType() {
         Map<String, Object> v = new LinkedHashMap<>();
         v.put("progressPct", (int) Math.round(progress));
         v.put("studiesDone", studiesDone);
@@ -331,12 +375,18 @@ public class ImagingScanner extends DeviceRuntime {
                 v.put("ma", (int) Math.round(ma));
                 v.put("doseMas", round1(mas));
                 v.put("sliceCount", sliceCount);
+                v.put("tubeTempC", round1(tubeTempC));
+                v.put("tubeHours", round1(tubeHours));
+                v.put("ctdiVol", round1(ctdiVol));
+                v.put("dlp", round1(dlp));
             }
             case "mri" -> {
                 v.put("sequence", sequence);
                 v.put("channels", channels);
                 v.put("sliceCount", sliceCount);
                 v.put("gradientTempC", round1(gradientTemp));
+                v.put("heliumLevel", round1(heliumLevel));
+                v.put("coldheadHours", round1(coldheadHours));
             }
             case "dr" -> {
                 v.put("kvp", (int) Math.round(kvp));
@@ -369,11 +419,16 @@ public class ImagingScanner extends DeviceRuntime {
         data.put("startedAt", studyStartedAt);
         if (complete) {
             data.put("endedAt", now());
+            data.put("reconAt", studyReconAt);
             data.put("studyUid", studyUid());
             data.put("series", seriesList());
             data.put("imageCount", imageCount());
             if ("ct".equals(type)) {
                 data.put("doseMas", round1(mas));
+                // 剂量质控三件套随检查完成一起报，PACS 侧做剂量台账要用
+                data.put("ctdiVol", round1(ctdiVol));
+                data.put("dlp", round1(dlp));
+                data.put("tubeTempC", round1(tubeTempC));
             }
         }
         if (current != null) {
@@ -381,6 +436,20 @@ public class ImagingScanner extends DeviceRuntime {
             data.put("patientName", maskName(current.patientName()));
             data.put("bodyPart", current.bodyPart());
         }
+        return data;
+    }
+
+    /**
+     * 扫描完成事件体：带上检查号与扫描结束时刻。
+     * 链路页的"扫描"时点取这个值，"重建"时点取后面的 STUDY_COMPLETE。
+     */
+    private Map<String, Object> reconData() {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("accessionNumber", manualStudy ? "" : examRef);
+        data.put("manual", manualStudy);
+        data.put("deviceId", id);
+        data.put("modality", type.toUpperCase());
+        data.put("reconAt", studyReconAt);
         return data;
     }
 

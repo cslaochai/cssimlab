@@ -35,6 +35,7 @@ public class SimController {
     private final RobotDispatchDemandService robotDispatch;
     private final InspectionSimService inspectionSim;
     private final MwlDispatcher mwlDispatcher;
+    private final ImagingSodService imagingSod;
     private final InpatientWardService wardService;
     private final BagNurseService bagNurse;
     private final BizSimProperties props;
@@ -43,6 +44,7 @@ public class SimController {
     public SimController(BizSimulationEngine engine, JourneyService journey,
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
                          InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
+                         ImagingSodService imagingSod,
                          InpatientWardService wardService, BagNurseService bagNurse,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
@@ -51,6 +53,7 @@ public class SimController {
         this.robotDispatch = robotDispatch;
         this.inspectionSim = inspectionSim;
         this.mwlDispatcher = mwlDispatcher;
+        this.imagingSod = imagingSod;
         this.wardService = wardService;
         this.bagNurse = bagNurse;
         this.props = props;
@@ -663,6 +666,22 @@ public class SimController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("code", 200);
         out.put("data", mwlDispatcher.stats());
+        return out;
+    }
+
+    /**
+     * 影像链路八时点观察：最近 N 张影像单的申请/到检/上机/扫描/重建/写报告/审核/发布。
+     * 只读聚合，缺哪个时点就标缺，齐全率与倒挂都直接给出来。
+     */
+    @GetMapping("/imaging/sod")
+    public Map<String, Object> imagingSod(@RequestParam(defaultValue = "15") int limit) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        Map<String, Object> data = imagingSod.report(limit);
+        out.put("code", data.getOrDefault("code", 200));
+        out.put("data", data);
+        if (data.containsKey("message")) {
+            out.put("message", data.get("message"));
+        }
         return out;
     }
 

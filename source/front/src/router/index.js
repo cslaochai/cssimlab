@@ -36,6 +36,12 @@ const routes = [
         meta: { title: '影像设备' },
       },
       {
+        path: 'imaging-journey',
+        name: 'ImagingJourney',
+        component: () => import('@/views/imaging/ImagingJourneyView.vue'),
+        meta: { title: '影像链路' },
+      },
+      {
         path: 'devices',
         name: 'Devices',
         component: () => import('@/views/devices/DevicesView.vue'),

@@ -28,7 +28,6 @@ export const startRobotDispatch = (minutes = 0) =>
 export const stopRobotDispatch = () => request.post('/sim/robotDispatch/stop')
 
 // ── 设备遥测 ────────────────────────────────────────────────
-
 export const getDeviceList = (type) => request.get('/sim/device/list', { params: { type }, silent: true })
 export const getBatteryDevices = () => request.get('/sim/device/battery', { silent: true })
 export const forceBattery = (device, pct) => request.post('/sim/device/battery/force', null, { params: { device, pct } })
@@ -55,6 +54,11 @@ export const enrollInsurance = () => request.post('/sim/insurance/enroll')
 export const getInsuranceBoard = () => request.get('/sim/insurance/board', { silent: true })
 export const getLoopList = () => request.get('/sim/loop/list', { silent: true })
 export const runLoop = (code) => request.post(`/sim/loop/${code}`)
+
+// ── 影像链路（只读） ────────────────────────────────────────
+
+export const getImagingSod = (limit = 15) =>
+  request.get('/sim/imaging/sod', { params: { limit }, silent: true })
 
 // ── 留痕追溯（只读） ────────────────────────────────────────
 

@@ -70,6 +70,8 @@ public class InspectionSimService {
     private final LongAdder failed = new LongAdder();
     /** 影像已完成但 HIS 队列里找不到对应检查单的检查号（孤儿单），只统计不落库。 */
     private final LongAdder orphanStudies = new LongAdder();
+    /** 检查完成事件里元数据不可用或张数对不上的次数（StudyUID 缺失、序列求和与 imageCount 不符）。 */
+    private final LongAdder badMetadata = new LongAdder();
     private final List<Map<String, Object>> recent = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private volatile boolean running;
@@ -158,6 +160,8 @@ public class InspectionSimService {
                     j.dueAt = j.arriveAt.plus(Duration.ofMinutes(minutes));
                     j.state = Job.QUEUED;
                     j.lastError = "";
+                    // 观察台的「最近单」列表靠 addRecent 维护，签到时不记就看不到在排队的单
+                    addRecent(j, "已签到");
                 }
             } else if (j.arriveAt == null) {
                 j.state = Job.ASSIGNED;
@@ -187,6 +191,14 @@ public class InspectionSimService {
         if (accession.isEmpty()) {
             return;
         }
+        // 先校验报文本身：StudyUID 缺失或序列不可信时，连"孤儿"都不该算，直接记元数据异常
+        ImagingStudyMetadata.Check meta = ImagingStudyMetadata.check(data);
+        if (!meta.acceptable()) {
+            badMetadata.increment();
+            log.warn("影像检查完成但元数据不可用（{}）：{} 设备 {}，本次不回填",
+                    meta.reason(), accession, data.path("deviceId").asText(""));
+            return;
+        }
         Long recordId = byRecordNo.get(accession);
         Job job = recordId == null ? null : jobs.get(recordId);
         if (job == null) {
@@ -195,7 +207,12 @@ public class InspectionSimService {
                     accession, data.path("deviceId").asText(""));
             return;
         }
-        String studyUid = data.path("studyUid").asText("");
+        if (!meta.countConsistent()) {
+            badMetadata.increment();
+            log.warn("影像元数据张数不一致（{}）：{} 按序列求和 {} 张回填",
+                    meta.reason(), accession, meta.imageCount());
+        }
+        String studyUid = meta.studyUid();
         synchronized (job) {
             boolean rescan = job.imagingArrived && !studyUid.equals(job.studyUid);
             if (Job.DONE.equals(job.state) || (job.imagingArrived && !rescan)) {
@@ -205,7 +222,7 @@ public class InspectionSimService {
             job.deviceStartedAt = data.path("startedAt").asText("");
             job.deviceEndedAt = data.path("endedAt").asText("");
             job.studyUid = studyUid;
-            job.imageCount = data.path("imageCount").asInt(0);
+            job.imageCount = meta.imageCount();
             job.imagingArrived = true;
             int min = Math.max(0, props.getInspectionSim().getReportDelayMinMinutes());
             int max = Math.max(min, props.getInspectionSim().getReportDelayMaxMinutes());
@@ -222,7 +239,52 @@ public class InspectionSimService {
         }
     }
 
+    /**
+     * 按检查号取设备侧时点，供链路页把「上机 / 扫描 / 重建」三段补齐。
+     * 队列里没有这张单（没派给设备、或不是本次仿真接的单）返回空表，由调用方标缺失。
+     */
+    public Map<String, String> studyTimeline(String recordNo) {
+        if (recordNo == null || recordNo.isBlank()) {
+            return Map.of();
+        }
+        Long recordId = byRecordNo.get(recordNo);
+        Job job = recordId == null ? null : jobs.get(recordId);
+        if (job == null) {
+            return Map.of();
+        }
+        synchronized (job) {
+            Map<String, String> m = new LinkedHashMap<>();
+            m.put("start", job.deviceStartedAt);
+            m.put("scan", job.deviceReconAt);
+            m.put("recon", job.deviceEndedAt);
+            m.put("deviceId", job.deviceId);
+            m.put("studyUid", job.studyUid);
+            return m;
+        }
+    }
+
     // ── 排队调度 ─────────────────────────────────────────────
+
+    /**
+     * 扫描完成（进入重建）：只记链路时点，不动报告排期。
+     * 报告什么时候开始计时由 {@code STUDY_COMPLETE} 决定，两者不能混。
+     */
+    public void onStudyRecon(JsonNode data) {
+        String accession = data.path("accessionNumber").asText("").trim();
+        if (accession.isEmpty()) {
+            return;
+        }
+        Long recordId = byRecordNo.get(accession);
+        Job job = recordId == null ? null : jobs.get(recordId);
+        if (job == null) {
+            return;
+        }
+        synchronized (job) {
+            if (job.deviceReconAt.isBlank()) {
+                job.deviceReconAt = data.path("reconAt").asText("");
+            }
+        }
+    }
 
     private void loop() {
         BizSimProperties.InspectionSim cfg = props.getInspectionSim();
@@ -429,6 +491,7 @@ public class InspectionSimService {
         metrics.put("completedTotal", completed.sum());
         metrics.put("failedTotal", failed.sum());
         metrics.put("orphanStudies", orphanStudies.sum());
+        metrics.put("badMetadata", badMetadata.sum());
         m.put("metrics", metrics);
         m.put("jobs", List.copyOf(recent));
         return m;
@@ -521,6 +584,8 @@ public class InspectionSimService {
         String deviceId = "";
         String deviceStartedAt = "";
         String deviceEndedAt = "";
+        /** 扫描完成、进入重建的时刻（链路页"扫描"时点），报告计时仍从 deviceEndedAt 起。 */
+        String deviceReconAt = "";
         String studyUid = "";
         int imageCount;
 

@@ -23,11 +23,12 @@ public final class RolePool {
 
     private static final Logger log = LoggerFactory.getLogger(RolePool.class);
 
-    /** 别名 → 角色码。收费员 10015、前台导诊 10018、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
+    /** 别名 → 角色码。收费员 10015（挂号收费同窗）、前台导诊 10018（只建档指引）、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
     public static final Map<String, String> ROLE_CODES = Map.ofEntries(
             Map.entry("admin", "10012"),
             Map.entry("cashier", "10015"),
-            Map.entry("registrar", "10018"),
+            // 挂号写权限 opd:appointments:add 只授给了收费员；前台导诊(10018) 明确「不挂号、不收费」
+            Map.entry("registrar", "10015"),
             Map.entry("triage", "10020"),
             Map.entry("doctor", "10013"),
             Map.entry("doctor2", "10013"),
@@ -52,6 +53,8 @@ public final class RolePool {
             // 麻醉医师：ipd:surgery:add/edit/delete 与 ipd:anesthesia:* 都在这个岗位，手术室链路靠它
             Map.entry("anesthesia", "10041"),
             Map.entry("surgerynurse", "10042"),
+            // 普通外科主诊医师：主刀与申请同一个人时用（手术分级授权在医务科台账）
+            Map.entry("surgeon", "10013"),
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
             Map.entry("outpatient", "10035"),
@@ -278,10 +281,10 @@ public final class RolePool {
         return null;
     }
 
-    /** 挂号台：门诊部前台导诊（data_scope=1，全院可挂号），与分诊护士分开配。 */
+    /** 挂号台：收费员（10015，data_scope=1 全院，挂号与收费同窗），与分诊护士分开配。 */
     public RoleSession registrar() {
         RoleSession s = one("registrar");
-        return s != null ? s : one("triage");
+        return s != null ? s : one("cashier");
     }
 
     /** 所有医生会话（10013）：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */

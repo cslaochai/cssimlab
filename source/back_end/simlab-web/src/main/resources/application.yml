@@ -207,6 +207,27 @@ cs-sim:
   # 外部剧本目录。留空用 jar 内 scenarios/*.yaml；改成 ./config/scenarios 后改剧本不用重新打包
   scenario-dir: ""
 
+  # 扫码收款：门诊缴费按 pay-ratio 抽一部分走「收费台出码 → chaipay 建单 → 买家付款 → 异步通知入账」，
+  # 其余仍走现金收款，两种方式并存才是真实收费台。chaipay 没起不影响门诊造数：付款失败退回收现金。
+  chaipay:
+    enabled: true
+    gateway-url: http://localhost:8099/openapi/chaipay
+    pay-ratio: 0.25
+    # HIS 对同一张支付单的渠道查单有 5 秒节流：轮询窗口要盖过 5 秒（15×400ms=6s），
+    # 否则第二次查单被节流掉，只能判「已付未落账」
+    poll-times: 15
+
+  # 收单流量：仿真器站在境外商户侧直接调 chaipay 的 POST /api/payments，
+  # 按国家/币种配比造跨境单（美卡、欧卡、香港、东南亚钱包）。
+  # HIS 只会国内本币收款，跨境这半边没有别的入口，不自造就永远是空图。
+  pay-flow:
+    enabled: true
+    auto: true
+    base-url: http://localhost:8099
+    # 每批间隔秒数：太快会把当天流水堆成几万笔，太慢图上看不出资金在走
+    tick-seconds: 12
+    batch-size: 3
+
   default-tps: 2
   default-concurrency: 50
   default-minutes: 10
@@ -220,7 +241,7 @@ cs-sim:
     - role: insurance
       username: gujufen        # 医保结算员（预结算/正式结算/报盘/撤销要 finance:insurance:edit|delete，收费员没有）
     - role: registrar
-      username: xushuang       # 门诊部 前台导诊（挂号：opd:appointments:add，全院数据范围）
+      username: fengxuejing    # 挂号与收费同窗：opd:appointments:add 只在收费员(10015)，导诊(10018) 不挂号
     - role: doctor
       username: wangyong       # 心血管内科 医生（异常用例兜底用；排班矩阵里的医生按科室单独登录）
     - role: pharmacist
@@ -262,10 +283,15 @@ cs-sim:
       username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
     - role: asset
       username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
-    # 手术室：申请/排台/术前核对/开台/完成都要 ipd:surgery:edit，只有麻醉医师 10041、
-    # 手术室护士 10042 有；护士没有手术技术授权（申请单会被医务科那道闸拦下），所以用麻醉医师。
+    # 手术室链路全靠手术室护士（10042）：申请/排台/术前核对/开台/完成都是 ipd:surgery:add/edit，
+    # 只有麻醉医师 10041 与手术室护士 10042 有。护士本人没有手术技术授权，但手术单上的
+    # 「申请人」落的是 teams 里那位术者（代录），医务科的准入闸校验术者资质，不校验录单的人。
     - role: anesthesia
-      username: yuanfengzhi    # 麻醉科 袁凤芝（手术授权 4 级，能开全各手术级别）
+      username: yuanfengzhi    # 麻醉科 袁凤芝（麻醉授权 4 级）：排台指定麻醉医师
+    - role: surgeon
+      username: xiaoweicai     # 普通外科 肖卫才（手术授权 4 级）：teams 的首位术者
+    - role: surgerynurse
+      username: wenchengyan    # 手术室 巡回护士 温晟岩（ipd:surgery:add/edit，代术者开单）
     # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
     # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
     # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
@@ -285,20 +311,92 @@ cs-sim:
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
 
-  # ───────────── 手术室：当天排台 + 按计划时段推进台次 ─────────────
-  # 手术室公告屏只读 HIS 的手术申请单（biz_operation_apply）。没人排台、没人开台收台，
-  # 屏幕上就永远是最近一个排台日的旧数据，状态一动不动。这里每天铺一遍台次
-  # （申请 → 排台 → 术前核对），再按计划时段推进（开台 → 完成），让屏上的
-  # 「进行中 / 已完成」真的随时间走；完成时 HIS 会照常回写首页手术明细与手术记录。
+  # ───────────── 手术室：滚动排台 + 按计划时段推进台次 ─────────────
+  # 手术室公告屏只读 HIS 的手术申请单（biz_operation_apply）。排台不是早上排死一班，
+  # 而是滚动排：待排+在途低于 backlog 就补一台，谁的手术间先空出来就排进去，
+  # 约七台里插一台急诊加台。排完按计划时段自动开台、到点收台，完成时 HIS 照常
+  # 回写首页手术明细与手术记录——屏上的「待开始 / 进行中 / 已完成」才是活的。
   operation:
-    enabled: true                 # 关掉就不铺台、不推进
+    enabled: true                 # 关掉就不排台、不推进
     auto: true                    # 开机自动巡检（下面 tick-seconds 一次的节拍）
     tick-seconds: 30              # 巡检间隔：开台/收台的时间误差就在这个量级
-    cases-per-day: 6              # 每天排几台（取在院患者，铺满即止）
-    surgeon-id: 9302              # 林艳玲 急诊外科（手术授权 4 级）：内科住院的会诊小手术
-    doctor-username: yuanfengzhi  # 袁凤芝 麻醉医师：申请/排台/核对/开台/完成都用她这个岗位
+    max-per-day: 14               # 当天最多排几台（含已完成）
+    backlog: 2                    # 待排+在途低于这个数就补台
+    slot-minutes: 90              # 单台计划时长
+    lead-minutes: 25              # 新排的台至少提前 25 分钟，屏上才有"待开始"
+    day-end: "19:00"              # 之后不再加台，留清场消毒时间
+    emergency-rate: 0.15          # 急诊加台概率，直接进最近空出来的间
+    emergency-bypass: false       # 正常口径已走「代录」，术者有授权就不会被拒；只在团队配错时兜底
+    surgeon-id: 897001071         # 肖卫才 普通外科（手术授权 4 级）：teams 为空时的兜底主刀
+    anesthetist-id: 897001347     # 袁凤芝 麻醉科（麻醉授权 4 级）：排台指定麻醉医师
+    # 申请岗位候选：申请单要「ipd:surgery:add」权限（只有麻醉/手术室有），按顺序试通即用
+    applicants: surgerynurse,anesthesia,admin
     rooms: 1号手术间,2号手术间,3号手术间
-    slots: 08:30-10:30,09:00-11:00,09:30-11:30,13:30-15:30,14:00-16:00,14:30-16:30
+    # 手术团队：科室 × 本科室一位有手术授权的术者 × 该科常做的一级术式。
+    # 患者取自本科室在院名单，手术室护士「代录」开单时申请人落这位术者——
+    # 授权闸校验的是术者资质（医师台账），不是录单的护士。术式全是一级：
+    # 二级及以上要先建器械清点单并三轮核对，仿真不伪造清点单。
+    teams:
+      - dept-id: 19580013
+        dept-name: 普通外科
+        surgeon-id: 897001071
+        surgeon-name: 肖卫才
+        ops: 体表脓肿切开引流术,清创缝合术,体表肿物切除术
+      - dept-id: 19580014
+        dept-name: 骨科
+        surgeon-id: 897001078
+        surgeon-name: 杜金荣
+        ops: 清创缝合术,体表肿物切除术
+      - dept-id: 19580020
+        dept-name: 肝胆外科
+        surgeon-id: 897001120
+        surgeon-name: 徐宝信
+        ops: 深静脉穿刺置管术,体表脓肿切开引流术
+      - dept-id: 19580017
+        dept-name: 泌尿外科
+        surgeon-id: 897001099
+        surgeon-name: 肖春芝
+        ops: 深静脉穿刺置管术,清创缝合术
+      - dept-id: 19580087
+        dept-name: 甲乳外科
+        surgeon-id: 897001127
+        surgeon-name: 崔锦军
+        ops: 体表肿物切除术
+      - dept-id: 19580016
+        dept-name: 心胸外科
+        surgeon-id: 897001092
+        surgeon-name: 廖玉成
+        ops: 胸腔闭式引流术,深静脉穿刺置管术
+      - dept-id: 19580088
+        dept-name: 肛肠外科
+        surgeon-id: 897001134
+        surgeon-name: 于志明
+        ops: 体表脓肿切开引流术,清创缝合术
+      - dept-id: 19580015
+        dept-name: 神经外科
+        surgeon-id: 897001085
+        surgeon-name: 谢建成
+        ops: 深静脉穿刺置管术,清创缝合术
+      - dept-id: 19580018
+        dept-name: 烧伤整形外科
+        surgeon-id: 897001106
+        surgeon-name: 罗德永
+        ops: 清创缝合术,体表肿物切除术
+      - dept-id: 19580019
+        dept-name: 血管外科
+        surgeon-id: 897001113
+        surgeon-name: 严吉邦
+        ops: 深静脉穿刺置管术,清创缝合术
+      - dept-id: 19580060
+        dept-name: 肿瘤外科
+        surgeon-id: 897001274
+        surgeon-name: 严志堂
+        ops: 深静脉穿刺置管术,体表肿物切除术
+      - dept-id: 19580027
+        dept-name: 小儿外科
+        surgeon-id: 897001176
+        surgeon-name: 钱云元
+        ops: 清创缝合术,体表脓肿切开引流术
 
   # ───────────── 病区护理排班：护士长铺班 → 科护士长审核 → 护理部备案 ─────────────
   # 这不是一个超级账号统铺：HIS 三步要三个岗位的权限，且拒「自己提交自己审核」。

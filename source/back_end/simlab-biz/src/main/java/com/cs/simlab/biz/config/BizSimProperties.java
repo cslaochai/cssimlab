@@ -92,6 +92,34 @@ public class BizSimProperties {
     /** 手术室：当天铺台 + 按计划时段把台次推进到术中、完成，公告屏才有东西可动。 */
     private Operation operation = new Operation();
 
+    /**
+     * 扫码收款：门诊缴费的一部分改走「收费台出码 → chaipay 建单 → 买家付款 → 异步通知入账」，
+     * 让 chaipay 那条链路有真实交易，而不是只有手工点的用例。
+     */
+    private Chaipay chaipay = new Chaipay();
+
+    /**
+     * 收单流量：直连 chaipay 的收单接口下单，模拟境外买家刷卡/本地钱包付款。
+     * HIS 只能走国内本币，跨境这部分只能由仿真器自己扮演商户侧来造。
+     */
+    private PayFlow payFlow = new PayFlow();
+
+    public PayFlow getPayFlow() {
+        return payFlow;
+    }
+
+    public void setPayFlow(PayFlow payFlow) {
+        this.payFlow = payFlow;
+    }
+
+    public Chaipay getChaipay() {
+        return chaipay;
+    }
+
+    public void setChaipay(Chaipay chaipay) {
+        this.chaipay = chaipay;
+    }
+
     public NurseRoster getNurseRoster() {
         return nurseRoster;
     }
@@ -162,6 +190,112 @@ public class BizSimProperties {
 
     public void setJourney(Journey journey) {
         this.journey = journey;
+    }
+
+    /**
+     * 扫码收款分支：门诊缴费里按 pay-ratio 抽一部分走 chaipay 扫码，
+     * 剩余仍按现金收款——两种收款方式并存才是真实收费台的样子。
+     */
+    public static class Chaipay {
+        /** 关掉就是纯现金收费，chaipay 侧不会有交易。 */
+        private boolean enabled = true;
+        /** chaipay 开放网关根地址（不含尾部斜杠）。 */
+        private String gatewayUrl = "http://localhost:8099/openapi/chaipay";
+        /** 缴费走扫码的比例（0~1）。 */
+        private double payRatio = 0.25;
+        /** 出码后等 HIS 落账的轮询次数，每次间隔 400ms；默认盖过 HIS 的 5 秒查单节流。 */
+        private int pollTimes = 15;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getGatewayUrl() {
+            return gatewayUrl;
+        }
+
+        public void setGatewayUrl(String gatewayUrl) {
+            this.gatewayUrl = gatewayUrl;
+        }
+
+        public double getPayRatio() {
+            return payRatio;
+        }
+
+        public void setPayRatio(double payRatio) {
+            this.payRatio = payRatio;
+        }
+
+        public int getPollTimes() {
+            return pollTimes;
+        }
+
+        public void setPollTimes(int pollTimes) {
+            this.pollTimes = pollTimes;
+        }
+    }
+
+    /**
+     * 收单流量：仿真器扮演境外商户/买家，直接调 chaipay 的 POST /api/payments 下单。
+     *
+     * <p>链路是「商户下单 → 渠道路由 → 授权 → 请款」，走的是平台真实收单接口，
+     * 落 PaymentIntent 表，和手工点的用例完全同一条路，不是往库里塞假数据。
+     */
+    public static class PayFlow {
+        /** 关掉就完全不下收单流量，资金流向图只能是 HIS 那一侧。 */
+        private boolean enabled = true;
+        /** 进程起来后自动按节奏跑。 */
+        private boolean auto = true;
+        /** chaipay 平台根地址（不带 /api）。 */
+        private String baseUrl = "http://localhost:8099";
+        /** 每批间隔秒数。 */
+        private int tickSeconds = 12;
+        /** 每批下单笔数。 */
+        private int batchSize = 3;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isAuto() {
+            return auto;
+        }
+
+        public void setAuto(boolean auto) {
+            this.auto = auto;
+        }
+
+        public String getBaseUrl() {
+            return baseUrl;
+        }
+
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
+        }
+
+        public int getTickSeconds() {
+            return tickSeconds;
+        }
+
+        public void setTickSeconds(int tickSeconds) {
+            this.tickSeconds = tickSeconds;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
     }
 
     /** 一个岗位账号：登录后按角色码在自己的岗位清单里挑一个科室，切过去后长期复用。 */
@@ -1423,16 +1557,74 @@ public class BizSimProperties {
         private boolean auto = true;
         /** 巡检间隔（秒）：开台/收台的时间误差就在这个量级。 */
         private int tickSeconds = 30;
-        /** 每天排几台（取在院患者，铺满即止）。 */
-        private int casesPerDay = 6;
-        /** 主刀医师员工ID（要有手术技术授权，级别不低于术式级别）。 */
+        /** 当天最多排几台（含已完成的），防止一天无限增长。 */
+        private int maxPerDay = 14;
+        /** 待排+在途的台次低于这个数就补台：手术室排台是滚动排的，不是早上一次排死。 */
+        private int backlog = 2;
+        /** 单台计划时长（分钟）。 */
+        private int slotMinutes = 90;
+        /** 新排的台至少提前多少分钟通知（公告屏上才有"待开始"可看）。 */
+        private int leadMinutes = 25;
+        /** 当天几点以后不再加台（手术间要留出清场、消毒时间）。 */
+        private String dayEnd = "19:00";
+        /** 急诊加台概率：0.15 表示约七台里插一台急诊，直接进最近空出来的手术间。 */
+        private double emergencyRate = 0.15;
+        /**
+         * 择期台被「手术申请人无手术授权」挡下时，退成急诊加台（放行 + 越权留痕）。
+         *
+         * <p>正常口径已经改成「手术室代术者开单」：申请人落 teams 里的术者，本人有授权就不该被拒。
+         * 这个开关只在团队配置写错（术者没授权）时兜底，默认关——开着会让全部台次都带急诊标记。
+         */
+        private boolean emergencyBypass = false;
+        /** 主刀医师员工ID（teams 为空时的兜底；要有手术技术授权，级别不低于术式级别）。 */
         private long surgeonId = 9302L;
-        /** 麻醉医师账号：申请/排台/核对/开台/完成这一串动作只用她这一个岗位。 */
-        private String doctorUsername = "yuanfengzhi";
-        /** 手术间，逗号分隔；台次按 序号 % 间数 轮着排。 */
+        /** 申请人候选岗位（按顺序试）：手术室/麻醉有「手术申请」权限，申请人是谁由 teams 指派的术者决定。 */
+        private String applicants = "admin,anesthesia,doctor";
+        /** 麻醉医师员工ID（排台指定，麻醉授权按级别校验）。 */
+        private long anesthetistId = 897001347L;
+        /** 手术间，逗号分隔；台次排进最早空出来的那一间。 */
         private String rooms = "1号手术间,2号手术间,3号手术间";
-        /** 计划时段，逗号分隔，格式 HH:mm-HH:mm；第 i 台用第 i 个时段。 */
-        private String slots = "08:30-10:30,09:00-11:00,09:30-11:30,13:30-15:30,14:00-16:00,14:30-16:30";
+        /**
+         * 手术团队：一个外科科室 + 该科一位有手术授权的术者 + 该科常做的一级术式。
+         *
+         * <p>为什么按科室成组：手术单的患者科室就是申请科室，术者必须是这个科的人——
+         * 让普外医生给心内科患者开一台胸腔闭式引流，在 HIS 里是要被会诊流程挡的。
+         * 手术室护士拿自己的权限替术者开单（代录），申请人落术者本人。
+         */
+        private List<Team> teams = new ArrayList<>();
+
+        public List<Team> getTeams() { return teams; }
+        public void setTeams(List<Team> teams) { this.teams = teams; }
+
+        /** 一个手术团队：科室、术者、该科常用一级术式。 */
+        public static class Team {
+            private Long deptId;
+            private String deptName;
+            /** 术者员工ID：必须在该科在岗，且在医师台账上有 SURGERY 技术授权。 */
+            private Long surgeonId;
+            private String surgeonName;
+            /** 该科常做的一级术式（逗号分隔，按 TEMPLATES 里的名字匹配；空 = 用全局目录轮转）。 */
+            private String ops = "";
+
+            public Long getDeptId() { return deptId; }
+            public void setDeptId(Long deptId) { this.deptId = deptId; }
+            public String getDeptName() { return deptName; }
+            public void setDeptName(String deptName) { this.deptName = deptName; }
+            public Long getSurgeonId() { return surgeonId; }
+            public void setSurgeonId(Long surgeonId) { this.surgeonId = surgeonId; }
+            public String getSurgeonName() { return surgeonName; }
+            public void setSurgeonName(String surgeonName) { this.surgeonName = surgeonName; }
+            public String getOps() { return ops; }
+            public void setOps(String ops) { this.ops = ops; }
+
+            public java.util.List<String> opList() {
+                if (ops == null || ops.isBlank()) {
+                    return java.util.List.of();
+                }
+                return java.util.Arrays.stream(ops.split(","))
+                        .map(String::trim).filter(s -> !s.isEmpty()).toList();
+            }
+        }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -1440,29 +1632,38 @@ public class BizSimProperties {
         public void setAuto(boolean auto) { this.auto = auto; }
         public int getTickSeconds() { return tickSeconds; }
         public void setTickSeconds(int tickSeconds) { this.tickSeconds = tickSeconds; }
-        public int getCasesPerDay() { return casesPerDay; }
-        public void setCasesPerDay(int casesPerDay) { this.casesPerDay = casesPerDay; }
+        public int getMaxPerDay() { return maxPerDay; }
+        public void setMaxPerDay(int maxPerDay) { this.maxPerDay = maxPerDay; }
+        public int getBacklog() { return backlog; }
+        public void setBacklog(int backlog) { this.backlog = backlog; }
+        public int getSlotMinutes() { return slotMinutes; }
+        public void setSlotMinutes(int slotMinutes) { this.slotMinutes = slotMinutes; }
+        public int getLeadMinutes() { return leadMinutes; }
+        public void setLeadMinutes(int leadMinutes) { this.leadMinutes = leadMinutes; }
+        public String getDayEnd() { return dayEnd; }
+        public void setDayEnd(String dayEnd) { this.dayEnd = dayEnd; }
+        public double getEmergencyRate() { return emergencyRate; }
+        public void setEmergencyRate(double emergencyRate) { this.emergencyRate = emergencyRate; }
+        public boolean isEmergencyBypass() { return emergencyBypass; }
+        public void setEmergencyBypass(boolean emergencyBypass) { this.emergencyBypass = emergencyBypass; }
+        /** 申请岗位候选（去空、去重）。排台/核对/开台/完成都沿用最终试通的那个岗位。 */
+        public java.util.List<String> applicantList() {
+            return java.util.Arrays.stream(applicants.split(","))
+                    .map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
+        }
         public long getSurgeonId() { return surgeonId; }
         public void setSurgeonId(long surgeonId) { this.surgeonId = surgeonId; }
-        public String getDoctorUsername() { return doctorUsername; }
-        public void setDoctorUsername(String doctorUsername) { this.doctorUsername = doctorUsername; }
+        public String getApplicants() { return applicants; }
+        public void setApplicants(String applicants) { this.applicants = applicants; }
+        public long getAnesthetistId() { return anesthetistId; }
+        public void setAnesthetistId(long anesthetistId) { this.anesthetistId = anesthetistId; }
         public String getRooms() { return rooms; }
         public void setRooms(String rooms) { this.rooms = rooms; }
-        public String getSlots() { return slots; }
-        public void setSlots(String slots) { this.slots = slots; }
 
         /** 手术间清单（去空、去重）。 */
         public java.util.List<String> roomList() {
             return java.util.Arrays.stream(rooms.split(","))
                     .map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
-        }
-
-        /** 时段清单；格式不对的项直接丢掉，宁可少排一台也不排一个没有时段的手术。 */
-        public java.util.List<String> slotList() {
-            return java.util.Arrays.stream(slots.split(","))
-                    .map(String::trim)
-                    .filter(s -> s.matches("\\d{1,2}:\\d{2}-\\d{1,2}:\\d{2}"))
-                    .toList();
         }
     }
 }

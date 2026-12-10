@@ -5,8 +5,9 @@ id: opd-regist
 name: 门诊挂号（窗口）
 weight: 25
 thinkMs: 1200
-# 窗口挂号是前台导诊（10018）的活，全院数据范围；换别的岗位会在跨科排班上被 403。
-postRole: "10018"
+# 挂号与收费同窗办理：opd:appointments:add 只授给了收费员（10015），
+# 前台导诊（10018）岗位职责是建档与指引，不挂号——拿它挂号一次 403，一次都挂不出来。
+postRole: "10015"
 steps:
   - id: appoint
     method: POST

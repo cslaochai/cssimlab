@@ -34,22 +34,33 @@ public class BizAutoStarter implements ApplicationRunner {
     private final JourneyService journey;
     private final InfusionService infusion;
     private final RobotDispatchDemandService robotDispatch;
+    private final OperationTheatreService operationTheatre;
+    private final PayFlowTrafficService payFlow;
     private ScheduledExecutorService retry;
     /** 护理排班补铺：独立节拍，不受门诊链路「启动成功就停重试」影响。 */
     private ScheduledExecutorService rosterTick;
+    /** 手术室巡检：铺台/开台/收台，同样独立于门诊链路。 */
+    private ScheduledExecutorService operationTick;
+    /** 收单流量：直接调 chaipay 下单，跨境这部分 HIS 造不出来。 */
+    private ScheduledExecutorService payFlowTick;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
-                          InfusionService infusion, RobotDispatchDemandService robotDispatch) {
+                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
+                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow) {
         this.engine = engine;
         this.props = props;
         this.journey = journey;
         this.infusion = infusion;
         this.robotDispatch = robotDispatch;
+        this.operationTheatre = operationTheatre;
+        this.payFlow = payFlow;
     }
 
     @Override
     public void run(ApplicationArguments args) {
         startNurseRoster();
+        startOperationTheatre();
+        startPayFlow();
         // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
         // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
         boolean anyAuto = props.isAutoStart()
@@ -155,5 +166,59 @@ public class BizAutoStarter implements ApplicationRunner {
         if (rosterTick != null) {
             rosterTick.shutdownNow();
         }
+        if (operationTick != null) {
+            operationTick.shutdownNow();
+        }
+        if (payFlowTick != null) {
+            payFlowTick.shutdownNow();
+        }
+    }
+
+    /**
+     * 收单流量。
+     *
+     * <p>跟 HIS 那条链路没关系，所以单独一条节拍：HIS 挂了、账号过期了，
+     * 资金流向图的跨境那一半照样得有资金在流。第一批延迟 15 秒，
+     * 等 chaipay 那边先起来；下单失败只记日志，下个节拍接着试。
+     */
+    private void startPayFlow() {
+        BizSimProperties.PayFlow cfg = props.getPayFlow();
+        if (!payFlow.enabled() || !cfg.isAuto()) {
+            return;
+        }
+        int tick = Math.max(3, cfg.getTickSeconds());
+        payFlowTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-payflow"));
+        payFlowTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = payFlow.runOnce(0);
+                if (!Integer.valueOf(200).equals(r.get("code"))) {
+                    log.info("收单流量跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("收单流量未成功：{}", e.getMessage());
+            }
+        }, 15, tick, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 手术室巡检。
+     *
+     * <p>每 tick-seconds 一次：当天还没铺台就先铺，铺完按计划时段开台/收台。
+     * 第一次延迟 60 秒，等门诊链路那边的岗位池先建好——麻醉医师会话是同一个池子里取的。
+     */
+    private void startOperationTheatre() {
+        BizSimProperties.Operation cfg = props.getOperation();
+        if (!cfg.isEnabled() || !cfg.isAuto()) {
+            return;
+        }
+        int tick = Math.max(10, cfg.getTickSeconds());
+        operationTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-operation"));
+        operationTick.scheduleWithFixedDelay(() -> {
+            try {
+                operationTheatre.once();
+            } catch (Exception e) {
+                log.warn("手术室巡检未成功：{}", e.getMessage());
+            }
+        }, 60, tick, TimeUnit.SECONDS);
     }
 }

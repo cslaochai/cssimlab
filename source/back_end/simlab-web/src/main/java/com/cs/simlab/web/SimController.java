@@ -38,6 +38,8 @@ public class SimController {
     private final ImagingSodService imagingSod;
     private final InpatientWardService wardService;
     private final BagNurseService bagNurse;
+    private final OperationTheatreService operationTheatre;
+    private final PayFlowTrafficService payFlow;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -46,6 +48,7 @@ public class SimController {
                          InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
                          ImagingSodService imagingSod,
                          InpatientWardService wardService, BagNurseService bagNurse,
+                         OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -56,8 +59,32 @@ public class SimController {
         this.imagingSod = imagingSod;
         this.wardService = wardService;
         this.bagNurse = bagNurse;
+        this.operationTheatre = operationTheatre;
+        this.payFlow = payFlow;
         this.props = props;
         this.objectMapper = objectMapper;
+    }
+
+    /**
+     * 收单流量：手动补一批下单。count=0 用配置的批大小。
+     * 平时由定时节拍自动跑，这个口子只是联调时想立刻看到飞线用的。
+     */
+    @PostMapping("/payflow/run")
+    public Map<String, Object> payFlowRun(@RequestParam(defaultValue = "0") int count) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(payFlow.runOnce(count));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 收单流量运行态：累计下单/请款/待验/失败与最近一次失败原因。 */
+    @GetMapping("/payflow/status")
+    public Map<String, Object> payFlowStatus() {
+        return payFlow.status();
     }
 
     /**
@@ -365,6 +392,46 @@ public class SimController {
             out.put("code", 500);
             out.put("message", e.getMessage());
         }
+        return out;
+    }
+
+    /**
+     * 手术室：手动铺一次当天台（申请→排台→术前核对）。
+     * 公告屏演示前先把屏撑起来时用；日常走定时巡检，不需要点。
+     */
+    @PostMapping("/operation/plan")
+    public Map<String, Object> operationPlan() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", operationTheatre.planToday());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 手术室：立即巡检一轮（补台 + 按计划时段开台/收台）。 */
+    @PostMapping("/operation/tick")
+    public Map<String, Object> operationTick() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", operationTheatre.once());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 手术室：今天排了哪几台、哪台在台上、哪台做完（与公告屏同一份数据）。 */
+    @GetMapping("/operation/board")
+    public Map<String, Object> operationBoard() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        out.put("data", operationTheatre.board());
         return out;
     }
 

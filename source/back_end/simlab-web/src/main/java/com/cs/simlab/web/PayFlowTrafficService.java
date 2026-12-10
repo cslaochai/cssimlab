@@ -99,8 +99,13 @@ public class PayFlowTrafficService {
     private final AtomicLong captured = new AtomicLong();
     private final AtomicLong pending = new AtomicLong();
     private final AtomicLong failed = new AtomicLong();
+    private final AtomicLong settleRuns = new AtomicLong();
+    private final AtomicLong settleBatches = new AtomicLong();
+    private final AtomicLong settleItems = new AtomicLong();
     private volatile LocalDateTime lastRunAt;
+    private volatile LocalDateTime lastSettleAt;
     private volatile String lastError;
+    private volatile String lastSettleError;
 
     public PayFlowTrafficService(BizSimProperties props) {
         this.props = props;
@@ -168,6 +173,57 @@ public class PayFlowTrafficService {
         out.put("failed", failed.get());
         out.put("lastRunAt", lastRunAt);
         out.put("lastError", lastError);
+        out.put("settleRuns", settleRuns.get());
+        out.put("settleBatches", settleBatches.get());
+        out.put("settleItems", settleItems.get());
+        out.put("lastSettleAt", lastSettleAt);
+        out.put("lastSettleError", lastSettleError);
+        return out;
+    }
+
+    /**
+     * 跑一次清算批：调 {@code POST /api/settlements/run}。
+     *
+     * <p>平台侧只结算「通道已成功、还没结过」的支付尝试，所以隔一段时间跑一次
+     * 就是把这段时间新收的钱滚进当天的清算批，重跑不会重复计。
+     */
+    public Map<String, Object> settleOnce() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (http == null) {
+            out.put("code", 503);
+            out.put("message", "收单流量已关闭（cs-sim.pay-flow.enabled=false）");
+            return out;
+        }
+        CallResult resp = http.post("/api/settlements/run", null, "{}");
+        if (!resp.transportOk()) {
+            lastSettleError = "chaipay 连不上：" + resp.message();
+            out.put("code", 500);
+            out.put("message", lastSettleError);
+            return out;
+        }
+        if (resp.bizCode() != 200) {
+            lastSettleError = "清算批被拒：" + resp.message();
+            out.put("code", resp.bizCode());
+            out.put("message", lastSettleError);
+            return out;
+        }
+        int batch = 0;
+        long items = 0;
+        if (resp.data() != null && resp.data().isArray()) {
+            for (var node : resp.data()) {
+                batch++;
+                items += node.path("itemCount").asLong(0);
+            }
+        }
+        lastSettleError = null;
+        lastSettleAt = LocalDateTime.now();
+        settleRuns.incrementAndGet();
+        settleBatches.addAndGet(batch);
+        settleItems.addAndGet(items);
+        out.put("code", 200);
+        out.put("message", "清算批 " + batch + " 个，明细 " + items + " 笔");
+        out.put("batches", batch);
+        out.put("items", items);
         return out;
     }
 

@@ -43,6 +43,8 @@ public class BizAutoStarter implements ApplicationRunner {
     private ScheduledExecutorService operationTick;
     /** 收单流量：直接调 chaipay 下单，跨境这部分 HIS 造不出来。 */
     private ScheduledExecutorService payFlowTick;
+    /** 结算跑批：把这段时间新收的钱滚进当天清算批，出款和账单页才有数据。 */
+    private ScheduledExecutorService settleTick;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
                           InfusionService infusion, RobotDispatchDemandService robotDispatch,
@@ -61,6 +63,7 @@ public class BizAutoStarter implements ApplicationRunner {
         startNurseRoster();
         startOperationTheatre();
         startPayFlow();
+        startSettlement();
         // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
         // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
         boolean anyAuto = props.isAutoStart()
@@ -172,6 +175,9 @@ public class BizAutoStarter implements ApplicationRunner {
         if (payFlowTick != null) {
             payFlowTick.shutdownNow();
         }
+        if (settleTick != null) {
+            settleTick.shutdownNow();
+        }
     }
 
     /**
@@ -198,6 +204,32 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.warn("收单流量未成功：{}", e.getMessage());
             }
         }, 15, tick, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 结算跑批。
+     *
+     * <p>真实业务是 T+1 出款，演示里没必要等到第二天：收单跑起来之后每 5 分钟
+     * 调一次 {@code POST /api/settlements/run}，把这段时间新收的钱滚进当天的清算批，
+     * 结算批次、出款、账单才有真实数据。平台侧只结「通道已成功且未结过」的尝试，
+     * 重跑不会重复计，所以这个节拍可以一直挂在那儿。
+     */
+    private void startSettlement() {
+        BizSimProperties.PayFlow cfg = props.getPayFlow();
+        if (!payFlow.enabled() || !cfg.isAuto()) {
+            return;
+        }
+        settleTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-settle"));
+        settleTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = payFlow.settleOnce();
+                if (!Integer.valueOf(200).equals(r.get("code"))) {
+                    log.info("清算批跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("清算批未成功：{}", e.getMessage());
+            }
+        }, 120, 300, TimeUnit.SECONDS);
     }
 
     /**

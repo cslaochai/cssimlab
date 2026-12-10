@@ -88,6 +88,22 @@ public class SimController {
     }
 
     /**
+     * 结算跑批：手动调一次 {@code POST /api/settlements/run}。
+     * 平时每 5 分钟自动跑，这个口子用于联调时立刻生成清算批。
+     */
+    @PostMapping("/payflow/settle")
+    public Map<String, Object> payFlowSettle() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(payFlow.settleOnce());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
      * 护理排班仿真：按科室护士长账号铺班 → 片区科护士长审核 → 护理部主任备案。
      *
      * <p>异步：80 个病区 × 2 周要写几千格，HTTP 同步等会超时。起完立刻返回，

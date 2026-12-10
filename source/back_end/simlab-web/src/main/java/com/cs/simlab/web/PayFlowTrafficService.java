@@ -33,7 +33,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public class PayFlowTrafficService {
 
     private static final Logger log = LoggerFactory.getLogger(PayFlowTrafficService.class);
-    private static final DateTimeFormatter ORDER_TS = DateTimeFormatter.ofPattern("yyMMddHHmmss");
+    private static final DateTimeFormatter ORDER_DAY = DateTimeFormatter.ofPattern("yyMMdd");
 
     /**
      * 一条收单配方：商户 + 国家 + 币种 + 金额区间（最小单位）。
@@ -56,11 +56,35 @@ public class PayFlowTrafficService {
             new Recipe("MERUS0001", "US", "USD", "CARD", 1200, 48000),
             new Recipe("MERUS0001", "GB", "GBP", "CARD", 900, 38000),
             new Recipe("MERUS0001", "HK", "HKD", "CARD", 8000, 380000),
+            new Recipe("MERUS0001", "JP", "JPY", "CARD", 500, 4800),
+            new Recipe("MERUS0001", "AU", "AUD", "CARD", 500, 4500),
+            new Recipe("MERUS0001", "CA", "CAD", "CARD", 500, 4500),
+            // 这些国家/地区用美元计价走卡组织收单，真实跨境商户里很常见
+            new Recipe("MERUS0001", "VN", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "KR", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "AE", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "IN", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "BR", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "MX", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "ZA", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "TR", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "SE", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "PL", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "DK", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "NO", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "CH", "USD", "CARD", 1000, 450000),
+            new Recipe("MERUS0001", "SA", "USD", "CARD", 1000, 450000),
             new Recipe("MERCN0001", "DE", "EUR", "CARD", 1000, 120000),
             new Recipe("MERCN0001", "FR", "EUR", "CARD", 1000, 120000),
             new Recipe("MERCN0001", "NL", "EUR", "BANK", 1000, 120000),
             new Recipe("MERCN0001", "ES", "EUR", "CARD", 1000, 90000),
             new Recipe("MERCN0001", "IT", "EUR", "CARD", 1000, 90000),
+            new Recipe("MERCN0001", "PT", "EUR", "BANK", 1000, 90000),
+            new Recipe("MERCN0001", "BE", "EUR", "BANK", 1000, 90000),
+            new Recipe("MERCN0001", "AT", "EUR", "CARD", 1000, 90000),
+            new Recipe("MERCN0001", "IE", "EUR", "CARD", 1000, 90000),
+            new Recipe("MERCN0001", "FI", "EUR", "BANK", 1000, 90000),
+            new Recipe("MERCN0001", "GR", "EUR", "CARD", 1000, 90000),
             new Recipe("MERSG0001", "SG", "SGD", "WALLET", 1500, 450000),
             new Recipe("MERSG0001", "MY", "MYR", "WALLET", 5000, 450000),
             new Recipe("MERSG0001", "TH", "THB", "WALLET", 20000, 180000)
@@ -69,7 +93,8 @@ public class PayFlowTrafficService {
     private final BizSimProperties props;
     private final JsonHttp http;
     private final ReentrantLock lock = new ReentrantLock();
-    private final AtomicLong seq = new AtomicLong();
+    // 重启后从时间派生一个起点，避免又和当天已经用掉的流水号撞上
+    private final AtomicLong seq = new AtomicLong(System.currentTimeMillis() % 90000 + 10000);
     private final AtomicLong sent = new AtomicLong();
     private final AtomicLong captured = new AtomicLong();
     private final AtomicLong pending = new AtomicLong();
@@ -156,7 +181,9 @@ public class PayFlowTrafficService {
         // 最小单位是整数，按 10 取整只是让金额看起来像人出的价，不影响账务
         amountMinor = Math.max(recipe.minMinor(), amountMinor / 10 * 10);
 
-        String orderNo = "SIMPAY" + LocalDateTime.now().format(ORDER_TS) + seq.incrementAndGet();
+        // 订单号按业务习惯出：SO + 年月日 + 当日流水，别丢一长串时间戳进去
+        String orderNo = "SO" + LocalDateTime.now().format(ORDER_DAY)
+                + "-" + String.format("%05d", seq.incrementAndGet());
         ObjectNode req = http.mapper().createObjectNode();
         req.put("merchantNo", recipe.merchantNo());
         req.put("orderNo", orderNo);

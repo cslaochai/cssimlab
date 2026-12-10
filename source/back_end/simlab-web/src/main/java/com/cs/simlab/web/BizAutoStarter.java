@@ -192,7 +192,8 @@ public class BizAutoStarter implements ApplicationRunner {
         if (!payFlow.enabled() || !cfg.isAuto()) {
             return;
         }
-        int tick = Math.max(3, cfg.getTickSeconds());
+        // 节拍下限放到 1 秒：图上看的是「资金一直在流」，12 秒一批三笔只会一阵一阵
+        int tick = Math.max(1, cfg.getTickSeconds());
         payFlowTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-payflow"));
         payFlowTick.scheduleWithFixedDelay(() -> {
             try {

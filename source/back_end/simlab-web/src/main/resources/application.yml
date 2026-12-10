@@ -228,9 +228,11 @@ cs-sim:
     # 口令错或账号停用会表现在看板的 lastError 上，不再静默成 401
     username: admin
     password: "admin123"
-    # 每批间隔秒数：太快会把当天流水堆成几万笔，太慢图上看不出资金在走
-    tick-seconds: 12
-    batch-size: 3
+    # 节奏：tick-seconds × batch-size 就是每秒下单量，1×2 ≈ 每秒 2 笔、全天七八万笔。
+    # 12 秒一批三笔那种配法（0.25 笔/秒）在流向图上就是一阵一阵地闪，没有资金在走的感觉。
+    # 觉得库涨得太快就把 tick 调回 2~3、batch 调到 1
+    tick-seconds: 1
+    batch-size: 2
 
   default-tps: 2
   default-concurrency: 50

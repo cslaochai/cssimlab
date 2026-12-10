@@ -256,6 +256,11 @@ public class BizSimProperties {
         private int tickSeconds = 12;
         /** 每批下单笔数。 */
         private int batchSize = 3;
+        /**
+         * 每批里国内本币收单的占比（0~1）：境内商户收境内买家的钱，
+         * 走 CN 通道落 CN 商户，国内流向图才有全国各地的出发城市。
+         */
+        private double domesticRatio = 0.6;
         /** 运营台账号：下单/清算批都要 JWT，用体验账号一键登录换令牌。 */
         private String username = "admin";
         private String password = "admin123";
@@ -298,6 +303,14 @@ public class BizSimProperties {
 
         public void setBatchSize(int batchSize) {
             this.batchSize = batchSize;
+        }
+
+        public double getDomesticRatio() {
+            return domesticRatio;
+        }
+
+        public void setDomesticRatio(double domesticRatio) {
+            this.domesticRatio = domesticRatio;
         }
 
         public String getUsername() {

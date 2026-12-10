@@ -20,12 +20,17 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * 收单流量：仿真器扮演境外商户，直接调 chaipay 的收单接口下单。
+ * 收单流量：仿真器扮演商户，直接调 chaipay 的收单接口下单。
  *
- * <p>HIS 是本地医院，只做国内本币收款；跨境这部分没有别的入口，
- * 只能由仿真器站在商户侧调 {@code POST /api/payments}，走平台真实的
- * 「下单 → 风控 → 路由选通道 → 授权 → 请款」链路。落库的是 PaymentIntent，
- * 和运营台手工点的用例同一条路，不是往库里塞假数据。
+ * <p>两条线一起造，走平台真实的「下单 → 风控 → 路由选通道 → 授权 → 请款」链路，
+ * 落库的是 PaymentIntent，和运营台手工点的用例同一条路，不是往库里塞假数据：
+ * <ul>
+ *   <li>跨境单：境外买家（美卡、欧卡、香港、东南亚钱包）付给平台商户；</li>
+ *   <li>国内本币单：CN 通道 + 境内商户 + CNY，图上就是从全国各地飞向北京。</li>
+ * </ul>
+ *
+ * <p>国内这半边得造，不能只靠 HIS：HIS 是长沙一家医院，收费台扫码只会产出一条「长沙 → 北京」，
+ * 全国城市的本地收单没有别的入口，仿真器不补就是空的。
  *
  * <p>币种与国家都从真实可用通道反推：通道支持什么就造什么，
  * 造出平台压根路由不了的组合只会得到一堆失败单。
@@ -42,16 +47,19 @@ public class PayFlowTrafficService {
      * <p>商户决定结算币种（跨境单会走锁汇），国家/币种必须落在某条可用通道的覆盖范围内，
      * 否则路由直接没候选。金额压在 5000 单位以内，避开风控的强制升验档，
      * 否则每笔都挂 3DS，请不了款也就进不了流向图。
+     *
+     * <p>{@code merchantNo} 为 null 表示「每笔现挑一家境内商户」：境内配方绑死商户，
+     * 所有单就只从一个城市出发，国内图永远是那一条线。
      */
     private record Recipe(String merchantNo, String country, String currency, String method,
                           long minMinor, long maxMinor) {
     }
 
     /**
-     * 境外买家：美卡 / 欧卡 / 香港 / 东南亚本地钱包，覆盖 11 个国家和地区。
+     * 内置兜底配方：境外买家覆盖 11 个国家和地区。
      *
-     * <p>国内本币这半边不在这里造：平台自己的钱包通道没开可路由，
-     * 而且本地医院那部分本来就该由 HIS 收费台扫码产生，仿真器再补一笔就成了重复口径。
+     * <p>国内本币组合这里不放：它必须配境内商户号，而商户是进件出来的，
+     * 静态表编不出来。台账可用时由 {@link #loadRecipesFromLedger()} 从真实通道 × 商户生成。
      */
     private static final List<Recipe> RECIPES = List.of(
             new Recipe("MERUS0001", "US", "USD", "CARD", 1200, 48000),
@@ -100,6 +108,8 @@ public class PayFlowTrafficService {
      * 上面那张静态表只作兜底——真实商户是进件出来的，仿真不该自己编商户号。
      */
     private volatile List<Recipe> liveRecipes = List.of();
+    /** 台账里生效的境内商户号：国内本币单每笔现挑一家，城市才铺得开 */
+    private volatile List<String> domesticMerchants = List.of();
     private volatile LocalDateTime ledgerAt;
     private volatile String ledgerError;
     private volatile int ledgerMerchants;
@@ -168,12 +178,17 @@ public class PayFlowTrafficService {
         }
         try {
             refreshLedger();
+            // 一批里按 domestic-ratio 拆：先造国内本币（境内商户收境内买家），余下的才是跨境。
+            // 国内池为空（台账没开 CN 通道或没有境内商户）就整批走跨境，不至于空转。
+            List<Recipe> domestic = domesticPool();
+            double ratio = Math.min(1.0, Math.max(0.0, props.getPayFlow().getDomesticRatio()));
+            int quota = domestic.isEmpty() ? 0 : (int) Math.round(batch * ratio);
             int ok = 0;
             int wait = 0;
             int bad = 0;
             long start = System.currentTimeMillis();
             for (int i = 0; i < batch; i++) {
-                int state = place(pick());
+                int state = place(i < quota ? pickFrom(domestic) : pick());
                 if (state == 1) ok++;
                 else if (state == 2) wait++;
                 else bad++;
@@ -186,6 +201,7 @@ public class PayFlowTrafficService {
             out.put("code", 200);
             out.put("message", "已下单 " + batch + " 笔");
             out.put("batch", batch);
+            out.put("domestic", quota);
             out.put("captured", ok);
             out.put("pending", wait);
             out.put("failed", bad);
@@ -214,6 +230,7 @@ public class PayFlowTrafficService {
         out.put("lastSettleError", lastSettleError);
         // 台账口径：配方是不是来自平台真实商户/通道，一眼能看出来
         out.put("ledgerMerchants", ledgerMerchants);
+        out.put("domesticMerchants", domesticMerchants.size());
         out.put("ledgerChannels", ledgerChannels);
         out.put("recipes", liveRecipes.isEmpty() ? RECIPES.size() : liveRecipes.size());
         out.put("recipesFrom", liveRecipes.isEmpty() ? "内置兜底" : "平台台账");
@@ -273,7 +290,37 @@ public class PayFlowTrafficService {
         if (pool.isEmpty()) {
             pool = RECIPES;
         }
+        return pickFrom(pool);
+    }
+
+    private static Recipe pickFrom(List<Recipe> pool) {
         return pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+    }
+
+    /**
+     * 国内本币收单池：台账里「国家 = CN」的组合，全部配境内商户（merchantNo 为 null）。
+     *
+     * <p>本币优先：CN 通道只开了银联一条，支持的币种是 CNY 和 USD，
+     * 要是抽到 USD 那批，国内图上就变成美元单在飞，和「本币流转」的口径对不上。
+     */
+    private List<Recipe> domesticPool() {
+        if (domesticMerchants.isEmpty()) {
+            return List.of();
+        }
+        List<Recipe> pool = liveRecipes.isEmpty() ? RECIPES : liveRecipes;
+        List<Recipe> local = new ArrayList<>();
+        List<Recipe> other = new ArrayList<>();
+        for (Recipe r : pool) {
+            if (!"CN".equals(r.country())) {
+                continue;
+            }
+            if ("CNY".equals(r.currency())) {
+                local.add(r);
+            } else {
+                other.add(r);
+            }
+        }
+        return local.isEmpty() ? other : local;
     }
 
     // ------------------------------------------------------------------ 台账
@@ -323,15 +370,23 @@ public class PayFlowTrafficService {
         }
 
         List<String> merchants = new ArrayList<>();
+        List<String> cnMerchants = new ArrayList<>();
         for (var node : merchantResp.data()) {
             if (!"ACTIVE".equals(node.path("status").asText(""))) {
                 continue;
             }
             String no = node.path("merchantNo").asText("");
-            if (!no.isBlank()) {
-                merchants.add(no);
+            if (no.isBlank()) {
+                continue;
+            }
+            merchants.add(no);
+            // 境内主体单独留一份：国内本币单必须落到 CN 商户，
+            // chaipay 图上按商户名取城市，商户是境外主体就飞不出全国各地的线
+            if ("CN".equals(node.path("country").asText(""))) {
+                cnMerchants.add(no);
             }
         }
+        domesticMerchants = List.copyOf(cnMerchants);
         if (merchants.isEmpty()) {
             return List.of();
         }
@@ -384,7 +439,11 @@ public class PayFlowTrafficService {
                         continue;
                     }
                     long[] range = amountRange(currency);
-                    String merchantNo = merchants.get(merchantCursor++ % merchants.size());
+                    // 境内组合不绑死商户：每笔现挑一家 CN 商户，城市才铺得开；
+                    // 境外组合还是从商户池里轮流分，一个商户不至于被几千笔单压死
+                    String merchantNo = "CN".equals(country) && !cnMerchants.isEmpty()
+                            ? null
+                            : merchants.get(merchantCursor++ % merchants.size());
                     recipes.add(new Recipe(merchantNo, country, currency, method, range[0], range[1]));
                 }
             }
@@ -434,6 +493,16 @@ public class PayFlowTrafficService {
 
     /** @return 1=已请款 2=等买家验证 0=失败 */
     private int place(Recipe recipe) {
+        // 境内配方是「哪家境内商户都行」：现挑一家，订单就散到不同城市的商户上
+        String merchantNo = recipe.merchantNo();
+        if (merchantNo == null) {
+            List<String> pool = domesticMerchants;
+            if (pool.isEmpty()) {
+                lastError = "台账里没有生效的境内商户，国内本币单造不出来";
+                return 0;
+            }
+            merchantNo = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+        }
         long amountMinor = ThreadLocalRandom.current().nextLong(recipe.minMinor(), recipe.maxMinor() + 1);
         // 最小单位是整数，按 10 取整只是让金额看起来像人出的价，不影响账务
         amountMinor = Math.max(recipe.minMinor(), amountMinor / 10 * 10);
@@ -442,7 +511,7 @@ public class PayFlowTrafficService {
         String orderNo = "SO" + LocalDateTime.now().format(ORDER_DAY)
                 + "-" + String.format("%05d", seq.incrementAndGet());
         ObjectNode req = http.mapper().createObjectNode();
-        req.put("merchantNo", recipe.merchantNo());
+        req.put("merchantNo", merchantNo);
         req.put("orderNo", orderNo);
         req.put("amountMinor", amountMinor);
         req.put("currency", recipe.currency());

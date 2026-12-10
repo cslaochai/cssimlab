@@ -224,6 +224,10 @@ cs-sim:
     enabled: true
     auto: true
     base-url: http://localhost:8099
+    # 运营台接口（/api/payments、/api/settlements/run）要 JWT：用体验账号换令牌，
+    # 口令错或账号停用会表现在看板的 lastError 上，不再静默成 401
+    username: admin
+    password: "admin123"
     # 每批间隔秒数：太快会把当天流水堆成几万笔，太慢图上看不出资金在走
     tick-seconds: 12
     batch-size: 3

@@ -256,6 +256,9 @@ public class BizSimProperties {
         private int tickSeconds = 12;
         /** 每批下单笔数。 */
         private int batchSize = 3;
+        /** 运营台账号：下单/清算批都要 JWT，用体验账号一键登录换令牌。 */
+        private String username = "admin";
+        private String password = "admin123";
 
         public boolean isEnabled() {
             return enabled;
@@ -295,6 +298,22 @@ public class BizSimProperties {
 
         public void setBatchSize(int batchSize) {
             this.batchSize = batchSize;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+
+        public String getPassword() {
+            return password;
+        }
+
+        public void setPassword(String password) {
+            this.password = password;
         }
     }
 

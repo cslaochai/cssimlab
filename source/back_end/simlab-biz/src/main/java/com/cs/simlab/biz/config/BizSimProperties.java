@@ -65,6 +65,14 @@ public class BizSimProperties {
      */
     private List<Account> accounts = new ArrayList<>();
 
+    /**
+     * 账号登录不上时，按角色码 + 科室回 HIS 反查当前在职的人顶上。
+     *
+     * <p>配置里那份账号是快照，人调岗、离职之后快照就失真了；HIS 的 sys_employee_post 才是活数据。
+     * 顶不上（查不到、查到的也不在岗）就不补，照旧记一条 warn —— 少一个岗位好过错一个人。
+     */
+    private boolean directoryFill = true;
+
     /** 门诊链路的主数据与造号参数（排班、诊室、收费项目）。 */
     private Journey journey = new Journey();
 
@@ -88,6 +96,9 @@ public class BizSimProperties {
 
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
+
+    /** 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡，跨轮次推进。 */
+    private Emergency emergency = new Emergency();
 
     /** 手术室：当天铺台 + 按计划时段把台次推进到术中、完成，公告屏才有东西可动。 */
     private Operation operation = new Operation();
@@ -136,6 +147,14 @@ public class BizSimProperties {
         this.inpatientWard = inpatientWard;
     }
 
+    public Emergency getEmergency() {
+        return emergency;
+    }
+
+    public void setEmergency(Emergency emergency) {
+        this.emergency = emergency;
+    }
+
     public Operation getOperation() {
         return operation;
     }
@@ -182,6 +201,14 @@ public class BizSimProperties {
 
     public void setAccounts(List<Account> accounts) {
         this.accounts = accounts;
+    }
+
+    public boolean isDirectoryFill() {
+        return directoryFill;
+    }
+
+    public void setDirectoryFill(boolean directoryFill) {
+        this.directoryFill = directoryFill;
     }
 
     public Journey getJourney() {
@@ -1098,6 +1125,13 @@ public class BizSimProperties {
         /** 夜间（21:00~07:00）把常规单升级为急送的概率。 */
         private double nightUrgentRatio = 0.5;
         /**
+         * 发起人账号池：真实配送单来自各站点的人，不是一个超级账号发全院。
+         * 配了池子就每单随机挑一个账号的身份建单（口令统一走 cs-sim.password），
+         * 这样每个账号的「我的配送单」只有自己那几张，不会是几百张压在一个人头上。
+         * 留空 = 沿用 cs-sim.username 单账号建单（原行为）。
+         */
+        private List<String> requesters = new ArrayList<>();
+        /**
          * 配送线路池：发起站、取货点、收货点都用 HIS 站点主数据的站点编码（biz_robot_station.station_code）。
          * 楼层、来源类型、总重都由 HIS 按站点和品类算，仿真侧不重复维护。
          */
@@ -1121,6 +1155,8 @@ public class BizSimProperties {
         public void setBacklogRatio(double backlogRatio) { this.backlogRatio = backlogRatio; }
         public double getNightUrgentRatio() { return nightUrgentRatio; }
         public void setNightUrgentRatio(double nightUrgentRatio) { this.nightUrgentRatio = nightUrgentRatio; }
+        public List<String> getRequesters() { return requesters; }
+        public void setRequesters(List<String> requesters) { this.requesters = requesters; }
         public List<Trip> getTrips() { return trips; }
         public void setTrips(List<Trip> trips) { this.trips = trips; }
 
@@ -1697,5 +1733,94 @@ public class BizSimProperties {
             return java.util.Arrays.stream(rooms.split(","))
                     .map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
         }
+    }
+
+    /**
+     * 急诊动线参数。
+     *
+     * <p>急诊不是「一次跑完」的就诊：登记完要候诊，候诊期间可能复评上调级别，接诊之后又分
+     * 留观/转住院/离院/死亡四条出口，留观还要跨小时占床。所以这里配的是状态机的节奏与配比，
+     * 而不是单条链路的步骤开关。
+     */
+    public static class Emergency {
+        /** 总开关：关掉不登记、不推进。 */
+        private boolean enabled = false;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（秒）：候诊/诊治的压缩时长都在这个量级。 */
+        private int tickSeconds = 30;
+
+        /** 接诊科室：急诊内科。分诊护士与急诊医生都是本科室数据范围。 */
+        private long deptId = 19580048L;
+        private String deptName = "急诊内科";
+
+        /** 同时在诊（未闭环）上限：留观床与医生精力是硬约束。 */
+        private int maxInFlight = 6;
+        /** 每轮最多登记几位。 */
+        private int newPerRound = 1;
+
+        /** 分级配比：I 级濒危 / II 级危重 / III 级急症，剩下按 IV 级非急症。 */
+        private double level1Ratio = 0.03;
+        private double level2Ratio = 0.12;
+        private double level3Ratio = 0.55;
+
+        /** 候诊压缩时长（秒）：I 级应即刻接诊，这里只留出「看一眼再点接诊」的间隔。 */
+        private int waitSeconds = 90;
+        /** 接诊到处置的压缩时长（秒）。 */
+        private int treatSeconds = 120;
+        /** 留观观察多久（分钟）再决定转住院或离院。 */
+        private int observeMinutes = 60;
+
+        /** 候诊期间复评的概率：复评只升不降，用来造「级别改过、有流水」的病例。 */
+        private double reevalRatio = 0.25;
+
+        /** 接诊后的出口配比：留观 / 转住院 / 死亡，剩下按离院。 */
+        private double observeRatio = 0.22;
+        private double admitRatio = 0.18;
+        private double deathRatio = 0.02;
+
+        /** 单步失败冷却（分钟）：别每轮撞同一个报错。 */
+        private int cooldownMinutes = 15;
+        /** 连续多少轮回读 HIS 查不到该急诊记录，按失联兜底收尾。 */
+        private int maxNotFoundRounds = 3;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickSeconds() { return tickSeconds; }
+        public void setTickSeconds(int tickSeconds) { this.tickSeconds = tickSeconds; }
+        public long getDeptId() { return deptId; }
+        public void setDeptId(long deptId) { this.deptId = deptId; }
+        public String getDeptName() { return deptName; }
+        public void setDeptName(String deptName) { this.deptName = deptName; }
+        public int getMaxInFlight() { return maxInFlight; }
+        public void setMaxInFlight(int maxInFlight) { this.maxInFlight = maxInFlight; }
+        public int getNewPerRound() { return newPerRound; }
+        public void setNewPerRound(int newPerRound) { this.newPerRound = newPerRound; }
+        public double getLevel1Ratio() { return level1Ratio; }
+        public void setLevel1Ratio(double level1Ratio) { this.level1Ratio = level1Ratio; }
+        public double getLevel2Ratio() { return level2Ratio; }
+        public void setLevel2Ratio(double level2Ratio) { this.level2Ratio = level2Ratio; }
+        public double getLevel3Ratio() { return level3Ratio; }
+        public void setLevel3Ratio(double level3Ratio) { this.level3Ratio = level3Ratio; }
+        public int getWaitSeconds() { return waitSeconds; }
+        public void setWaitSeconds(int waitSeconds) { this.waitSeconds = waitSeconds; }
+        public int getTreatSeconds() { return treatSeconds; }
+        public void setTreatSeconds(int treatSeconds) { this.treatSeconds = treatSeconds; }
+        public int getObserveMinutes() { return observeMinutes; }
+        public void setObserveMinutes(int observeMinutes) { this.observeMinutes = observeMinutes; }
+        public double getReevalRatio() { return reevalRatio; }
+        public void setReevalRatio(double reevalRatio) { this.reevalRatio = reevalRatio; }
+        public double getObserveRatio() { return observeRatio; }
+        public void setObserveRatio(double observeRatio) { this.observeRatio = observeRatio; }
+        public double getAdmitRatio() { return admitRatio; }
+        public void setAdmitRatio(double admitRatio) { this.admitRatio = admitRatio; }
+        public double getDeathRatio() { return deathRatio; }
+        public void setDeathRatio(double deathRatio) { this.deathRatio = deathRatio; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+        public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
+        public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
     }
 }

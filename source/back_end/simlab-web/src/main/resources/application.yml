@@ -6,6 +6,12 @@ spring:
   application:
     name: 仿真实验室 SimLab
 
+  # 账号清单单独一份文件：jar 内的是快照，启动目录下的 accounts.yaml 优先（改账号不用重打包）。
+  config:
+    import:
+      - optional:classpath:accounts.yaml
+      - optional:file:./accounts.yaml
+
   # 仿真留痕独立库：只存实例/环节/设备快照/日聚合，不连 HIS 业务库。
   # 高频设备遥测仍走 MQTT → HIS IoT / TDengine，这里不重复存曲线。
   datasource:
@@ -247,70 +253,8 @@ cs-sim:
   default-concurrency: 50
   default-minutes: 10
 
-  # 门诊链路要跨五个岗位，一个账号走不完：各个角色一个账号，同一口令
-  accounts:
-    - role: admin
-      username: admin          # 补号/审核排班要管理员角色
-    - role: cashier
-      username: fengxuejing    # 财务科 收费员
-    - role: insurance
-      username: gujufen        # 医保结算员（预结算/正式结算/报盘/撤销要 finance:insurance:edit|delete，收费员没有）
-    - role: registrar
-      username: fengxuejing    # 挂号与收费同窗：opd:appointments:add 只在收费员(10015)，导诊(10018) 不挂号
-    - role: doctor
-      username: wangyong       # 心血管内科 医生（异常用例兜底用；排班矩阵里的医生按科室单独登录）
-    - role: pharmacist
-      username: yangsufen      # 门诊西药房 药剂师
-    - role: warehouse
-      username: qujianguo      # 药库 药库管理员（建调拨单/建库存批，收发仍由药剂师确认）
-    - role: respdoc
-      username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
-    - role: clinical
-      username: xuedonglu      # 临床药师（处方审核权限）
-    - role: itadmin
-      username: jianglinhao    # 信息科管理员（签名证书办理/吊销）
-    - role: hr
-      username: tanxiangli     # 医务调配员（员工管理新增/离职；发离职备案前先切到 10045 岗位）
-    - role: lab
-      username: yaoyue         # 医学检验科 检验技师
-    - role: bloodbank
-      username: hexiuyuan      # 输血科 检验技师（配血/发血/血袋台账）
-    - role: medtech
-      username: mayujuan       # 病理科 医技人员（血库入库/发血权限目前只授了 10017）
-    - role: inspection
-      username: guyajuan       # 超声医学科 检查技师
-    - role: radiodoc
-      username: cenlinyue      # 放射科 诊断医师（书写检查报告）
-    - role: radioaudit
-      username: lizhizheng     # 放射科 诊断医师（审核报告）
-    - role: scheduler
-      username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
-    - role: outpatient
-      username: liudonglin     # 门诊办（审核发布排班）
-    - role: nurse
-      username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
-    - role: nurse2
-      username: kangqindan     # 心血管内科 护士（双人核对里的第二人，必须与第一人不同）
-    # 设备共享调配换机动线：病区护士申请 → 护士长审批 → 设备科发放
-    - role: assetnurse
-      username: denghui        # 神经内科 护士（发起借用申请 asset:deviceRental:apply）
-    - role: headnurse
-      username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
-    - role: asset
-      username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
-    # 手术室链路全靠手术室护士（10042）：申请/排台/术前核对/开台/完成都是 ipd:surgery:add/edit，
-    # 只有麻醉医师 10041 与手术室护士 10042 有。护士本人没有手术技术授权，但手术单上的
-    # 「申请人」落的是 teams 里那位术者（代录），医务科的准入闸校验术者资质，不校验录单的人。
-    - role: anesthesia
-      username: yuanfengzhi    # 麻醉科 袁凤芝（麻醉授权 4 级）：排台指定麻醉医师
-    - role: surgeon
-      username: xiaoweicai     # 普通外科 肖卫才（手术授权 4 级）：teams 的首位术者
-    - role: surgerynurse
-      username: wenchengyan    # 手术室 巡回护士 温晟岩（ipd:surgery:add/edit，代术者开单）
-    # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
-    # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
-    # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
-    # 顶出来的 403 会污染走查结论。
+  # 岗位账号拆到 accounts.yaml（cs-sim.accounts）：账号是数据，不跟地址、参数一起改。
+  # 配置里的用户名只当兜底，登录失败时按角色码 + 科室回 HIS 查当前在岗的人。
 
   # ───────────── 住院在院状态机：跨轮次推进在院患者 ─────────────
   # 真实住院不是点一下从入院到出院：入院后跨班次陆续开嘱、校对、评估、护理巡视、执行计费，
@@ -325,6 +269,32 @@ cs-sim:
     discharge-after-hours: 2      # 入院满多少小时才允许结算出院；要贴近真实可调到 24~72
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
+
+  # ───────────── 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡 ─────────────
+  # 急诊不是一口气跑完的门诊：登记完要候诊，候诊期间可能复评上调分级，接诊后分四条出口，
+  # 留观还要跨小时占床。所以按 tick 轮次推进，临床事实以 HIS 为准，仿真侧只存编排上下文。
+  emergency:
+    enabled: true                 # 关掉不登记、不推进
+    auto: true                    # 开机自动巡检
+    tick-seconds: 30              # 巡检间隔：候诊/诊治的压缩时长都在这个量级
+    dept-id: 19580048             # 急诊内科（分诊护士与急诊医生都是本科室数据范围）
+    dept-name: 急诊内科
+    max-in-flight: 6              # 同时未闭环上限：留观床与医生精力是硬约束
+    new-per-round: 1              # 每轮最多登记几位
+    # 分级配比：I 级濒危 / II 级危重 / III 级急症，剩下按 IV 级非急症
+    level1-ratio: 0.03
+    level2-ratio: 0.12
+    level3-ratio: 0.55
+    wait-seconds: 90              # 候诊压缩时长（真实是分级时限，演示里压缩）
+    treat-seconds: 120            # 接诊到处置的压缩时长
+    observe-minutes: 60           # 留观观察多久再决定转住院或离院
+    reeval-ratio: 0.25            # 候诊期间复评上调的概率（只升不降，产复评流水）
+    # 接诊后的出口配比：留观 / 转住院 / 死亡，剩下按离院
+    observe-ratio: 0.22
+    admit-ratio: 0.18
+    death-ratio: 0.02
+    cooldown-minutes: 15          # 单步失败冷却
+    max-not-found-rounds: 3       # 连续多少轮回读查无此记录，按失联兜底收尾
 
   # ───────────── 手术室：滚动排台 + 按计划时段推进台次 ─────────────
   # 手术室公告屏只读 HIS 的手术申请单（biz_operation_apply）。排台不是早上排死一班，
@@ -1160,6 +1130,21 @@ cs-sim:
     interval-max-seconds: 45
     backlog-ratio: 1.5          # 在途单（待调度+已派单+配送中）不超过车队台数×该比例；1.5=10 台最多排 15 单
     night-urgent-ratio: 0.5     # 夜间把常规单升级为急送的概率
+    # 发起人账号池：每单随机挑一个身份建单（口令统一走 cs-sim.password = 123456）。
+    # 所有单都挂一个账号时，那个账号的「我的配送单」会堆几百张，别人浮窗里全是空的；
+    # 这些是各病区护士/护士长（role 3/10，都有 iot:robotDispatch:apply），配的是真实在岗账号。
+    # 留空 = 退回 cs-sim.username 单账号建单。
+    requesters:
+      - yangqinyun      # 杨琴云 · 呼吸内科
+      - jiangjingjing   # 江静晶 · 消化内科
+      - kangqindan      # 康琴丹 · 心血管内科
+      - jinyingwei      # 金颖薇 · 神经内科
+      - luojingyu       # 罗晶玉 · 内分泌科
+      - shenxiaomei     # 沈晓梅 · 肾内科
+      - dongpingyu      # 董萍玉 · 血液内科
+      - yuyanting       # 于燕婷 · 老年病科
+      - qinjingna       # 秦静娜 · 普通外科
+      - dongjingjuan    # 董静娟 · 骨科
     # 线路池按站点编码配（HIS biz_robot_station.station_code）；楼层、来源类型、总重由 HIS 推导
     trips:
       - apply-station-code: ST-1F-PIVAS

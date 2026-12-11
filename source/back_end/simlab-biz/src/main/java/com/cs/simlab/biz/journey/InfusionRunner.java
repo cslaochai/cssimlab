@@ -98,7 +98,8 @@ public final class InfusionRunner {
                     data, steps);
         }
 
-        Persona persona = PersonaFactory.next();
+        // 门诊输液室归口心血管内科，收的是成人患者；儿童输液在小儿输液区，不在这个闭环里
+        Persona persona = PersonaFactory.next(16, 85);
         int age = Period.between(persona.birthDate(), LocalDate.now()).getYears();
         data.put("patientName", persona.name());
         data.put("age", age);

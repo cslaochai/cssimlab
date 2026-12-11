@@ -55,6 +55,10 @@ public final class RolePool {
             Map.entry("surgerynurse", "10042"),
             // 普通外科主诊医师：主刀与申请同一个人时用（手术分级授权在医务科台账）
             Map.entry("surgeon", "10013"),
+            // 急诊动线两个岗位：分诊护士(10054) 管登记/复评/交班，急诊医生(10019) 管接诊与转归。
+            // 两个角色都是本科室数据范围，跨科登记会被 HIS 判越权。
+            Map.entry("ertriage", "10054"),
+            Map.entry("erdoctor", "10019"),
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
             Map.entry("outpatient", "10035"),
@@ -77,13 +81,16 @@ public final class RolePool {
             accounts = List.of(defaultAdmin(props));
         }
         java.util.Set<String> logged = new java.util.LinkedHashSet<>();
+        // 配置里的账号是快照：人调岗、离职之后就对不上了，登录失败时回 HIS 查一次当前在岗的人
+        PostDirectory dir = props.isDirectoryFill()
+                ? new PostDirectory(http, auth, props.getUsername(), props.getPassword()) : null;
         for (BizSimProperties.Account acc : accounts) {
             String role = acc.getRole() == null ? "admin" : acc.getRole();
             String roleCode = acc.getRoleCode() == null ? ROLE_CODES.get(role) : acc.getRoleCode();
             String pwd = acc.getPassword() == null || acc.getPassword().isBlank()
                     ? props.getPassword() : acc.getPassword();
             try {
-                RoleSession s = loginAs(http, auth, acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
+                RoleSession s = loginWithFallback(http, auth, dir, acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
                 pool.byRole.computeIfAbsent(role, k -> new ArrayList<>()).add(s);
                 logged.add(role + "@" + acc.getUsername());
                 if ("10020".equals(roleCode)) {
@@ -94,7 +101,7 @@ public final class RolePool {
                 log.warn("岗位 {}（{}）登录/切岗失败：{}", role, acc.getUsername(), e.getMessage());
             }
         }
-        pool.buildClinics(props, http, auth, logged, rosterDepts);
+        pool.buildClinics(props, http, auth, dir, logged, rosterDepts);
         return pool;
     }
 
@@ -104,7 +111,7 @@ public final class RolePool {
      * <p>这些账号不写在 accounts 里，而是跟排班矩阵一起维护——科室一加，账号跟着加，
      * 不会出现「排了班但没人能叫号」的半截状态。
      */
-    private void buildClinics(BizSimProperties props, JsonHttp http, AuthClient auth,
+    private void buildClinics(BizSimProperties props, JsonHttp http, AuthClient auth, PostDirectory dir,
                               java.util.Set<String> logged, List<BizSimProperties.Journey.Dept> rosterDepts) {
         List<BizSimProperties.Journey.Dept> depts = rosterDepts == null || rosterDepts.isEmpty()
                 ? props.getJourney().getDepts() : rosterDepts;
@@ -113,7 +120,8 @@ public final class RolePool {
             if (dept.getTriageUsername() != null && !dept.getTriageUsername().isBlank()
                     && logged.add("triage@" + dept.getTriageUsername())) {
                 try {
-                    RoleSession s = loginAs(http, auth, dept.getTriageUsername(), pwd, "triage", "10020", dept.getId());
+                    RoleSession s = loginWithFallback(http, auth, dir, dept.getTriageUsername(), pwd,
+                            "triage", "10020", dept.getId());
                     byRole.computeIfAbsent("triage", k -> new ArrayList<>()).add(s);
                     triageByDept.putIfAbsent(dept.getId(), s);
                     log.info("分诊护士已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
@@ -126,7 +134,7 @@ public final class RolePool {
             String schedKey = "scheduler@" + dept.getId() + "@" + schedUser;
             if (schedUser != null && !schedUser.isBlank() && logged.add(schedKey)) {
                 try {
-                    RoleSession s = loginAs(http, auth, schedUser, pwd, "scheduler", "10038", dept.getId());
+                    RoleSession s = loginWithFallback(http, auth, dir, schedUser, pwd, "scheduler", "10038", dept.getId());
                     byRole.computeIfAbsent("scheduler", k -> new ArrayList<>()).add(s);
                     schedulerByDept.putIfAbsent(dept.getId(), s);
                     log.info("科室排班员已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
@@ -140,13 +148,47 @@ public final class RolePool {
                     continue;
                 }
                 try {
-                    RoleSession s = loginAs(http, auth, user, pwd, "doctor", "10013", dept.getId());
+                    RoleSession s = loginWithFallback(http, auth, dir, user, pwd, "doctor", "10013", dept.getId());
                     byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
                     log.info("出诊医生已就绪：{}（{}）", s.realName(), dept.getName());
                 } catch (Exception e) {
                     log.warn("出诊医生 {}（{}）登录/切岗失败：{}", user, dept.getName(), e.getMessage());
                 }
             }
+        }
+    }
+
+    /**
+     * 先按配置的账号登录；登不上（离职、停用、岗位被撤）就回 HIS 查同角色同科室当前在岗的人再试一次。
+     *
+     * <p>配置里没写账号的岗位也走这里：按角色码 + 科室从 HIS 取第一个在职的人。
+     * 补不上就抛原来的异常，由调用方记一条 warn —— 一个岗位空着，比拿错人顶出 403 干净。
+     */
+    private static RoleSession loginWithFallback(JsonHttp http, AuthClient auth, PostDirectory dir,
+                                                 String username, String password, String role,
+                                                 String roleCode, Long deptId) {
+        if (username == null || username.isBlank()) {
+            if (dir == null) {
+                throw new IllegalStateException("未配账号，且已关闭自动补位");
+            }
+            String filled = dir.findUsername(roleCode, deptId, null);
+            if (filled == null) {
+                throw new IllegalStateException("未配账号，HIS 里也没有在岗的 " + roleCode);
+            }
+            log.info("岗位 {} 未配账号，按角色码 {} 从 HIS 取到 {}（科室 {}）", role, roleCode, filled, deptId);
+            return loginAs(http, auth, filled, password, role, roleCode, deptId);
+        }
+        try {
+            return loginAs(http, auth, username, password, role, roleCode, deptId);
+        } catch (RuntimeException first) {
+            String filled = dir == null ? null : dir.findUsername(roleCode, deptId, username);
+            if (filled == null) {
+                throw first;
+            }
+            RoleSession s = loginAs(http, auth, filled, password, role, roleCode, deptId);
+            log.warn("岗位 {}（{}）登录/切岗失败（{}），改用 HIS 当前在岗的 {}",
+                    role, username, first.getMessage(), filled);
+            return s;
         }
     }
 

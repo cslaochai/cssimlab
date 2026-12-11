@@ -76,6 +76,7 @@ const navGroups = [
     title: '业务链路',
     items: [
       { path: '/journey', label: '门诊链路', icon: 'FirstAidKit' },
+      { path: '/emergency', label: '急诊动线', icon: 'AlarmClock' },
       { path: '/infusion', label: '输液室', icon: 'Droplet' },
       { path: '/robot', label: '机器人调度', icon: 'Van' },
     ],

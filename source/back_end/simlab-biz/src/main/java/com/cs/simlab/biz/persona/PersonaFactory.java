@@ -292,12 +292,53 @@ public final class PersonaFactory {
 
     public static Persona next(Random r) {
         int gender = r.nextInt(100) < 51 ? 1 : 2;
-        LocalDate birth = birthDate(r);
+        return build(r, gender, birthDate(r));
+    }
+
+    /**
+     * 指定年龄段造人：住院、门诊输液这类「科室已经定死」的动线用。
+     *
+     * <p>呼吸内科病区收进来一个两岁半的肺炎患儿，家属签字的床位卡上写着成人床——这种事在
+     * 真实医院里会被当成数据错乱。既然科室不换，人就得在科室收治的年龄段里挑。
+     */
+    public static Persona next(int minAge, int maxAge) {
+        Random r = ThreadLocalRandom.current();
+        int gender = r.nextInt(100) < 51 ? 1 : 2;
+        int age = minAge + r.nextInt(Math.max(1, maxAge - minAge + 1));
+        return build(r, gender, LocalDate.now().minusYears(age).minusDays(r.nextInt(365)));
+    }
+
+    /**
+     * 按科室造人：号源落在哪个科室，这个人就该是那个科室看得见的那一类人。
+     *
+     * <p>老年病科不会有三岁患者，产科不会有男患者，新生儿科的年龄按天算——这些不是「优化」，
+     * 是分诊台第一眼就能看出来的东西。年龄还决定名字的年代感（老一辈建国、00 后梓涵）和
+     * 身份证生日，所以顺序必须是先定科室、再定时辰八字，最后拼身份证。
+     */
+    public static Persona forDept(String deptName) {
+        Random r = ThreadLocalRandom.current();
+        DeptProfile profile = DeptProfile.of(deptName);
+        int gender = r.nextInt(100) < profile.malePercent() ? 1 : 2;
+        LocalDate birth = profile.birthDate(r);
+        // 产科、生殖医学中心的患者建档时就是已婚：未婚青年写「婚后未育 1 年」对不上
+        int fixedMarital = profile.requiresMarried() && DeptProfile.ageOf(birth) >= 20 ? 1 : -1;
+        return build(r, gender, birth, fixedMarital);
+    }
+
+    /** 性别、生日定下来之后的公共拼装：区县、姓名、身份证、手机号、婚姻职业血型。 */
+    private static Persona build(Random r, int gender, LocalDate birth) {
+        return build(r, gender, birth, -1);
+    }
+
+    /**
+     * @param fixedMarital 指定的婚姻状况（0/1/2/3），-1 表示按年龄随机
+     */
+    private static Persona build(Random r, int gender, LocalDate birth, int fixedMarital) {
         Region region = region(r);
         String name = name(r, gender, birth.getYear());
         String idCard = idCard(r, birth, gender, region.areaCode());
         String phone = phone(r);
-        int marital = maritalStatus(r, birth);
+        int marital = fixedMarital >= 0 ? fixedMarital : maritalStatus(r, birth);
         String occupation = occupation(r, birth);
         String blood = BLOOD_TYPES[pick(r, BLOOD_WEIGHTS)];
         String nation = NATIONS[pick(r, NATION_WEIGHTS)];
@@ -401,6 +442,16 @@ public final class PersonaFactory {
             return 0;
         }
         int hit = r.nextInt(100);
+        if (age >= 70) {
+            // 这个年纪的人几乎都成过家，丧偶比例明显上升；「七十多岁未婚」是极少数
+            if (hit < 8) {
+                return 0;
+            }
+            if (hit < 66) {
+                return 1;
+            }
+            return hit < 74 ? 2 : 3;
+        }
         if (hit < 62) {
             return 1;
         }

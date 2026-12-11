@@ -20,6 +20,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
@@ -65,6 +67,16 @@ public class RobotDispatchDemandService {
 
     private final List<Map<String, Object>> recent = new CopyOnWriteArrayList<>();
     private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
+
+    /**
+     * 发起人账号池：账号 → 会话，登录一次全程复用。
+     *
+     * <p>订单的 requester_id 取自 token，所以「我的配送单」按发起人收口——一个账号发全院，
+     * 站点岗位打开浮窗就是几百张单。按池子随机挑人，每人的单量才像真实病区。
+     */
+    private final Map<String, Session> requesterSessions = new ConcurrentHashMap<>();
+    /** 登录失败过的账号：不再逐单重试，免得每单一次登录风暴。 */
+    private final Set<String> requesterDown = ConcurrentHashMap.newKeySet();
 
     public RobotDispatchDemandService(BizSimProperties props, SimPersistService persist) {
         this.props = props;
@@ -145,6 +157,7 @@ public class RobotDispatchDemandService {
     private void createOrder(BizSimProperties.RobotDispatch.Trip trip) {
         ensureLogin();
         BizSimProperties.RobotDispatch cfg = props.getRobotDispatch();
+        Requester requester = pickRequester();
 
         int priority = trip.getPriority();
         if (isNight() && priority == 1 && ThreadLocalRandom.current().nextDouble() < cfg.getNightUrgentRatio()) {
@@ -179,7 +192,7 @@ public class RobotDispatchDemandService {
         body.put("autoAssign", true);
         body.put("remark", "仿真需求发生器：" + applyName + " 发起配送");
 
-        CallResult r = postWithRelogin("/iot/robotDispatch/create", body.toString());
+        CallResult r = postWithRelogin("/iot/robotDispatch/create", body.toString(), requester.session());
         if (!r.transportOk() || r.bizCode() != 200) {
             failed.increment();
             addFailure(trip.getGoodsName(), "建单", r.bizCode() + " " + r.message());
@@ -196,9 +209,10 @@ public class RobotDispatchDemandService {
                 orderNo = r.data().asText("");
             }
         }
-        persistOrder(trip, priority, loadKg, orderNo, r, applyName, fromName, toName);
+        persistOrder(trip, priority, loadKg, orderNo, r, applyName, fromName, toName, requester.username());
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("at", HHMM.format(LocalTime.now()));
+        m.put("requester", requester.username());
         m.put("source", applyName);
         m.put("goodsType", trip.getGoodsType());
         m.put("goodsName", trip.getGoodsName());
@@ -214,6 +228,48 @@ public class RobotDispatchDemandService {
         recent.add(0, m);
         while (recent.size() > 40) {
             recent.remove(recent.size() - 1);
+        }
+    }
+
+    // ── 发起人账号池 ────────────────────────────────────────
+
+    /** 一次建单用的身份：账号名给人看，会话给请求用。 */
+    private record Requester(String username, Session session) {
+    }
+
+    /**
+     * 随机挑一个发起人身份建单。
+     *
+     * <p>订单的 requester_id 取自 token，一个账号发全院会让那个账号的「我的配送单」堆几百张、
+     * 别人的浮窗却是空的。池子为空或全部登录失败时退回主账号，流量不为一个账号的口令问题停摆。
+     */
+    private Requester pickRequester() {
+        List<String> pool = props.getRobotDispatch().getRequesters();
+        List<String> alive = new ArrayList<>();
+        if (pool != null) {
+            for (String u : pool) {
+                if (u != null && !u.isBlank() && !requesterDown.contains(u)) {
+                    alive.add(u);
+                }
+            }
+        }
+        if (alive.isEmpty()) {
+            return new Requester(props.getUsername(), session);
+        }
+        String username = alive.get(ThreadLocalRandom.current().nextInt(alive.size()));
+        Session cached = requesterSessions.get(username);
+        if (cached != null) {
+            return new Requester(username, cached);
+        }
+        try {
+            Session s = auth.login(username, props.getPassword());
+            requesterSessions.put(username, s);
+            log.info("发起人账号 {} 已登录（池内 {} 个）", username, pool.size());
+            return new Requester(username, s);
+        } catch (Exception e) {
+            requesterDown.add(username);
+            log.warn("发起人账号 {} 登录失败，本轮改用主账号：{}", username, e.getMessage());
+            return new Requester(props.getUsername(), session);
         }
     }
 
@@ -263,13 +319,15 @@ public class RobotDispatchDemandService {
      * 终态由 {@link #reconcileRobot(JsonNode)} 对账回写。
      */
     private void persistOrder(BizSimProperties.RobotDispatch.Trip trip, int priority, double loadKg,
-                              String orderNo, CallResult r, String applyName, String fromName, String toName) {
+                              String orderNo, CallResult r, String applyName, String fromName, String toName,
+                              String requester) {
         if (persist == null) {
             return;
         }
         try {
             String title = trip.getGoodsName() + "（" + fromName + " → " + toName + "）";
             Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("requester", requester);
             detail.put("applyStationCode", trip.getApplyStationCode());
             detail.put("fromStationCode", trip.getFromStationCode());
             detail.put("toStationCode", trip.getToStationCode());
@@ -416,7 +474,19 @@ public class RobotDispatchDemandService {
     }
 
     private CallResult postWithRelogin(String path, String body) {
-        CallResult r = http.post(path, session.token(), body);
+        return postWithRelogin(path, body, session);
+    }
+
+    /**
+     * 用指定身份 POST：发起人账号没有 {@code iot:robotDispatch:apply} 时退回主账号建单，
+     * 一个账号缺权不该让整条仿真流量停摆。
+     */
+    private CallResult postWithRelogin(String path, String body, Session as) {
+        CallResult r = http.post(path, as.token(), body);
+        if (as != session && (r.bizCode() == 401 || r.bizCode() == 403)) {
+            log.warn("发起人身份被拒（{} {}），改由主账号建单", r.bizCode(), r.message());
+            return postWithRelogin(path, body, session);
+        }
         if ((r.bizCode() == 401 || r.bizCode() == 403) && session != null) {
             invalidateSession();
             ensureLogin();
@@ -460,6 +530,7 @@ public class RobotDispatchDemandService {
         conf.put("backlogRatio", cfg.getBacklogRatio());
         conf.put("nightUrgentRatio", cfg.getNightUrgentRatio());
         conf.put("trips", cfg.getTrips().size());
+        conf.put("requesters", cfg.getRequesters() == null ? 0 : cfg.getRequesters().size());
         m.put("config", conf);
         Map<String, Object> metrics = new LinkedHashMap<>();
         metrics.put("created", created.sum());

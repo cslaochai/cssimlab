@@ -48,6 +48,28 @@ public class JsonHttp implements AutoCloseable {
         return send(b.build());
     }
 
+    /**
+     * 带自定义请求头的 POST：个别接口要求额外的运营说明头（如 X-Ops-Reason），
+     * 头值只能是 ASCII，中文会直接被 JDK 拒发。
+     */
+    public CallResult post(String path, String token, String body, String headerName, String headerValue) {
+        HttpRequest.Builder b = request(path, token)
+                .header("Content-Type", "application/json")
+                .header(headerName, headerValue)
+                .POST(HttpRequest.BodyPublishers.ofString(body == null ? "{}" : body, StandardCharsets.UTF_8));
+        return send(b.build());
+    }
+
+    /**
+     * 表单 POST：开放平台网关（下单/付款/退款）按 form 收参，发 JSON 会直接 415。
+     */
+    public CallResult postForm(String path, String form) {
+        HttpRequest.Builder b = request(path, null)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form == null ? "" : form, StandardCharsets.UTF_8));
+        return send(b.build());
+    }
+
     public CallResult get(String path, String token) {
         HttpRequest.Builder b = request(path, token).GET();
         return send(b.build());

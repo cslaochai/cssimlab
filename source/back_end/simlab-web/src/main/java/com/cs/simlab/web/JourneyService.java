@@ -318,7 +318,7 @@ public class JourneyService {
     public synchronized Map<String, Object> once() {
         init();
         attempted.increment();
-        JourneyRunner.Trace t = runner.run(PersonaFactory.next(), true, random.nextBoolean());
+        JourneyRunner.Trace t = runner.run(true, random.nextBoolean());
         account(t);
         persistTrace(t);
         Map<String, Object> m = new LinkedHashMap<>();
@@ -707,7 +707,7 @@ public class JourneyService {
             attempted.increment();
             JourneyRunner.Trace t;
             try {
-                t = runner.run(PersonaFactory.next(), true, random.nextBoolean());
+                t = runner.run(true, random.nextBoolean());
             } catch (Exception e) {
                 pushFailure("异常", e.getMessage());
                 sleep(1000);

@@ -18,8 +18,10 @@ import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.SlotInfo;
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import com.cs.simlab.biz.persona.Vitals;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -189,10 +191,10 @@ public final class EdgeScenarios {
     }
 
     JourneyRunner.Trace runWithCapacity(boolean withLab, boolean withInspection) {
-        JourneyRunner.Trace t = this.runner.run(PersonaFactory.next(), withLab, withInspection);
+        JourneyRunner.Trace t = this.runner.run(withLab, withInspection);
         if (!t.success() && t.failedReason() != null && t.failedReason().contains("约满")) {
             this.master.growCapacityNow(this.pool.one("scheduler"), this.pool.one("outpatient"), this.pool.registrar());
-            t = this.runner.run(PersonaFactory.next(), withLab, withInspection);
+            t = this.runner.run(withLab, withInspection);
         }
         return t;
     }
@@ -473,7 +475,12 @@ public final class EdgeScenarios {
         c.deptName = slot.deptName();
         c.doctorId = slot.doctorId();
         c.doctorName = slot.doctorName();
-        c.persona = PersonaFactory.next();
+        c.persona = PersonaFactory.forDept(c.deptName);
+        c.age = DeptProfile.ageOf(c.persona.birthDate());
+        c.profile = DeptProfile.of(c.deptName);
+        c.visit = c.profile.visit(c.persona.gender(), java.util.concurrent.ThreadLocalRandom.current());
+        c.vitals = Vitals.of(c.persona.birthDate(), c.persona.gender(), c.visit.diagnosis().contains("炎")
+                || c.visit.diagnosis().contains("感染"), java.util.concurrent.ThreadLocalRandom.current());
         ObjectNode p = this.http.mapper().createObjectNode();
         p.put("patientName", c.persona.name());
         p.put("gender", c.persona.gender());
@@ -577,16 +584,16 @@ public final class EdgeScenarios {
         }
         ObjectNode t = this.http.mapper().createObjectNode();
         t.put("queueId", c.queueId);
-        t.put("temperature", 36.5);
-        t.put("pulse", 78);
-        t.put("respiration", 18);
-        t.put("systolicBp", 120);
-        t.put("diastolicBp", 78);
+        t.put("temperature", Double.parseDouble(c.vitals.temperature()));
+        t.put("pulse", c.vitals.pulse());
+        t.put("respiration", c.vitals.respiration());
+        t.put("systolicBp", c.vitals.systolic());
+        t.put("diastolicBp", c.vitals.diastolic());
         t.put("spo2", 98);
-        t.put("height", 168);
-        t.put("weight", 62);
+        t.put("height", c.vitals.height());
+        t.put("weight", c.vitals.weight());
         t.put("painScore", 0);
-        t.put("chiefComplaint", "头晕 3 天");
+        t.put("chiefComplaint", c.visit.chief());
         CallResult tri = this.http.post("/queue/triage/save", c.triage.token(), t.toString());
         return tri.bizCode() == 200 ? null : "分诊失败：" + tri.message();
     }
@@ -642,19 +649,22 @@ public final class EdgeScenarios {
         b.put("deptName", c.deptName);
         b.put("doctorId", c.doctorId);
         b.put("doctorName", c.doctorName);
-        b.put("chiefComplaint", "头晕 3 天");
-        b.put("presentIllness", "3 天前无明显诱因头晕，今来院");
+        b.put("chiefComplaint", c.visit.chief());
+        b.put("presentIllness", c.visit.present());
         b.put("allergyHistory", "否认药物及食物过敏史");
-        b.put("pastHistory", "否认高血压、糖尿病史");
-        b.put("personalHistory", "否认吸烟饮酒史");
+        b.put("pastHistory", c.profile.pastHistory(c.age));
+        b.put("personalHistory", c.profile.personalHistory(c.age));
         b.put("familyHistory", "否认家族遗传病史");
-        b.put("temperature", "36.5");
-        b.put("pulse", "78");
-        b.put("systolicPressure", "120");
-        b.put("diastolicPressure", "78");
-        b.put("diagnosis", "头晕待查");
-        b.put("diagnosisCode", "R42");
-        b.put("diagnosisName", "头晕");
+        b.put("marriageHistory", DeptProfile.marriageHistory(c.age, c.persona.maritalStatus(), c.profile.childless()));
+        b.put("temperature", c.vitals.temperature());
+        b.put("pulse", String.valueOf(c.vitals.pulse()));
+        b.put("respiration", String.valueOf(c.vitals.respiration()));
+        b.put("systolicPressure", String.valueOf(c.vitals.systolic()));
+        b.put("diastolicPressure", String.valueOf(c.vitals.diastolic()));
+        b.put("diagnosis", c.visit.diagnosis());
+        b.put("diagnosisCode", c.visit.icd());
+        b.put("diagnosisName", c.visit.diagnosis());
+        b.put("treatmentPlan", c.profile.plan());
         b.put("operationType", 2);
         b.put("pin", this.props.getJourney().getSignPin());
         return b;
@@ -694,6 +704,10 @@ public final class EdgeScenarios {
 
     static final class Ctx {
         Persona persona;
+        int age;
+        DeptProfile profile;
+        DeptProfile.Visit visit;
+        Vitals vitals;
         RoleSession cashier;
         RoleSession registrar;
         RoleSession triage;

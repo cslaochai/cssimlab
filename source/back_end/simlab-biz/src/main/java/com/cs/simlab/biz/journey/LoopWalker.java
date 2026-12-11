@@ -227,7 +227,8 @@ public final class LoopWalker {
         if (doctor == null || cashier == null) {
             return "缺医生或收费员账号，造不了在院患者";
         }
-        Persona persona = PersonaFactory.next();
+        // 种子在院患者落在医生本科室病区（心血管内科），年龄按成人段造
+        Persona persona = PersonaFactory.next(18, 88);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
         p.put("gender", persona.gender());

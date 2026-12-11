@@ -183,7 +183,8 @@ public final class InpatientWardActor {
         }
 
         // 建档：先在医保局端按概率参保，抽中才开户并回写费别/医保号，未抽中按自费。
-        Persona persona = PersonaFactory.next();
+        // 病区是呼吸内科成人病房：患者年龄卡在成人段，别把学龄前儿童收进成人床
+        Persona persona = PersonaFactory.next(18, 85);
         int age = persona.birthDate() == null ? 30
                 : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
         String insType = insurance == null ? null

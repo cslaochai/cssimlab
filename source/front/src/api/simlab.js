@@ -12,6 +12,10 @@ export const getJourneyStatus = () => request.get('/sim/journey/status', { silen
 export const startJourney = (params) => request.post('/sim/journey/start', null, { params })
 export const stopJourney = () => request.post('/sim/journey/stop')
 
+// ── 急诊动线（只读观察，阶段推进由后端定时巡检完成） ─────────
+
+export const getEmergencyStatus = () => request.get('/sim/emergency/status', { silent: true })
+
 // ── 输液室 ──────────────────────────────────────────────────
 
 export const getInfusionStatus = () => request.get('/sim/infusion/status', { silent: true })

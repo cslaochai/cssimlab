@@ -20,10 +20,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * 收单流量：仿真器扮演商户，直接调 chaipay 的收单接口下单。
+ * 收单流量：仿真器扮演商户，直接调 chaipay 建单并付款。
  *
- * <p>两条线一起造，走平台真实的「下单 → 风控 → 路由选通道 → 授权 → 请款」链路，
- * 落库的是 PaymentIntent，和运营台手工点的用例同一条路，不是往库里塞假数据：
+ * <p>下单走运营代客下单（{@code POST /api/chaipay/precreate}）——平台 2026-12 把
+ * {@code POST /api/payments} 收成 denyAll 之后，这是唯一还能建 PaymentIntent 的入口；
+ * 付款走开放平台的 {@code /openapi/chaipay/trade/fastpay}，和收银台上买家点「确认付款」同一条路。
+ * 平台自己的风控、锁汇、账本、清算批照常跑，落的是真单，不是往库里塞假数据。
+ *
+ * <p>两条线一起造：
  * <ul>
  *   <li>跨境单：境外买家（美卡、欧卡、香港、东南亚钱包）付给平台商户；</li>
  *   <li>国内本币单：CN 通道 + 境内商户 + CNY，图上就是从全国各地飞向北京。</li>
@@ -40,6 +44,9 @@ public class PayFlowTrafficService {
 
     private static final Logger log = LoggerFactory.getLogger(PayFlowTrafficService.class);
     private static final DateTimeFormatter ORDER_DAY = DateTimeFormatter.ofPattern("yyMMdd");
+    /** 代客下单必须带的人工原因头：运营补偿口子要求每个单都能追溯是谁、为什么下的。 */
+    private static final String OPS_HEADER = "X-Ops-Reason";
+    private static final String OPS_REASON = "simlab pay-flow traffic seed";
 
     /**
      * 一条收单配方：商户 + 国家 + 币种 + 金额区间（最小单位）。
@@ -148,11 +155,23 @@ public class PayFlowTrafficService {
      * 看板上是两件事，不能混成一条。
      */
     private CallResult authed(String path, String body) {
+        return authed(path, body, null, null);
+    }
+
+    /**
+     * 带额外请求头的版本：代客下单要求 X-Ops-Reason（人工下单原因，事后可追），
+     * 头值只能是 ASCII，中文会直接被 JDK 的 HttpRequest 拒发。
+     */
+    private CallResult authed(String path, String body, String headerName, String headerValue) {
         try {
-            CallResult resp = http.post(path, session.token(), body);
+            CallResult resp = headerName == null
+                    ? http.post(path, session.token(), body)
+                    : http.post(path, session.token(), body, headerName, headerValue);
             if (resp.transportOk() && resp.bizCode() == 401) {
                 session.invalidate();
-                resp = http.post(path, session.token(), body);
+                resp = headerName == null
+                        ? http.post(path, session.token(), body)
+                        : http.post(path, session.token(), body, headerName, headerValue);
             }
             return resp;
         } catch (IllegalStateException e) {
@@ -491,7 +510,7 @@ public class PayFlowTrafficService {
         return new long[]{10L * unit, 500L * unit};
     }
 
-    /** @return 1=已请款 2=等买家验证 0=失败 */
+    /** @return 1=已收款 2=等买家付款 0=失败 */
     private int place(Recipe recipe) {
         // 境内配方是「哪家境内商户都行」：现挑一家，订单就散到不同城市的商户上
         String merchantNo = recipe.merchantNo();
@@ -516,32 +535,62 @@ public class PayFlowTrafficService {
         req.put("amountMinor", amountMinor);
         req.put("currency", recipe.currency());
         req.put("country", recipe.country());
-        req.put("paymentMethod", recipe.method());
-        req.put("autoCapture", true);
-        req.put("autoRetry", true);
+        req.put("subject", "仿真：收单流量 " + recipe.country() + "/" + recipe.currency());
 
-        CallResult resp = authed("/api/payments", req.toString());
-        if (!resp.transportOk()) {
-            lastError = "chaipay 连不上：" + resp.message();
-            log.warn("收单下单失败 orderNo={} 原因={}", orderNo, resp.message());
+        // 建单：2026-12 那版安全配置把 POST /api/payments 设成了 denyAll，
+        // 平台的建单只剩「代客下单」一个口。它经 PaymentProductPort 真建 PaymentIntent
+        // 再向开放网关要码，落库和商户真实下单同一条路，不是往表里塞假数据。
+        CallResult created = authed("/api/chaipay/precreate", req.toString(), OPS_HEADER, OPS_REASON);
+        if (!created.transportOk()) {
+            lastError = "chaipay 连不上：" + created.message();
+            log.warn("收单建单失败 orderNo={} 原因={}", orderNo, created.message());
             return 0;
         }
-        if (resp.bizCode() != 200) {
-            lastError = "chaipay 拒绝：" + resp.message();
-            log.warn("收单下单被拒 orderNo={} 原因={}", orderNo, resp.message());
+        if (created.bizCode() != 200) {
+            lastError = "chaipay 拒绝：" + created.message();
+            log.warn("收单建单被拒 orderNo={} 原因={}", orderNo, created.message());
             return 0;
         }
-        String intentStatus = resp.data().path("intent").path("status").asText("");
+        String intentNo = created.data().path("intentNo").asText("");
+        if (intentNo.isBlank()) {
+            lastError = "建单没有返回支付意图号";
+            return 0;
+        }
+
+        // 付款：买家在收银台点「确认付款」的那一跳，开放平台按商户订单号对齐，不校验商户签名
+        CallResult paid = http.postForm("/openapi/chaipay/trade/fastpay?out_trade_no=" + intentNo
+                + "&buyer_id=" + buyerId(), "");
+        if (!paid.transportOk()) {
+            lastError = "买家付款没送达：" + paid.message();
+            log.warn("收单付款失败 orderNo={} 原因={}", orderNo, paid.message());
+            return 0;
+        }
+        if (paid.bizCode() != 10000) {
+            lastError = "买家付款被拒：" + paid.message();
+            log.warn("收单付款被拒 orderNo={} 原因={}", orderNo, paid.message());
+            return 0;
+        }
+
+        // 到账：通知是异步的，这里主动查一次把「已付未入账」当场收敛成 CAPTURED，
+        // 否则这笔钱到不了清算批，账单页也就看不见
+        CallResult detail = http.get("/api/chaipay/" + intentNo + "/query", session.token());
+        String status = detail.bizCode() == 200
+                ? detail.data().path("intentStatus").asText("")
+                : created.data().path("intentStatus").asText("");
         lastError = null;
-        return switch (intentStatus) {
+        return switch (status) {
             case "CAPTURED", "PARTIALLY_REFUNDED", "REFUNDED" -> 1;
             case "AUTHORIZING", "AUTHORIZED", "CREATED" -> 2;
             default -> {
-                String reason = resp.data().path("intent").path("failReason").asText(intentStatus);
-                lastError = "单笔失败：" + reason;
+                lastError = "单笔失败：" + status;
                 yield 0;
             }
         };
+    }
+
+    /** 买家号按境外钱包/卡组织的习惯出，同一买家不重复用同一串，图和明细都能看出是散客 */
+    private static String buyerId() {
+        return "2088" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
     }
 
     @PreDestroy

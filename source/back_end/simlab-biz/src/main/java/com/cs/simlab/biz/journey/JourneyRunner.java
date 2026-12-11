@@ -2,8 +2,10 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import com.cs.simlab.biz.persona.Vitals;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.metric.MetricsRegistry;
@@ -62,18 +64,49 @@ public final class JourneyRunner {
 
     private final List<StepTrace> steps = new ArrayList<>();
 
+    public Trace run(boolean withLab, boolean withInspection) {
+        return run(null, withLab, withInspection);
+    }
+
+    /**
+     * @param persona 指定患者；传 null 表示「先定科室、再定人」——号源落在哪个科室，
+     *                就在那个科室看得见的人群里造人。三岁孩子挂进老年病科这种一眼假的组合，
+     *                根因就是以前人先造好、号源再随手挑，两边各抽各的。
+     */
     public Trace run(Persona persona, boolean withLab, boolean withInspection) {
         steps.clear();
         VisitSession s = new VisitSession();
-        s.patientName = persona.name();
-        s.gender = persona.gender();
-        s.idCard = persona.idCard();
-        s.phone = persona.phone();
 
         SlotInfo slot = master.nextSlot();
         if (slot == null) {
             return fail(s, "号源", "当天没有可用号源（排班补号失败，检查 journey.dept-id / doctor-id / room-id）");
         }
+        DeptProfile profile = DeptProfile.of(slot.deptName());
+        if (persona == null) {
+            persona = PersonaFactory.forDept(slot.deptName());
+        }
+        int age = DeptProfile.ageOf(persona.birthDate());
+        DeptProfile.Visit visit = profile.visit(persona.gender(), random);
+        Vitals vitals = Vitals.of(persona.birthDate(), persona.gender(), feverOf(visit), random);
+
+        s.patientName = persona.name();
+        s.gender = persona.gender();
+        s.maritalStatus = persona.maritalStatus();
+        s.idCard = persona.idCard();
+        s.phone = persona.phone();
+        s.age = age;
+        s.chiefComplaint = visit.chief();
+        s.diagnosis = visit.diagnosis();
+        s.diagnosisCode = visit.icd();
+        s.diagnosisName = visit.diagnosis();
+        s.temperature = vitals.temperature();
+        s.pulse = vitals.pulse();
+        s.respiration = vitals.respiration();
+        s.systolic = vitals.systolic();
+        s.diastolic = vitals.diastolic();
+        s.height = vitals.height();
+        s.weight = vitals.weight();
+
         s.deptId = slot.deptId();
         s.deptName = slot.deptName();
         s.doctorId = slot.doctorId();
@@ -105,8 +138,6 @@ public final class JourneyRunner {
 
         // 先在医保局端参保开户：HIS 只存费别和医保号，个账余额在医保侧，
         // 没有参保档案，挂号/收费走 2301 时医保侧认不到人，个账一分都扣不动。
-        int age = persona.birthDate() == null ? 30
-                : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
         String insType = insurance == null ? null
                 : insurance.ensureInsured(s.idCard, s.patientName, s.gender, age);
         boolean insured = insType != null;
@@ -137,7 +168,8 @@ public final class JourneyRunner {
                 master.growCapacity(pool.one("scheduler"), pool.one("outpatient"), registrar);
                 triedSlots.clear();
             }
-            SlotInfo use = attempt == 0 ? slot : master.nextSlot(triedSlots);
+            // 换号段只在本科室范围内换：跨科换号会让人和科室对不上（老年病科里冒出个三岁娃）
+            SlotInfo use = attempt == 0 ? slot : master.nextSlot(slot.deptId(), triedSlots);
             if (use == null) {
                 break;
             }
@@ -176,8 +208,8 @@ public final class JourneyRunner {
         s.queueId = regist.data().path("queueId").asLong(0);
         s.stage = "挂号";
 
-        // 号源可能因「约满」换到了别的科室，分诊护士与医生必须按最终号源所在科室重取，
-        // 否则签到会拿另一科的分诊护士去打接口，被科室数据范围拒成 403（不是权限缺失，是自己拿错了人）。
+        // 号源可能在本科室内换了医生（约满换号段，不跨科），分诊护士与医生要按最终号源重取，
+        // 否则签到会拿另一个医生的队列去打接口，被科室数据范围拒成 403（不是权限缺失，是自己拿错了人）。
         RoleSession triage = pool.triageFor(slot.deptId());
         RoleSession doctor = pool.doctorNamed(slot.deptId(), slot.doctorName());
 
@@ -208,16 +240,17 @@ public final class JourneyRunner {
 
         ObjectNode t = http.mapper().createObjectNode();
         t.put("queueId", s.queueId);
-        t.put("temperature", 36.5);
-        t.put("pulse", 78);
-        t.put("respiration", 18);
-        t.put("systolicBp", 120);
-        t.put("diastolicBp", 78);
-        t.put("spo2", 98);
-        t.put("height", 168);
-        t.put("weight", 62);
+        t.put("temperature", Double.parseDouble(s.temperature));
+        t.put("pulse", s.pulse);
+        t.put("respiration", s.respiration);
+        t.put("systolicBp", s.systolic);
+        t.put("diastolicBp", s.diastolic);
+        // 血氧按年龄给：儿童与老人略低一点，但都在正常范围内
+        t.put("spo2", age >= 65 ? 95 + random.nextInt(3) : 97 + random.nextInt(3));
+        t.put("height", s.height);
+        t.put("weight", s.weight);
         t.put("painScore", 0);
-        t.put("chiefComplaint", "反复头晕 3 天");
+        t.put("chiefComplaint", s.chiefComplaint);
         CallResult tri = call("分诊", "/queue/triage/save", triage, t);
         if (!ok(tri)) {
             return fail(s, "分诊", tri.message());
@@ -247,7 +280,9 @@ public final class JourneyRunner {
         if (stockErr != null) {
             return fail(s, "备药", stockErr);
         }
-        ObjectNode rec = recordBody(s, slot, drug, withLab, withInspection);
+        // 产科、产前诊断不做常规胸片：放射线对胎儿，检查段整段跳过（不是失败）
+        boolean doInspection = withInspection && profile.inspectionAllowed();
+        ObjectNode rec = recordBody(s, slot, drug, withLab, doInspection, profile, visit);
         CallResult submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
         if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
             // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
@@ -322,7 +357,7 @@ public final class JourneyRunner {
         }
 
         // ⑪ 检查执行与审核
-        if (withInspection && inspection != null) {
+        if (doInspection && inspection != null) {
             String insErr = signed ? runInspection(inspection, pool.one("radiodoc"), pool.one("radioaudit"), s)
                     : skipStep(s, "检查", "跳过：无签结诊不记检查费，申请单不会转执行单");
             if (insErr != null) {
@@ -369,8 +404,15 @@ public final class JourneyRunner {
     }
 
     // ── 病历体 ─────────────────────────────────────────────
+    /**
+     * 病历内容全部跟着「科室 + 年龄」出：主诉、现病史、诊断（含 ICD）、查体阳性体征、诊疗计划，
+     * 再叠一套与年龄相称的生命体征。以前这些字段全院共用一份「反复头晕 3 天」模板，
+     * 于是小儿内科三岁患儿的病历上写着「否认高血压、糖尿病史」，查体身高一米六八——
+     * 数据能跑通，但演示时被临床的人看一眼就问「这谁编的」。
+     */
     private ObjectNode recordBody(VisitSession s, SlotInfo slot, MasterDataService.Drug drug,
-                                  boolean withLab, boolean withInspection) {
+                                  boolean withLab, boolean withInspection,
+                                  DeptProfile profile, DeptProfile.Visit visit) {
         ObjectNode b = http.mapper().createObjectNode();
         b.put("patientId", s.patientId);
         b.put("patientNo", s.patientNo);
@@ -382,29 +424,24 @@ public final class JourneyRunner {
         b.put("doctorId", s.doctorId);
         b.put("doctorName", s.doctorName);
         // 结诊九项硬性必填：主诉/现病史/过敏史/既往史/个人史/家族史/体温/收缩压/诊断
-        b.put("chiefComplaint", "反复头晕 3 天，加重 1 天");
-        b.put("presentIllness", "患者 3 天前无明显诱因出现头晕，晨起明显，无恶心呕吐，无黑蒙，未予诊治。1 天前症状加重，今来院就诊。");
+        b.put("chiefComplaint", visit.chief());
+        b.put("presentIllness", visit.present());
         b.put("allergyHistory", "否认药物及食物过敏史");
-        b.put("pastHistory", "否认高血压、糖尿病、冠心病史");
-        b.put("personalHistory", "否认吸烟饮酒史，作息规律");
+        b.put("pastHistory", profile.pastHistory(s.age));
+        b.put("personalHistory", profile.personalHistory(s.age));
         b.put("familyHistory", "否认家族遗传病史");
-        b.put("marriageHistory", "已婚，育有子女，配偶及子女体健");
-        b.put("temperature", "36.5");
-        b.put("pulse", "78");
-        b.put("respiration", "18");
-        b.put("systolicPressure", "120");
-        b.put("diastolicPressure", "78");
-        b.put("generalCondition", "神志清，精神可，查体合作");
-        b.put("skinMucosa", "未见黄染及出血点");
-        b.put("headNeck", "双瞳等大等圆，对光反射灵敏");
-        b.put("chestLung", "双肺呼吸音清，未闻及干湿啰音");
-        b.put("heart", "心率 78 次/分，律齐，各瓣膜听诊区未闻及杂音");
-        b.put("abdomen", "腹平软，无压痛及反跳痛");
-        b.put("spineLimbs", "脊柱四肢无畸形，活动自如");
-        b.put("diagnosis", "头晕待查");
-        b.put("diagnosisCode", "R42");
-        b.put("diagnosisName", "头晕");
-        b.put("treatmentPlan", "完善检验检查，对症支持治疗，门诊随访");
+        b.put("marriageHistory", DeptProfile.marriageHistory(s.age, s.maritalStatus, profile.childless()));
+        b.put("temperature", s.temperature);
+        b.put("pulse", String.valueOf(s.pulse));
+        b.put("respiration", String.valueOf(s.respiration));
+        b.put("systolicPressure", String.valueOf(s.systolic));
+        b.put("diastolicPressure", String.valueOf(s.diastolic));
+        applyExam(b, s.age, s.pulse, visit);
+        b.put("diagnosis", s.diagnosis);
+        b.put("diagnosisCode", s.diagnosisCode);
+        // 诊断名与诊断正文同源：只有名称没有编码的病历，质控会按 C06 扣分，DRG 也入不了组
+        b.put("diagnosisName", s.diagnosisName);
+        b.put("treatmentPlan", profile.plan());
         b.put("operationType", 2);
         b.put("pin", props.getJourney().getSignPin());
 
@@ -432,8 +469,8 @@ public final class JourneyRunner {
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
                 it.put("specimenType", "静脉血");
-                it.put("purpose", "筛查贫血与感染");
-                it.put("clinicalDiagnosis", "头晕待查");
+                it.put("purpose", profile.labPurpose());
+                it.put("clinicalDiagnosis", s.diagnosis);
                 it.put("isFasting", 1);
                 it.put("isEmergency", 0);
             }
@@ -444,13 +481,56 @@ public final class JourneyRunner {
                 ArrayNode arr = b.putArray("inspectionApplies");
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
+                // 检查项目配置的是胸部正位片，部位就跟着项目走，别写「腹部」却拍了胸片
                 it.put("bodyPart", "胸部");
-                it.put("purpose", "除外心肺病变");
-                it.put("clinicalDiagnosis", "头晕待查");
+                it.put("purpose", profile.inspectionPurpose());
+                it.put("clinicalDiagnosis", s.diagnosis);
                 it.put("isEmergency", 0);
             }
         }
         return b;
+    }
+
+    /**
+     * 查体七项：先按人群给一份「无阳性发现」的底稿，再用科室案例覆盖出问题的那一处。
+     * 儿童写「心音有力」、老人写「反应略迟缓」，这些细节比数字更能说明这一段不是模板灌进去的。
+     */
+    private void applyExam(ObjectNode b, int age, int pulse, DeptProfile.Visit visit) {
+        if (age < 14) {
+            b.put("generalCondition", "神志清，精神可，营养中等，查体合作");
+            b.put("skinMucosa", "皮肤黏膜无黄染，弹性可，未见皮疹及出血点");
+            b.put("headNeck", "双瞳等大等圆，对光反射灵敏");
+            b.put("chestLung", "双肺呼吸音清，未闻及干湿啰音");
+            b.put("heart", "心率 " + pulse + " 次/分，律齐，心音有力，未闻及杂音");
+            b.put("abdomen", "腹平软，肝脾未触及，无压痛");
+            b.put("spineLimbs", "脊柱四肢无畸形，活动自如");
+        } else if (age >= 65) {
+            b.put("generalCondition", "神志清，精神可，反应略迟缓，查体合作");
+            b.put("skinMucosa", "皮肤弹性稍差，未见黄染及出血点");
+            b.put("headNeck", "双瞳等大等圆，对光反射稍钝");
+            b.put("chestLung", "双肺呼吸音略低，未闻及明显干湿啰音");
+            b.put("heart", "心率 " + pulse + " 次/分，律齐，各瓣膜听诊区未闻及明显杂音");
+            b.put("abdomen", "腹平软，无压痛及反跳痛");
+            b.put("spineLimbs", "脊柱轻度退行性变，四肢活动可");
+        } else {
+            b.put("generalCondition", "神志清，精神可，查体合作");
+            b.put("skinMucosa", "未见黄染及出血点");
+            b.put("headNeck", "双瞳等大等圆，对光反射灵敏");
+            b.put("chestLung", "双肺呼吸音清，未闻及干湿啰音");
+            b.put("heart", "心率 " + pulse + " 次/分，律齐，各瓣膜听诊区未闻及杂音");
+            b.put("abdomen", "腹平软，无压痛及反跳痛");
+            b.put("spineLimbs", "脊柱四肢无畸形，活动自如");
+        }
+        if (!visit.examField().isBlank() && !visit.examText().isBlank()) {
+            // 查体里的心率跟分诊脉搏用同一个数，别一边 68 一边 80
+            b.put(visit.examField(), visit.examText().replace("{pulse}", String.valueOf(pulse)));
+        }
+    }
+
+    /** 感染性就诊才发烧：高血压复诊的 78 岁老人不该顶着 38.5℃ 的体温。 */
+    private static boolean feverOf(DeptProfile.Visit visit) {
+        String d = visit.diagnosis();
+        return d.contains("炎") || d.contains("感染") || d.contains("手足口") || d.contains("黄疸");
     }
 
     // ── 收费 ───────────────────────────────────────────────
@@ -808,7 +888,7 @@ public final class JourneyRunner {
         result.put("recordId", recordId);
         result.put("executeBy", lab.realName());
         result.put("pin", props.getJourney().getSignPin());
-        result.put("diagnosis", "头晕待查");
+        result.put("diagnosis", s.diagnosis);
         result.put("suggestions", "结合临床，必要时复查");
         ArrayNode items = result.putArray("results");
         JsonNode detail = http.get("/medicaltech/laboratory/getDetailById?recordId=" + recordId, lab.token()).data();

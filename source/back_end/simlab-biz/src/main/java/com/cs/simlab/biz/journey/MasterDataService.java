@@ -200,6 +200,21 @@ public final class MasterDataService {
 
     /** 带排除集的取号段：约满的号段记下来，别反复撞同一个。 */
     public SlotInfo nextSlot(java.util.Set<Long> excludedSlotIds) {
+        return pick(null, excludedSlotIds);
+    }
+
+    /**
+     * 限定科室的取号段：患者在本科室排到一半号段约满，换号段不能换科室。
+     *
+     * <p>跨科室换号等于让这个人改看别的科——三岁孩子先挂小儿内科、约满了落到老年病科，
+     * 就是这么来的。真实门诊里号满了去找别的科加号是另一件事（要重新挂号），
+     * 这里宁可让他等补号，也不把人和科室拆开。
+     */
+    public SlotInfo nextSlot(long deptId, java.util.Set<Long> excludedSlotIds) {
+        return pick(deptId, excludedSlotIds);
+    }
+
+    private SlotInfo pick(Long deptId, java.util.Set<Long> excludedSlotIds) {
         List<SlotInfo> list = slots;
         if (list.isEmpty()) {
             return null;
@@ -209,6 +224,9 @@ public final class MasterDataService {
         // 按「最接近」取会让全院患者永远挂同一个科室的同一个号段，科室分布是假的。
         List<SlotInfo> near = new ArrayList<>();
         for (SlotInfo s : list) {
+            if (deptId != null && s.deptId() != deptId) {
+                continue;
+            }
             if (s.slotId() > 0 && excludedSlotIds.contains(s.slotId())) {
                 continue;
             }
@@ -229,6 +247,19 @@ public final class MasterDataService {
         }
         if (!near.isEmpty()) {
             return near.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(near.size()));
+        }
+        if (deptId != null) {
+            // 本科室没有两小时内开诊的号段：在本科室范围内轮转，仍然不跨科
+            List<SlotInfo> own = new ArrayList<>();
+            for (SlotInfo s : list) {
+                if (s.deptId() == deptId && !(s.slotId() > 0 && excludedSlotIds.contains(s.slotId()))) {
+                    own.add(s);
+                }
+            }
+            if (own.isEmpty()) {
+                return null;
+            }
+            return own.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(own.size()));
         }
         int i = Math.floorMod(slotCursor.getAndIncrement(), list.size());
         return list.get(i);

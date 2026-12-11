@@ -1,0 +1,79 @@
+# 岗位账号清单（与 application.yml 分开维护：地址、端口、接口是环境，账号和人是数据）
+#
+# 权威在 HIS 的 sys_employee_post（角色 × 科室 + 有效期），这里只是一份兜底快照：
+# 有人调岗、离职、换科室时改这份文件即可，不用重新打包。
+# 某个账号登录不上时，启动阶段会按 role_code + dept_id 回 HIS 查当前在职的人顶上，
+# 顶上或顶不上都会打日志；顶不上就少这一个岗位，不拿别的岗位硬凑。
+#
+# 外部同名文件优先：把 accounts.yaml 放到启动目录（跑 jar 时所在目录）就会盖掉 jar 里这份。
+cs-sim:
+  # 门诊链路要跨五个岗位，一个账号走不完：各个角色一个账号，同一口令
+  accounts:
+    - role: admin
+      username: admin          # 补号/审核排班要管理员角色
+    - role: cashier
+      username: fengxuejing    # 财务科 收费员
+    - role: insurance
+      username: gujufen        # 医保结算员（预结算/正式结算/报盘/撤销要 finance:insurance:edit|delete，收费员没有）
+    - role: registrar
+      username: fengxuejing    # 挂号与收费同窗：opd:appointments:add 只在收费员(10015)，导诊(10018) 不挂号
+    - role: doctor
+      username: wangyong       # 心血管内科 医生（异常用例兜底用；排班矩阵里的医生按科室单独登录）
+    - role: pharmacist
+      username: yangsufen      # 门诊西药房 药剂师
+    - role: warehouse
+      username: qujianguo      # 药库 药库管理员（建调拨单/建库存批，收发仍由药剂师确认）
+    - role: respdoc
+      username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
+    - role: clinical
+      username: xuedonglu      # 临床药师（处方审核权限）
+    - role: itadmin
+      username: jianglinhao    # 信息科管理员（签名证书办理/吊销）
+    - role: hr
+      username: tanxiangli     # 医务调配员（员工管理新增/离职；发离职备案前先切到 10045 岗位）
+    - role: lab
+      username: yaoyue         # 医学检验科 检验技师
+    - role: bloodbank
+      username: hexiuyuan      # 输血科 检验技师（配血/发血/血袋台账）
+    - role: medtech
+      username: mayujuan       # 病理科 医技人员（血库入库/发血权限目前只授了 10017）
+    - role: inspection
+      username: guyajuan       # 超声医学科 检查技师
+    - role: radiodoc
+      username: cenlinyue      # 放射科 诊断医师（书写检查报告）
+    - role: radioaudit
+      username: lizhizheng     # 放射科 诊断医师（审核报告）
+    - role: scheduler
+      username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
+    - role: outpatient
+      username: liudonglin     # 门诊办（审核发布排班）
+    - role: nurse
+      username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
+    - role: nurse2
+      username: kangqindan     # 心血管内科 护士（双人核对里的第二人，必须与第一人不同）
+    # 设备共享调配换机动线：病区护士申请 → 护士长审批 → 设备科发放
+    - role: assetnurse
+      username: denghui        # 神经内科 护士（发起借用申请 asset:deviceRental:apply）
+    - role: headnurse
+      username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
+    - role: asset
+      username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
+    # 手术室链路全靠手术室护士（10042）：申请/排台/术前核对/开台/完成都是 ipd:surgery:add/edit，
+    # 只有麻醉医师 10041 与手术室护士 10042 有。护士本人没有手术技术授权，但手术单上的
+    # 「申请人」落的是 teams 里那位术者（代录），医务科的准入闸校验术者资质，不校验录单的人。
+    - role: anesthesia
+      username: yuanfengzhi    # 麻醉科 袁凤芝（麻醉授权 4 级）：排台指定麻醉医师
+    - role: surgeon
+      username: xiaoweicai     # 普通外科 肖卫才（手术授权 4 级）：teams 的首位术者
+    - role: surgerynurse
+      username: wenchengyan    # 手术室 巡回护士 温晟岩（ipd:surgery:add/edit，代术者开单）
+    # 急诊动线：登记/复评/交班归分诊护士（10054），接诊与转回归急诊医生（10019）。
+    # 两个角色都是本科室数据范围，登记科室必须与本人岗位同科，跨科直接 403。
+    - role: ertriage
+      username: tangshi        # 急诊内科 分诊护士 汤诗（opd:emergency:add/edit/reeval）
+    - role: erdoctor
+      username: zhouhaiyong    # 急诊内科 医生 周海永（opd:emergencyDoctor:edit，接诊/转归）
+    # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
+    # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
+    # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，
+    # 顶出来的 403 会污染走查结论。

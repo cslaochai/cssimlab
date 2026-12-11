@@ -741,7 +741,8 @@ public final class InpatientDayScenarios {
     // ── 病历动作 ───────────────────────────────────────────
 
     private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
-        var persona = PersonaFactory.next();
+        // 住院场景默认落在呼吸内科成人病区（社区获得性肺炎），患者按成人段造
+        var persona = PersonaFactory.next(18, 85);
         // 先在医保局端按概率随机参保：抽中才开户并回写费别/医保号，未抽中按自费建档。
         int age = persona.birthDate() == null ? 30
                 : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();

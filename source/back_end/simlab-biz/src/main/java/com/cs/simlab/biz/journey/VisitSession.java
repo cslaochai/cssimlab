@@ -10,8 +10,27 @@ public final class VisitSession {
 
     public String patientName;
     public int gender;
+    /** 婚姻状况码值（0 未婚 / 1 已婚 / 2 离异 / 3 丧偶）：病历婚姻史要与建档一致。 */
+    public int maritalStatus;
+    /** 年龄（岁）：分诊体征、既往史、婚姻史都按它分档，儿童病历上不该出现「高血压病史 10 年」。 */
+    public int age;
     public String idCard;
     public String phone;
+
+    /** 本次就诊的临床内容：主诉与诊断，检验/检查申请单和报告也引用同一份。 */
+    public String chiefComplaint;
+    public String diagnosis;
+    public String diagnosisCode;
+    public String diagnosisName;
+
+    /** 分诊体征：按年龄抽样，结诊病历与分诊台必须一致，不能这边 36.5 那边 38.2。 */
+    public String temperature;
+    public int pulse;
+    public int respiration;
+    public int systolic;
+    public int diastolic;
+    public int height;
+    public int weight;
 
     public long patientId;
     public String patientNo;

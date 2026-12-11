@@ -37,6 +37,7 @@ public class SimController {
     private final MwlDispatcher mwlDispatcher;
     private final ImagingSodService imagingSod;
     private final InpatientWardService wardService;
+    private final EmergencyService emergencyService;
     private final BagNurseService bagNurse;
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
@@ -47,7 +48,8 @@ public class SimController {
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
                          InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
                          ImagingSodService imagingSod,
-                         InpatientWardService wardService, BagNurseService bagNurse,
+                         InpatientWardService wardService, EmergencyService emergencyService,
+                         BagNurseService bagNurse,
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
@@ -58,6 +60,7 @@ public class SimController {
         this.mwlDispatcher = mwlDispatcher;
         this.imagingSod = imagingSod;
         this.wardService = wardService;
+        this.emergencyService = emergencyService;
         this.bagNurse = bagNurse;
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
@@ -409,6 +412,45 @@ public class SimController {
             out.put("message", e.getMessage());
         }
         return out;
+    }
+
+    /**
+     * 急诊动线：立即巡检一轮（按配额登记 + 在途推进复评/接诊/结局）。
+     * 平时由定时节拍自己跑，这个口子用于联调时立刻看到变化。
+     */
+    @PostMapping("/emergency/sweep")
+    public Map<String, Object> emergencySweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", emergencyService.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 急诊动线：一次性走完一位患者（登记 → 复评 → 接诊 → 结局）。
+     * 只用于验证接口与权限是否通；正常造数按 tick 节奏推进，不靠点。
+     */
+    @PostMapping("/emergency/once")
+    public Map<String, Object> emergencyOnce() {
+        try {
+            return emergencyService.once();
+        } catch (Exception e) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+            return out;
+        }
+    }
+
+    /** 急诊观察台：在诊仿真患者 + 本轮汇总 + HIS 侧急诊看板（只读）。 */
+    @GetMapping("/emergency/status")
+    public Map<String, Object> emergencyStatus() {
+        return emergencyService.statusMap();
     }
 
     /**

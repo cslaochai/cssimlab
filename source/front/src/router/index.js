@@ -18,6 +18,12 @@ const routes = [
         meta: { title: '门诊链路' },
       },
       {
+        path: 'emergency',
+        name: 'Emergency',
+        component: () => import('@/views/emergency/EmergencyView.vue'),
+        meta: { title: '急诊动线' },
+      },
+      {
         path: 'infusion',
         name: 'Infusion',
         component: () => import('@/views/infusion/InfusionView.vue'),

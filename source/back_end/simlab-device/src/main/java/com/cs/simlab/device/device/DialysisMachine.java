@@ -90,6 +90,39 @@ public class DialysisMachine extends DeviceRuntime {
     }
 
     @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("bloodFlow", round1(bloodFlow));
+        cp.put("dialysateTemp", round2(dialysateTemp));
+        cp.put("conductivity", round2(conductivity));
+        cp.put("tmp", round1(tmp));
+        cp.put("elapsedMin", round1(elapsedMin));
+        cp.put("ufMl", round1(ufMl));
+        cp.put("tmpAlarm", tmpAlarm);
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.bloodFlow = cpDbl(cp, "bloodFlow", this.bloodFlow);
+            this.dialysateTemp = cpDbl(cp, "dialysateTemp", this.dialysateTemp);
+            this.conductivity = cpDbl(cp, "conductivity", this.conductivity);
+            this.tmp = cpDbl(cp, "tmp", this.tmp);
+            this.elapsedMin = cpDbl(cp, "elapsedMin", this.elapsedMin);
+            this.ufMl = cpDbl(cp, "ufMl", this.ufMl);
+            this.tmpAlarm = cpBool(cp, "tmpAlarm", this.tmpAlarm);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
+    @Override
     protected void onCommand(JsonNode payload) {
         publishAck(payload.path("requestId").asText(null), false, "透析机治疗参数须由本机面板设置");
     }

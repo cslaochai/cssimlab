@@ -264,6 +264,55 @@ public class InfusionDevice extends DeviceRuntime {
         updateState("RUNNING");
     }
 
+    @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("rate", round1(rate));
+        cp.put("remaining", round1(remaining));
+        cp.put("mains", mains);
+        cp.put("stopped", stopped);
+        cp.put("batteryDead", batteryDead);
+        cp.put("occludedUntil", occludedUntil);
+        cp.put("occludedBefore", occludedBefore);
+        cp.put("retired", retired);
+        cp.put("doneNotified", doneNotified);
+        cp.put("doneAt", doneAt);
+        cp.put("nearEmptyNotified", nearEmptyNotified);
+        cp.put("lowNotified", lowNotified);
+        cp.put("emptyNotified", emptyNotified);
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.rate = cpDbl(cp, "rate", this.rate);
+            this.remaining = cpDbl(cp, "remaining", this.remaining);
+            this.mains = cpBool(cp, "mains", this.mains);
+            this.stopped = cpBool(cp, "stopped", this.stopped);
+            this.batteryDead = cpBool(cp, "batteryDead", this.batteryDead);
+            this.occludedUntil = cpLong(cp, "occludedUntil", this.occludedUntil);
+            this.occludedBefore = cpBool(cp, "occludedBefore", this.occludedBefore);
+            this.retired = cpBool(cp, "retired", this.retired);
+            this.doneNotified = cpBool(cp, "doneNotified", this.doneNotified);
+            this.doneAt = cpLong(cp, "doneAt", this.doneAt);
+            this.nearEmptyNotified = cpBool(cp, "nearEmptyNotified", this.nearEmptyNotified);
+            this.lowNotified = cpBool(cp, "lowNotified", this.lowNotified);
+            this.emptyNotified = cpBool(cp, "emptyNotified", this.emptyNotified);
+            Object bat = cp.get("battery");
+            if (bat instanceof Number n) {
+                this.battery = n.doubleValue();
+            }
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
     public synchronized double batteryLevel() {
         return battery;
     }

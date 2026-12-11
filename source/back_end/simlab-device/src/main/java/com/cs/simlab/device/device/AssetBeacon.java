@@ -75,6 +75,35 @@ public class AssetBeacon extends DeviceRuntime {
     }
 
     @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("area", area);
+        cp.put("battery", round1(battery));
+        cp.put("rssi", rssi);
+        cp.put("outNotified", outNotified);
+        cp.put("lowBatteryNotified", lowBatteryNotified);
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.area = cpStr(cp, "area", this.area);
+            this.battery = cpDbl(cp, "battery", this.battery);
+            this.rssi = cpInt(cp, "rssi", this.rssi);
+            this.outNotified = cpBool(cp, "outNotified", this.outNotified);
+            this.lowBatteryNotified = cpBool(cp, "lowBatteryNotified", this.lowBatteryNotified);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
+    @Override
     protected void step() {
         if (chance(moveProb)) {
             String next = AREAS.get(rnd.nextInt(AREAS.size()));

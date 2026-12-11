@@ -125,6 +125,57 @@ public class ImagingScanner extends DeviceRuntime {
         return m;
     }
 
+    @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("phase", phase);
+        cp.put("ticksInPhase", ticksInPhase);
+        cp.put("warmupTicks", warmupTicks);
+        cp.put("scanTicks", scanTicks);
+        cp.put("processTicks", processTicks);
+        cp.put("progress", round1(progress));
+        cp.put("studiesDone", studiesDone);
+        cp.put("imagesDone", imagesDone);
+        cp.put("examRef", examRef);
+        cp.put("manualStudy", manualStudy);
+        cp.put("studyStartedAt", studyStartedAt);
+        cp.put("studyReconAt", studyReconAt);
+        cp.put("tubeHours", round1(tubeHours));
+        cp.put("tubeTempC", round1(tubeTempC));
+        cp.put("heliumLevel", round1(heliumLevel));
+        cp.put("coldheadHours", round1(coldheadHours));
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.phase = cpStr(cp, "phase", this.phase);
+            this.ticksInPhase = cpInt(cp, "ticksInPhase", this.ticksInPhase);
+            this.warmupTicks = cpInt(cp, "warmupTicks", this.warmupTicks);
+            this.scanTicks = cpInt(cp, "scanTicks", this.scanTicks);
+            this.processTicks = cpInt(cp, "processTicks", this.processTicks);
+            this.progress = cpDbl(cp, "progress", this.progress);
+            this.studiesDone = cpInt(cp, "studiesDone", this.studiesDone);
+            this.imagesDone = cpInt(cp, "imagesDone", this.imagesDone);
+            this.examRef = cpStr(cp, "examRef", this.examRef);
+            this.manualStudy = cpBool(cp, "manualStudy", this.manualStudy);
+            this.studyStartedAt = cpStr(cp, "studyStartedAt", this.studyStartedAt);
+            this.studyReconAt = cpStr(cp, "studyReconAt", this.studyReconAt);
+            this.tubeHours = cpDbl(cp, "tubeHours", this.tubeHours);
+            this.tubeTempC = cpDbl(cp, "tubeTempC", this.tubeTempC);
+            this.heliumLevel = cpDbl(cp, "heliumLevel", this.heliumLevel);
+            this.coldheadHours = cpDbl(cp, "coldheadHours", this.coldheadHours);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
     /** 当前上机检查号：仅供本机逻辑与单元测试使用，不对外发布。 */
     String currentAccession() {
         return current == null ? "" : current.accessionNumber();

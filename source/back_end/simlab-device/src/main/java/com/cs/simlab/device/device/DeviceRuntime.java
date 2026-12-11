@@ -347,6 +347,40 @@ public abstract class DeviceRuntime implements AutoCloseable {
         return Math.round(v * 100.0) / 100.0;
     }
 
+    // ---- 检查点字段解析：restore 时按类型安全读回，缺省走默认值 ----
+
+    protected static String cpStr(Map<String, Object> cp, String key) {
+        return cpStr(cp, key, null);
+    }
+
+    protected static String cpStr(Map<String, Object> cp, String key, String def) {
+        Object v = cp.get(key);
+        return v == null ? def : String.valueOf(v);
+    }
+
+    protected static int cpInt(Map<String, Object> cp, String key, int def) {
+        Object v = cp.get(key);
+        return v instanceof Number n ? n.intValue() : def;
+    }
+
+    protected static long cpLong(Map<String, Object> cp, String key, long def) {
+        Object v = cp.get(key);
+        return v instanceof Number n ? n.longValue() : def;
+    }
+
+    protected static double cpDbl(Map<String, Object> cp, String key, double def) {
+        Object v = cp.get(key);
+        return v instanceof Number n ? n.doubleValue() : def;
+    }
+
+    protected static boolean cpBool(Map<String, Object> cp, String key, boolean def) {
+        Object v = cp.get(key);
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        return v == null ? def : Boolean.parseBoolean(String.valueOf(v));
+    }
+
     /** 每个设备一条独立随机流：种子固定时，同一台设备的行为可复现。 */
     protected final Random rnd;
 
@@ -407,11 +441,22 @@ public abstract class DeviceRuntime implements AutoCloseable {
     }
 
     /**
-     * 按检查点恢复。返回 true 表示这台设备确实从检查点续跑了；
-     * 默认 false（不支持续跑的设备按初始态上线，不做假恢复）。
+     * 按检查点恢复。默认恢复通用对外状态（state/metrics）；有内部时序的子类覆盖本方法，
+     * 先调 super 再读回自己的阶段/余量/进度字段。返回 true 表示确实从检查点续跑。
      */
     public boolean restoreCheckpoint(Map<String, Object> checkpoint) {
-        return false;
+        if (checkpoint == null || checkpoint.isEmpty()) {
+            return false;
+        }
+        Object state = checkpoint.get("state");
+        if (state != null) {
+            this.state = String.valueOf(state);
+        }
+        Object metrics = checkpoint.get("metrics");
+        if (metrics instanceof Map<?, ?> m) {
+            this.metrics = new LinkedHashMap<>((Map<String, Object>) m);
+        }
+        return true;
     }
 
     /** 给 REST/监控用的实时快照。 */

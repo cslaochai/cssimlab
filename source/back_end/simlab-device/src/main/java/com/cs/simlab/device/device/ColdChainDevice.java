@@ -70,6 +70,41 @@ public class ColdChainDevice extends DeviceRuntime {
     }
 
     @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("temp", round1(temp));
+        cp.put("baseTemp", round1(baseTemp));
+        cp.put("humidity", round1(humidity));
+        cp.put("doorOpenUntil", doorOpenUntil);
+        cp.put("compressorFaultUntil", compressorFaultUntil);
+        cp.put("overLimitTicks", overLimitTicks);
+        cp.put("alarmActive", alarmActive);
+        cp.put("doorEventSent", doorEventSent);
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.temp = cpDbl(cp, "temp", this.temp);
+            this.baseTemp = cpDbl(cp, "baseTemp", this.baseTemp);
+            this.humidity = cpDbl(cp, "humidity", this.humidity);
+            this.doorOpenUntil = cpLong(cp, "doorOpenUntil", this.doorOpenUntil);
+            this.compressorFaultUntil = cpLong(cp, "compressorFaultUntil", this.compressorFaultUntil);
+            this.overLimitTicks = cpInt(cp, "overLimitTicks", this.overLimitTicks);
+            this.alarmActive = cpBool(cp, "alarmActive", this.alarmActive);
+            this.doorEventSent = cpBool(cp, "doorEventSent", this.doorEventSent);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
+    @Override
     protected void step() {
         long now = System.currentTimeMillis();
 

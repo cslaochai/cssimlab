@@ -72,6 +72,41 @@ public class BabyTag extends DeviceRuntime {
     }
 
     @Override
+    public Map<String, Object> checkpoint() {
+        Map<String, Object> cp = new LinkedHashMap<>(super.checkpoint());
+        cp.put("area", area);
+        cp.put("rssi", rssi);
+        cp.put("battery", battery);
+        cp.put("tamper", tamper);
+        cp.put("matched", matched);
+        cp.put("lowNotified", lowNotified);
+        cp.put("emptyNotified", emptyNotified);
+        cp.put("outSince", outSince);
+        return cp;
+    }
+
+    @Override
+    public boolean restoreCheckpoint(Map<String, Object> cp) {
+        if (cp == null || cp.isEmpty()) {
+            return false;
+        }
+        try {
+            this.area = cpStr(cp, "area", this.area);
+            this.rssi = cpInt(cp, "rssi", this.rssi);
+            this.battery = cpInt(cp, "battery", this.battery);
+            this.tamper = cpBool(cp, "tamper", this.tamper);
+            this.matched = cpBool(cp, "matched", this.matched);
+            this.lowNotified = cpBool(cp, "lowNotified", this.lowNotified);
+            this.emptyNotified = cpBool(cp, "emptyNotified", this.emptyNotified);
+            this.outSince = cpLong(cp, "outSince", this.outSince);
+            return true;
+        } catch (Exception e) {
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
+            return false;
+        }
+    }
+
+    @Override
     protected void step() {
         // 抱婴外出/洗澡会短暂离开房间，超出病区就是越界；超过 OUT_MAX_MS 视为已回房（婴儿不会一直待在走廊）
         if (chance(probPerTick(1.2, false, props.getEventScale()))) {

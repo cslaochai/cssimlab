@@ -496,7 +496,7 @@ public class DeliveryRobot extends DeviceRuntime {
                     boxesOnboard, boxCount, loadKg, battery), 1);
             return true;
         } catch (Exception e) {
-            log.warn("{} 检查点恢复失败：{}", id, e.getMessage());
+            log.warn("{} 检查点恢复失败，按初始态上线", id, e);
             return false;
         }
     }

@@ -4,6 +4,7 @@ import com.cs.simlab.device.device.DeviceRuntime;
 import com.cs.simlab.device.engine.DevicePlatformEngine;
 import com.cs.simlab.device.roster.DeviceRosterEntry;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -79,11 +80,22 @@ public class DeviceSnapshotRecorder {
                             metricsJson, now));
                 }
             } catch (Exception e) {
-                log.warn("[simlab-persist] {} 状态落库失败: {}", d.getId(), e.getMessage());
+                log.warn("[simlab-persist] {} 状态落库失败", d.getId(), e);
             }
         }
         if (!logs.isEmpty()) {
             persist.insertStateLogs(logs);
+        }
+    }
+
+    /** 停机兜底：进程退出前把当前在途状态落最后一帧，避免强杀/调试中断时丢失检查点。 */
+    @PreDestroy
+    public void flushOnShutdown() {
+        try {
+            recordSnapshots();
+            log.info("[simlab-persist] 退出前检查点已落库");
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 退出前兜底落库失败", e);
         }
     }
 

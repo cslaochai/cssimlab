@@ -6,6 +6,7 @@ import com.cs.simlab.persist.entity.SimDeviceSnapshot;
 import com.cs.simlab.persist.mapper.SimDeviceSnapshotMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -22,15 +23,17 @@ import java.util.Map;
 @Component
 public class SimCheckpointStore implements DeviceStateStore {
 
-    /** 检查点超过这个时长就不拿来续跑：停了两小时的"配送中"续上也没意义，按初始态上线更干净。 */
-    private static final long TRUST_SECONDS = 20 * 60;
+    /** 检查点默认可信时长（分钟）：超过就不拿来续跑，按初始态上线。 */
+    private final long trustSeconds;
 
     private final SimDeviceSnapshotMapper snapshotMapper;
     private final ObjectMapper mapper;
 
-    public SimCheckpointStore(SimDeviceSnapshotMapper snapshotMapper, ObjectMapper mapper) {
+    public SimCheckpointStore(SimDeviceSnapshotMapper snapshotMapper, ObjectMapper mapper,
+                              @Value("${cs-platform.checkpoint-trust-minutes:60}") long trustMinutes) {
         this.snapshotMapper = snapshotMapper;
         this.mapper = mapper;
+        this.trustSeconds = Math.max(1, trustMinutes) * 60L;
     }
 
     @Override
@@ -39,18 +42,22 @@ public class SimCheckpointStore implements DeviceStateStore {
             SimDeviceSnapshot row = snapshotMapper.selectOne(
                     new QueryWrapper<SimDeviceSnapshot>().eq("device_id", deviceId).last("limit 1"));
             if (row == null || row.getCheckpointJson() == null || row.getCheckpointJson().isBlank()) {
+                log.info("[simlab-persist] {} 无检查点，按初始态上线", deviceId);
                 return null;
             }
             LocalDateTime at = row.getCheckpointAt() == null ? row.getUpdateTime() : row.getCheckpointAt();
-            if (at == null || Duration.between(at, LocalDateTime.now()).getSeconds() > TRUST_SECONDS) {
-                log.debug("{} 检查点已过期（{}），按初始态上线", deviceId, at);
+            long ageSec = at == null ? -1 : Duration.between(at, LocalDateTime.now()).getSeconds();
+            if (at == null || ageSec > trustSeconds) {
+                log.info("[simlab-persist] {} 检查点过期（age={}s, trust={}s, at={}），按初始态上线",
+                        deviceId, ageSec, trustSeconds, at);
                 return null;
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> cp = mapper.readValue(row.getCheckpointJson(), Map.class);
+            log.debug("[simlab-persist] {} 命中检查点（age={}s）", deviceId, ageSec);
             return cp;
         } catch (Exception e) {
-            log.warn("[simlab-persist] {} 检查点读取失败: {}", deviceId, e.getMessage());
+            log.warn("[simlab-persist] {} 检查点读取失败，按初始态上线", deviceId, e);
             return null;
         }
     }

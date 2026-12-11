@@ -593,20 +593,29 @@ public class DevicePlatformEngine {
             return;
         }
         int resumed = 0;
+        int reset = 0;
+        int failed = 0;
         for (DeviceRuntime d : devices) {
             try {
                 Map<String, Object> cp = store.loadCheckpoint(d.getId());
-                if (cp != null && d.restoreCheckpoint(cp)) {
+                if (cp == null) {
+                    reset++;
+                    continue;
+                }
+                if (d.restoreCheckpoint(cp)) {
                     resumed++;
                     log.info("{} 已从检查点续跑：phase={}", d.getId(), d.phase());
+                } else {
+                    reset++;
+                    log.info("{} 检查点为待命/已收车，不续跑，按初始态上线", d.getId());
                 }
             } catch (Exception e) {
-                log.warn("{} 检查点恢复异常：{}", d.getId(), e.getMessage());
+                failed++;
+                log.warn("{} 检查点恢复异常，按初始态上线", d.getId(), e);
             }
         }
-        if (resumed > 0) {
-            log.info("设备状态恢复：{} 台从检查点续跑，其余按初始态上线", resumed);
-        }
+        log.info("设备状态恢复：续跑 {} 台，初始态 {} 台，失败 {} 台（共 {} 台）",
+                resumed, reset, failed, devices.size());
     }
 
     /** 把留痕回调接到单台设备；未装配回调时为空操作。 */

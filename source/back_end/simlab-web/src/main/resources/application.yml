@@ -153,6 +153,9 @@ logging:
     com.cs.simlab: info
   pattern:
     console: "%d{HH:mm:ss} %-5level [%thread] %logger{0} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss} %-5level [%thread] %logger{0} - %msg%n"
+  file:
+    name: ${user.dir}/logs/simlab.log
 
 # ───────────── 业务仿真（同一个进程里的第二套引擎） ─────────────
 cs-sim:

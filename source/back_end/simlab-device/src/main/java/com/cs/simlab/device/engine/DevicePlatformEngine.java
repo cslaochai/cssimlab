@@ -152,9 +152,10 @@ public class DevicePlatformEngine {
             }
             // 设备串行建连要十几秒，并发建连压到 2~3 秒（真机也是各自上电，本来就不串行）
             connectAll();
+            // 先接好留痕回调：恢复阶段设备要发"续跑"事件，回调没接上这条事件就落不了库
+            devices.forEach(this::wireSink);
             // 建连完成、开跑之前读检查点：机器人在途车次、输液泵剩余液量、扫描进度就地从这里续上
             restoreStates();
-            devices.forEach(this::wireSink);
             scheduleTicks();
         } catch (Exception e) {
             log.error("设备模拟器启动失败：{}", e.getMessage(), e);
@@ -616,6 +617,17 @@ public class DevicePlatformEngine {
         }
         log.info("设备状态恢复：续跑 {} 台，初始态 {} 台，失败 {} 台（共 {} 台）",
                 resumed, reset, failed, devices.size());
+        if (eventSink != null) {
+            Map<String, Object> extra = new LinkedHashMap<>();
+            extra.put("resumed", resumed);
+            extra.put("reset", reset);
+            extra.put("failed", failed);
+            extra.put("total", devices.size());
+            eventSink.onDeviceEvent("ENGINE", "engine", null, null,
+                    "STATE_RESTORE", 1,
+                    String.format("设备状态恢复：续跑 %d 台，初始态 %d 台，失败 %d 台（共 %d 台）",
+                            resumed, reset, failed, devices.size()), extra);
+        }
     }
 
     /** 把留痕回调接到单台设备；未装配回调时为空操作。 */

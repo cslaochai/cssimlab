@@ -111,6 +111,11 @@ public class PayFlowTrafficService {
     /** 运营台接口要 JWT；没令牌时下单直接 401，和「没在调用」在现象上看不出区别。 */
     private final ChaipayConsoleSession session;
     /**
+     * 清算批的会话：跑批要 settlement:run，只有财务专员有，收单账号没有。
+     * 两个岗位两个会话，别拿一个账号去凑两边的权限。
+     */
+    private final ChaipayConsoleSession settleSession;
+    /**
      * 台账驱动的配方：商户、国家、币种、支付方式全部来自平台真实数据。
      * 上面那张静态表只作兜底——真实商户是进件出来的，仿真不该自己编商户号。
      */
@@ -142,6 +147,8 @@ public class PayFlowTrafficService {
                 ? new JsonHttp(props.getPayFlow().getBaseUrl()) : null;
         this.session = http == null ? null : new ChaipayConsoleSession(http,
                 props.getPayFlow().getUsername(), props.getPayFlow().getPassword());
+        this.settleSession = http == null ? null : new ChaipayConsoleSession(http,
+                props.getPayFlow().getSettleUsername(), props.getPayFlow().getSettlePassword());
     }
 
     public boolean enabled() {
@@ -155,7 +162,7 @@ public class PayFlowTrafficService {
      * 看板上是两件事，不能混成一条。
      */
     private CallResult authed(String path, String body) {
-        return authed(path, body, null, null);
+        return authed(session, path, body, null, null);
     }
 
     /**
@@ -163,15 +170,24 @@ public class PayFlowTrafficService {
      * 头值只能是 ASCII，中文会直接被 JDK 的 HttpRequest 拒发。
      */
     private CallResult authed(String path, String body, String headerName, String headerValue) {
+        return authed(session, path, body, headerName, headerValue);
+    }
+
+    /**
+     * 指定会话调运营台接口：收单走运营专员令牌，跑批走财务专员令牌。
+     * 401 说明令牌被清（平台重启、过期、踢下线），作废重登一次再试。
+     */
+    private CallResult authed(ChaipayConsoleSession who, String path, String body,
+                              String headerName, String headerValue) {
         try {
             CallResult resp = headerName == null
-                    ? http.post(path, session.token(), body)
-                    : http.post(path, session.token(), body, headerName, headerValue);
+                    ? http.post(path, who.token(), body)
+                    : http.post(path, who.token(), body, headerName, headerValue);
             if (resp.transportOk() && resp.bizCode() == 401) {
-                session.invalidate();
+                who.invalidate();
                 resp = headerName == null
-                        ? http.post(path, session.token(), body)
-                        : http.post(path, session.token(), body, headerName, headerValue);
+                        ? http.post(path, who.token(), body)
+                        : http.post(path, who.token(), body, headerName, headerValue);
             }
             return resp;
         } catch (IllegalStateException e) {
@@ -247,6 +263,9 @@ public class PayFlowTrafficService {
         out.put("settleItems", settleItems.get());
         out.put("lastSettleAt", lastSettleAt);
         out.put("lastSettleError", lastSettleError);
+        // 用的是哪个岗位账号：权限不够时看板要能看出是账号问题还是平台问题
+        out.put("operator", session == null ? null : session.username());
+        out.put("settleOperator", settleSession == null ? null : settleSession.username());
         // 台账口径：配方是不是来自平台真实商户/通道，一眼能看出来
         out.put("ledgerMerchants", ledgerMerchants);
         out.put("domesticMerchants", domesticMerchants.size());
@@ -271,7 +290,7 @@ public class PayFlowTrafficService {
             out.put("message", "收单流量已关闭（cs-sim.pay-flow.enabled=false）");
             return out;
         }
-        CallResult resp = authed("/api/settlements/run", "{}");
+        CallResult resp = authed(settleSession, "/api/settlements/run", "{}", null, null);
         if (!resp.transportOk()) {
             lastSettleError = "chaipay 连不上：" + resp.message();
             out.put("code", 500);

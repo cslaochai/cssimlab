@@ -288,9 +288,15 @@ public class BizSimProperties {
          * 走 CN 通道落 CN 商户，国内流向图才有全国各地的出发城市。
          */
         private double domesticRatio = 0.6;
-        /** 运营台账号：下单/清算批都要 JWT，用体验账号一键登录换令牌。 */
-        private String username = "admin";
+        /**
+         * 收单账号：代客下单要 chaipay:operate，归运营专员(10002)。
+         * 平台管理员 10001 只读，拿它建单一律 403。
+         */
+        private String username = "lichengyu";
         private String password = "admin123";
+        /** 清算批账号：跑批要 settlement:run，归财务专员(10003)，和收单账号分开。 */
+        private String settleUsername = "wangjianjun";
+        private String settlePassword = "admin123";
 
         public boolean isEnabled() {
             return enabled;
@@ -355,9 +361,23 @@ public class BizSimProperties {
         public void setPassword(String password) {
             this.password = password;
         }
-    }
 
-    /** 一个岗位账号：登录后按角色码在自己的岗位清单里挑一个科室，切过去后长期复用。 */
+        public String getSettleUsername() {
+            return settleUsername;
+        }
+
+        public void setSettleUsername(String settleUsername) {
+            this.settleUsername = settleUsername;
+        }
+
+        public String getSettlePassword() {
+            return settlePassword;
+        }
+
+        public void setSettlePassword(String settlePassword) {
+            this.settlePassword = settlePassword;
+        }
+    }
     public static class Account {
         /** 岗位别名：cashier / triage / doctor / pharmacist / lab / inspection / admin。 */
         private String role;

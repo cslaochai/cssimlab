@@ -1626,15 +1626,34 @@ public class BizSimProperties {
         /** 巡检间隔（秒）：开台/收台的时间误差就在这个量级。 */
         private int tickSeconds = 30;
         /** 当天最多排几台（含已完成的），防止一天无限增长。 */
-        private int maxPerDay = 14;
+        private int maxPerDay = 150;
         /** 待排+在途的台次低于这个数就补台：手术室排台是滚动排的，不是早上一次排死。 */
-        private int backlog = 2;
-        /** 单台计划时长（分钟）。 */
-        private int slotMinutes = 90;
+        private int backlog = 20;
+        /** 单台计划时长（分钟）：术式目录里没写时长时用它兜底。 */
+        private int slotMinutes = 40;
         /** 新排的台至少提前多少分钟通知（公告屏上才有"待开始"可看）。 */
-        private int leadMinutes = 25;
-        /** 当天几点以后不再加台（手术间要留出清场、消毒时间）。 */
-        private String dayEnd = "19:00";
+        private int leadMinutes = 15;
+        /**
+         * 连台间隔（分钟）：同一间两台之间要清场、消毒、换器械。
+         *
+         * <p>不留这个间隔，四个间一天能排出八十台，上午就排满、下午屏上全灰；
+         * 留 15 分钟才是一条真实手术室的节奏——一天三十来台，从早排到晚。
+         */
+        private int roomGapMinutes = 15;
+        /** 白班开台时间：这之前只开急诊值班台。 */
+        private String dayStart = "07:30";
+        /** 白班收台时间：之后不再排择期，只剩值班间开急诊。 */
+        private String dayEnd = "20:00";
+        /** 夜班值班手术间（只有一个间，配 1 位值班麻醉）。 */
+        private String nightRoom = "20号手术间";
+        /** 夜班单台时长（分钟）。 */
+        private int nightMinutes = 45;
+        /** 夜班新台提前几分钟通知。 */
+        private int nightLead = 10;
+        /** 夜班两台之间至少空多久（分钟）：现实里夜间急诊是断续来的，不是连台。 */
+        private int nightGap = 35;
+        /** 夜班同时挂几台（待开始 + 在途），一般 1 台就够。 */
+        private int nightPending = 1;
         /** 急诊加台概率：0.15 表示约七台里插一台急诊，直接进最近空出来的手术间。 */
         private double emergencyRate = 0.15;
         /**
@@ -1648,10 +1667,26 @@ public class BizSimProperties {
         private long surgeonId = 9302L;
         /** 申请人候选岗位（按顺序试）：手术室/麻醉有「手术申请」权限，申请人是谁由 teams 指派的术者决定。 */
         private String applicants = "admin,anesthesia,doctor";
-        /** 麻醉医师员工ID（排台指定，麻醉授权按级别校验）。 */
+        /** 麻醉医师员工ID（单条时兜底；anesthetists 为空才用它）。 */
         private long anesthetistId = 897001347L;
+        /**
+         * 麻醉医师池，逗号分隔。
+         *
+         * <p>为什么要一个池：HIS 排台要拦「同一人不能同时分身两台」，一个麻醉医师
+         * 就把整院手术压成一条连台的队（一台 90 分钟，一天只出七台）。四个间配四位麻醉，
+         * 才排得出真实手术室那种「几个间同时开台、各自连台」的样子。
+         *
+         * <p>按三级医院评审口径「麻醉科医师 : 手术间 ≥ 1.5 : 1」（教学医院再加 10%，
+         * 上海三级综合口径 2 : 1），二十个手术间（19 个择期 + 1 个夜间值班）配 30 位麻醉医师：
+         * 白天十九个间各占一位，剩余十位机动接台/顶休/顶夜班，急诊插台也调得动人。
+         */
+        private String anesthetists = "897001347,897001348,897001349,897001350,897001460,"
+                + "897001461,897001462,897001463,897001470,897001471,897001472,897001473,897001474,"
+                + "897001475,897001476,897001477,897001478,897001479,897001480,897001481,897001482,"
+                + "897001483,897001484,897001485,897001486,897001487,897001488,897001489,897001490,"
+                + "897001491";
         /** 手术间，逗号分隔；台次排进最早空出来的那一间。 */
-        private String rooms = "1号手术间,2号手术间,3号手术间";
+        private String rooms = "1号手术间,2号手术间,3号手术间,4号手术间,5号手术间,6号手术间,7号手术间,8号手术间,9号手术间,10号手术间,11号手术间,12号手术间,13号手术间,14号手术间,15号手术间,16号手术间,17号手术间,18号手术间,19号手术间";
         /**
          * 手术团队：一个外科科室 + 该科一位有手术授权的术者 + 该科常做的一级术式。
          *
@@ -1708,8 +1743,49 @@ public class BizSimProperties {
         public void setSlotMinutes(int slotMinutes) { this.slotMinutes = slotMinutes; }
         public int getLeadMinutes() { return leadMinutes; }
         public void setLeadMinutes(int leadMinutes) { this.leadMinutes = leadMinutes; }
+        public int getRoomGapMinutes() { return roomGapMinutes; }
+        public void setRoomGapMinutes(int roomGapMinutes) { this.roomGapMinutes = roomGapMinutes; }
         public String getDayEnd() { return dayEnd; }
         public void setDayEnd(String dayEnd) { this.dayEnd = dayEnd; }
+        public String getDayStart() { return dayStart; }
+        public void setDayStart(String dayStart) { this.dayStart = dayStart; }
+        public String getNightRoom() { return nightRoom; }
+        public void setNightRoom(String nightRoom) { this.nightRoom = nightRoom; }
+        public int getNightMinutes() { return nightMinutes; }
+        public void setNightMinutes(int nightMinutes) { this.nightMinutes = nightMinutes; }
+        public int getNightLead() { return nightLead; }
+        public void setNightLead(int nightLead) { this.nightLead = nightLead; }
+        public int getNightGap() { return nightGap; }
+        public void setNightGap(int nightGap) { this.nightGap = nightGap; }
+        public int getNightPending() { return nightPending; }
+        public void setNightPending(int nightPending) { this.nightPending = nightPending; }
+        public String getAnesthetists() { return anesthetists; }
+        public void setAnesthetists(String anesthetists) { this.anesthetists = anesthetists; }
+
+        /** 麻醉医师池（去空、去重）；没配就用单条 anesthetistId。 */
+        public java.util.List<Long> anesthetistList() {
+            java.util.List<Long> out = new java.util.ArrayList<>();
+            if (anesthetists != null) {
+                for (String s : anesthetists.split(",")) {
+                    String v = s.trim();
+                    if (v.isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        long id = Long.parseLong(v);
+                        if (id > 0 && !out.contains(id)) {
+                            out.add(id);
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // 配错了就当没配这一条，启动日志会暴露只有一个麻醉
+                    }
+                }
+            }
+            if (out.isEmpty()) {
+                out.add(anesthetistId);
+            }
+            return out;
+        }
         public double getEmergencyRate() { return emergencyRate; }
         public void setEmergencyRate(double emergencyRate) { this.emergencyRate = emergencyRate; }
         public boolean isEmergencyBypass() { return emergencyBypass; }

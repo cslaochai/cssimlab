@@ -45,20 +45,31 @@ public class OperationTheatreService {
      *
      * <p>为什么全是一级：HIS 的「完成」闸门对二级及以上要求先建器械清点单并走完三轮，
      * 一级手术（穿刺、换药、浅表切开）器械不入体腔，不强制。仿真不该为了凑台次去伪造清点单。
+     *
+     * <p>每台的计划时长写进目录：清创缝合 35 分钟、深静脉穿刺 25 分钟。以前全院按 90 分钟
+     * 一台排，一间手术室一天只出五台、四个间只用了两个，屏上就永远稀稀拉拉几条——不是屏坏了，
+     * 是排台的时长口径不像手术室。
      */
     private static final List<Template> TEMPLATES = List.of(
-            new Template("胸腔闭式引流术", 1, 2, 4,
+            new Template("胸腔闭式引流术", 1, 2, 4, 50,
                     "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
-            new Template("体表脓肿切开引流术", 1, 2, 4,
+            new Template("体表脓肿切开引流术", 1, 2, 4, 30,
                     "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
-            new Template("清创缝合术", 1, 2, 4,
+            new Template("清创缝合术", 1, 2, 4, 35,
                     "皮肤软组织裂伤，需清创缝合，避免继发感染"),
-            new Template("深静脉穿刺置管术", 1, 1, 4,
+            new Template("深静脉穿刺置管术", 1, 1, 4, 25,
                     "长期静脉治疗，外周血管条件差，需中心静脉通路"),
-            new Template("体表肿物切除术", 1, 1, 4,
-                    "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"));
+            new Template("体表肿物切除术", 1, 1, 4, 40,
+                    "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
+            new Template("腱鞘囊肿切除术", 1, 1, 4, 35,
+                    "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
+            new Template("拔甲术", 1, 1, 1, 25,
+                    "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
+            new Template("包皮环切术", 1, 1, 1, 30,
+                    "包茎反复感染，影响排尿与清洁，择期手术")
+    );
 
-    private record Template(String name, int level, int incision, int anesthesia, String reason) {
+    private record Template(String name, int level, int incision, int anesthesia, int minutes, String reason) {
     }
 
     private final BizSimProperties props;
@@ -158,12 +169,18 @@ public class OperationTheatreService {
                 m.put("status", r.path("operationStatus").asInt(-1));
                 m.put("statusText", r.path("operationStatusText").asText(""));
                 m.put("operationName", r.path("plannedOperationName").asText(""));
+                m.put("surgeonName", r.path("surgeonName").asText(""));
+                m.put("anesthetistName", r.path("anesthetistName").asText(""));
+                m.put("anesthesiaTypeText", r.path("anesthesiaTypeText").asText(""));
                 m.put("running", isRunning);
                 m.put("done", isDone);
                 cases.add(m);
             }
             out.put("ok", true);
             out.put("date", LocalDate.now().format(DATE));
+            out.put("night", isNight(LocalDateTime.now(), cfg()));
+            out.put("rooms", cfg().roomList().size());
+            out.put("anesthetists", anesthetistIds().size());
             out.put("total", rows.size());
             out.put("running", running);
             out.put("done", done);
@@ -183,10 +200,15 @@ public class OperationTheatreService {
     /**
      * 滚动排台：手术排班不是早上排死一班，而是后台随时补台。
      *
-     * <p>规矩按真实手术间来：谁的手术间先空出来就排进谁家；新台至少提前 lead-minutes，
-     * 让公告屏上有「待开始」可看；待排+在途低于 backlog 就补；约七台里插一台急诊加台；
-     * 过了 day-end 不再加台（要留清场消毒）。当天首跑如果一台都没有，先补一台已做完的
-     * 和一台正在台上的，屏上立刻就有「已完成 / 进行中 / 待开始」三态。
+     * <p>白班：四个间同时开，谁先空出来就排谁家；一张台要同时占住「间 + 主刀 + 麻醉」三样，
+     * 排之前先把今天已排的占用读出来，撞上谁就往后推——HIS 那边排台会拦人力冲突，
+     * 仿真这里先算一遍，才不会一台一台被拒。
+     *
+     * <p>夜班（day-start 之前、day-end 之后）：只开值班间做急诊，两台之间留清场时间，
+     * 屏上不至于到了晚上九点就全是灰的「已完成」。过了 day-end 不再排择期。
+     *
+     * <p>当天首跑如果一台都没有，白天先补一台已做完的和一台正在台上的，屏上立刻就有
+     * 「已完成 / 进行中 / 待开始」三态；夜里不补——夜间只有急诊，编一台择期反而穿帮。
      */
     public synchronized Map<String, Object> planToday() {
         BizSimProperties.Operation c = cfg();
@@ -204,36 +226,59 @@ public class OperationTheatreService {
             return out;
         }
 
+        LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
+        boolean night = isNight(now, c);
         List<JsonNode> today = new ArrayList<>(todayRows(token));
         Map<Long, Boolean> usedAdmission = new HashMap<>();
+        Occupancy occ = new Occupancy();
         for (JsonNode r : today) {
             usedAdmission.put(r.path("admissionId").asLong(), true);
+            if (r.path("operationStatus").asInt(-1) == 4) {
+                continue;      // 取消的台不占间、不占人
+            }
+            LocalDateTime s = parse(r.path("plannedStartTime").asText(""));
+            LocalDateTime e = parse(r.path("plannedEndTime").asText(""));
+            if (s == null || e == null) {
+                continue;
+            }
+            occ.book(r.path("operationRoom").asText(""), s, e);
+            occ.book(r.path("surgeonId").asLong(0), s, e);
+            occ.book(r.path("anesthetistId").asLong(0), s, e);
         }
+
         List<String> notes = new ArrayList<>();
         int created = 0;
+
+        // 今天每位麻醉已经跟了几台：派台时优先给最闲的那位，不然一重启就总是头两个人轮着上，
+        // 后面几位一天零台——值班表看着就不像真的
+        Map<Long, Integer> anesLoad = new HashMap<>();
+        for (JsonNode r : today) {
+            if (r.path("operationStatus").asInt(-1) != 4) {
+                anesLoad.merge(r.path("anesthetistId").asLong(0), 1, Integer::sum);
+            }
+        }
+
         boolean firstOfDay = plannedDate == null || !plannedDate.equals(LocalDate.now());
         plannedDate = LocalDate.now();
 
-        List<JsonNode> inWard = null;
         Map<Long, List<JsonNode>> wardByDept = null;
 
-        // ① 当天首跑且今天一台都没有：补一台做完的、一台台上的，先把屏的层次撑出来
-        if (firstOfDay && today.isEmpty()) {
-            if (wardByDept == null) {
-                wardByDept = inWardByDept(token);
+        // ① 当天首跑：先把「今天已经干过的活」补出来，屏上才不是一个空手术室
+        //    今天一台都没有 → 先铺两台样板（已完成 / 在台上），三态齐全；
+        //    已经有旧铺底的几台 → 就按今天的开台时段一路补到此刻，补齐一天的真实密度
+        if (firstOfDay) {
+            wardByDept = inWardByDept(token);
+            if (today.isEmpty() && !night) {
+                created += backfill(token, today, wardByDept, usedAdmission, occ, rooms, notes);
             }
-            created += backfill(token, today, wardByDept, usedAdmission, rooms, notes);
+            created += catchUpDay(token, today, wardByDept, usedAdmission, occ, rooms, notes, anesLoad);
         }
 
-        // ② 滚动补台：待排+在途不够就排下一台
-        int total = today.size();
-        int backlog = backlogCount(today);
-        while (backlog < c.getBacklog() && total < c.getMaxPerDay()) {
-            Slot slot = nextSlot(today, c);
-            if (slot == null) {
-                notes.add("今天的台已排到 day-end 或手术间排满");
-                break;
-            }
+        // ② 滚动补台：白班按「间 × 人」一起排，夜班只在值班间开急诊
+        int pending = pendingCount(today);
+        int target = night ? Math.max(1, c.getNightPending()) : Math.max(1, c.getBacklog());
+        int guard = 0;
+        while (pending < target && today.size() < c.getMaxPerDay() && guard++ < 40) {
             if (wardByDept == null) {
                 wardByDept = inWardByDept(token);
             }
@@ -242,22 +287,33 @@ public class OperationTheatreService {
                 notes.add("外科各科在院名单里没有可排台的患者");
                 break;
             }
-            JsonNode admission = cand.admission();
-            usedAdmission.put(admission.path("admissionId").asLong(), true);
+            Template t = templateFor(cand.team(), today.size());
+            boolean emergency = night
+                    || java.util.concurrent.ThreadLocalRandom.current().nextDouble() < c.getEmergencyRate();
+            Slot slot = pickSlot(occ, cand, t, now, night, emergency, anesLoad);
+            if (slot == null) {
+                notes.add(night ? "值班间今夜的空档也排满了" : "今天的台已排到 day-end 或手术间排满");
+                break;
+            }
+            long admissionId = cand.admission().path("admissionId").asLong();
+            long surgeonId = surgeonOf(cand);
+            usedAdmission.put(admissionId, true);
             try {
-                if (createCase(cand, total, slot.room(), slot.start(), slot.end(), slot.emergency())) {
+                if (createCase(cand, today.size(), slot, t)) {
                     created++;
-                    total++;
-                    backlog++;
-                    // 刚排的台要立刻进本地视图，否则同一轮里下一台会再排进同一间、时间重叠（HIS 会拒）
+                    pending++;
                     today.add(syntheticSlot(slot));
+                    occ.book(slot.room(), slot.start(), slot.end());
+                    occ.book(surgeonId, slot.start(), slot.end());
+                    occ.book(slot.anesthetistId(), slot.start(), slot.end());
+                    anesLoad.merge(slot.anesthetistId(), 1, Integer::sum);
                 } else {
                     // 该患者已有在途台（跨天遗留），换下一个人，这个时段不算被占用
-                    notes.add("跳过已有在途台的患者：" + admission.path("patientName").asText(""));
+                    notes.add("跳过已有在途台的患者：" + cand.admission().path("patientName").asText(""));
                 }
             } catch (Exception e) {
                 notes.add("补台没成功：" + e.getMessage());
-                log.warn("手术台次没排成（admissionId={}）：{}", admission.path("admissionId").asLong(), e.getMessage());
+                log.warn("手术台次没排成（admissionId={}）：{}", admissionId, e.getMessage());
                 break;
             }
         }
@@ -265,35 +321,42 @@ public class OperationTheatreService {
         planned.add(created);
         out.put("ok", true);
         out.put("created", created);
-        out.put("todayTotal", total);
-        out.put("backlog", backlog);
+        out.put("todayTotal", today.size());
+        out.put("backlog", pending);
+        out.put("night", night);
+        out.put("rooms", night ? List.of(c.getNightRoom()) : rooms);
         out.put("notes", notes);
-        out.put("message", created == 0 ? "没排新台" : "新排 " + created + " 台，今天共 " + total + " 台");
+        out.put("message", created == 0 ? "没排新台" : "新排 " + created + " 台，今天共 " + today.size() + " 台");
         return out;
     }
 
     /** 当天首跑的历史台：一台已结束、一台正在台上，只为让屏上三态齐全。 */
     private int backfill(String token, List<JsonNode> today, Map<Long, List<JsonNode>> wardByDept,
-                         Map<Long, Boolean> used, List<String> rooms, List<String> notes) {
+                         Map<Long, Boolean> used, Occupancy occ, List<String> rooms, List<String> notes) {
         LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
         int created = 0;
         int[][] offsets = {{-150, -60}, {-60, 30}};   // 相对现在：已做完的、正在台上的
+        List<Long> anesthes = anesthetistIds();
         for (int i = 0; i < offsets.length && i < rooms.size(); i++) {
             Case cand = nextCase(wardByDept, used);
             if (cand == null) {
                 notes.add("外科各科在院名单不够，历史台没补全");
                 break;
             }
-            JsonNode admission = cand.admission();
-            used.put(admission.path("admissionId").asLong(), true);
+            used.put(cand.admission().path("admissionId").asLong(), true);
+            Template t = templateFor(cand.team(), i);
+            LocalDateTime s = now.plusMinutes(offsets[i][0]);
+            LocalDateTime e = now.plusMinutes(offsets[i][1]);
+            Slot slot = new Slot(rooms.get(i), s, e, false, anesthes.get(i % anesthes.size()));
             try {
-                LocalDateTime s = now.plusMinutes(offsets[i][0]);
-                LocalDateTime e = now.plusMinutes(offsets[i][1]);
-                if (createCase(cand, today.size() + created, rooms.get(i), s, e, false)) {
+                if (createCase(cand, today.size(), slot, t)) {
                     created++;
-                    today.add(syntheticSlot(new Slot(rooms.get(i), s, e, false)));
+                    today.add(syntheticSlot(slot));
+                    occ.book(slot.room(), s, e);
+                    occ.book(surgeonOf(cand), s, e);
+                    occ.book(slot.anesthetistId(), s, e);
                 } else {
-                    notes.add("历史台跳过：" + admission.path("patientName").asText("") + " 已有在途台");
+                    notes.add("历史台跳过：" + cand.admission().path("patientName").asText("") + " 已有在途台");
                 }
             } catch (Exception ex) {
                 notes.add("历史台没补成：" + ex.getMessage());
@@ -302,53 +365,213 @@ public class OperationTheatreService {
         return created;
     }
 
-    /** 下一个空档：谁的手术间先空出来就排谁家；急诊只看最近的空档。 */
-    private Slot nextSlot(List<JsonNode> today, BizSimProperties.Operation c) {
+    /**
+     * 补当天已经过去的历史台：从 day-start 起，三个间同时连台，一路铺到此刻
+     * （过了 day-end 就铺到收工时刻），最多铺到 max-per-day。
+     *
+     * <p>为什么要有这一步：仿真服务白天可能没在跑（开发重启用 IDEA、机器刚开机、昨天挂着没重启），
+     * 到晚上一开机，公告屏「今日」只剩几条旧铺底的台，看着像全院停诊。真实手术室的墙屏在
+     * 夜里看到的是「今天干了三十多台」——所以首跑时按当天的开台时段把这段历史补出来，
+     * 计划时段落在过去的台交给下一次巡检逐台补录开台与收台，实际起止时间也就有了。
+     *
+     * <p>补的时候同样要占住「间 + 主刀 + 麻醉」：不然 HIS 排台会被人力冲突拒。
+     */
+    private int catchUpDay(String token, List<JsonNode> today, Map<Long, List<JsonNode>> wardByDept,
+                           Map<Long, Boolean> used, Occupancy occ, List<String> rooms, List<String> notes,
+                           Map<Long, Integer> anesLoad) {
+        BizSimProperties.Operation c = cfg();
         LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
-        LocalDateTime dayEnd = LocalDate.now().atTime(LocalTime.parse(c.getDayEnd()));
-        boolean emergency = java.util.concurrent.ThreadLocalRandom.current().nextDouble() < c.getEmergencyRate();
-        int duration = emergency ? 45 : Math.max(30, c.getSlotMinutes());
-        int lead = emergency ? 5 : Math.max(5, c.getLeadMinutes());
-
-        Map<String, LocalDateTime> freeAt = new LinkedHashMap<>();
-        for (String room : c.roomList()) {
-            freeAt.put(room, now);
+        LocalDateTime dayStart = now.toLocalDate().atTime(LocalTime.parse(c.getDayStart()));
+        LocalDateTime dayEnd = now.toLocalDate().atTime(LocalTime.parse(c.getDayEnd()));
+        // 只补到此刻；已经过了收工时刻就补到收工，夜里不开择期
+        LocalDateTime cut = now.isBefore(dayEnd) ? now : dayEnd;
+        if (!cut.isAfter(dayStart.plusMinutes(60))) {
+            return 0;      // 早上刚开台，没什么历史可补
         }
-        for (JsonNode r : today) {
-            if (r.path("operationStatus").asInt(-1) == 4) {
-                continue;      // 取消的台不占间
+        int gap = Math.max(0, c.getRoomGapMinutes());
+        int created = 0;
+        int guard = 0;
+        while (today.size() < c.getMaxPerDay() && guard++ < 60) {
+            if (wardByDept == null) {
+                wardByDept = inWardByDept(token);
             }
-            String room = r.path("operationRoom").asText("");
-            if (!freeAt.containsKey(room)) {
+            Case cand = nextCase(wardByDept, used);
+            if (cand == null) {
+                notes.add("在院名单不够，历史台补到 " + today.size() + " 台为止");
+                break;
+            }
+            Template t = templateFor(cand.team(), today.size());
+            Slot slot = pickSlotBetween(occ, cand, t, dayStart, cut, rooms, gap, anesLoad);
+            if (slot == null) {
+                break;     // 今天的间位已经排满
+            }
+            long admissionId = cand.admission().path("admissionId").asLong();
+            used.put(admissionId, true);
+            try {
+                if (createCase(cand, today.size(), slot, t)) {
+                    created++;
+                    today.add(syntheticSlot(slot));
+                    occ.book(slot.room(), slot.start(), slot.end());
+                    occ.book(surgeonOf(cand), slot.start(), slot.end());
+                    occ.book(slot.anesthetistId(), slot.start(), slot.end());
+                    anesLoad.merge(slot.anesthetistId(), 1, Integer::sum);
+                }
+            } catch (Exception e) {
+                notes.add("历史台没补成：" + e.getMessage());
+                log.warn("历史台没补成（admissionId={}）：{}", admissionId, e.getMessage());
+                break;
+            }
+        }
+        if (created > 0) {
+            log.info("补齐当天历史台 {} 台（{}-{} 时段），今天共 {} 台", created,
+                    dayStart.format(HHMM), cut.format(HHMM), today.size());
+        }
+        return created;
+    }
+
+    /** 在 [earliest, limit] 里找一个「间 + 主刀 + 麻醉」都能开工的最早时段（补历史台用）。 */
+    private Slot pickSlotBetween(Occupancy occ, Case cand, Template t, LocalDateTime earliest,
+                                 LocalDateTime limit, List<String> rooms, int gap,
+                                 Map<Long, Integer> anesLoad) {
+        long surgeonId = surgeonOf(cand);
+        int minutes = Math.max(15, t.minutes());
+        List<Long> anesthes = anesthetistIds();
+        Slot best = null;
+        for (String room : rooms) {
+            if (room == null || room.isBlank()) {
                 continue;
             }
-            LocalDateTime end = parse(r.path("plannedEndTime").asText(""));
-            if (end != null && end.isAfter(freeAt.get(room))) {
-                freeAt.put(room, end);
+            LocalDateTime free = occ.roomFree(room, gap);
+            LocalDateTime start = (free == null || free.equals(LocalDateTime.MIN) || free.isBefore(earliest))
+                    ? earliest : free;
+            start = roundUpTo5(start);
+            long anesth = 0;
+            for (int i = 0; i < 3; i++) {
+                LocalDateTime s1 = occ.nextFree(surgeonId, start, minutes);
+                LocalDateTime chosenAt = null;
+                long chosen = 0;
+                for (long id : anesthes) {
+                    LocalDateTime s = occ.nextFree(id, s1, minutes);
+                    if (prefer(s, id, chosenAt, chosen, anesLoad)) {
+                        chosenAt = s;
+                        chosen = id;
+                    }
+                }
+                if (chosenAt == null) {
+                    break;
+                }
+                anesth = chosen;
+                if (chosenAt.equals(start)) {
+                    break;
+                }
+                start = chosenAt;
+            }
+            if (anesth == 0 || !occ.free(surgeonId, start, minutes)) {
+                continue;
+            }
+            if (start.plusMinutes(minutes).isAfter(limit)) {
+                continue;
+            }
+            if (best == null || start.isBefore(best.start())) {
+                best = new Slot(room, start, start.plusMinutes(minutes), false, anesth);
             }
         }
-        String best = null;
-        for (Map.Entry<String, LocalDateTime> e : freeAt.entrySet()) {
-            if (best == null || e.getValue().isBefore(freeAt.get(best))) {
-                best = e.getKey();
+        return best;
+    }
+
+    /**
+     * 派台时挑哪位麻醉：先比谁能更早空出来；同一时刻都能上的，给今天跟台最少的那位。
+     *
+     * <p>只按「最早空出来」挑的话，池子里总落在排在前面的两三位身上，其余几位一天零台——
+     * 值班表一眼就假。所以并列时按当天的台次量摊平。
+     */
+    private static boolean prefer(LocalDateTime candidate, long id, LocalDateTime currentBestAt,
+                                  long currentBestId, Map<Long, Integer> anesLoad) {
+        if (currentBestAt == null) {
+            return true;
+        }
+        if (candidate.isBefore(currentBestAt)) {
+            return true;
+        }
+        if (candidate.isAfter(currentBestAt)) {
+            return false;
+        }
+        int a = anesLoad == null ? 0 : anesLoad.getOrDefault(id, 0);
+        int b = anesLoad == null ? 0 : anesLoad.getOrDefault(currentBestId, 0);
+        return a < b;
+    }
+
+    /**
+     * 挑一个能开工的（间 + 时段 + 麻醉）。
+     *
+     * <p>不是「挑最早空出来的间」就完事：HIS 排台会拦「同一主刀/麻醉不能同时分身两台」，
+     * 只挑间会让后一台必然被拒。这里把间、主刀、麻醉三份占用合起来算，谁忙就把开始时间
+     * 往后推，麻醉从池子里挑「最早能腾出手」的那位，最后取整体最早的那一组。
+     */
+    private Slot pickSlot(Occupancy occ, Case cand, Template t, LocalDateTime now,
+                          boolean night, boolean emergency, Map<Long, Integer> anesLoad) {
+        BizSimProperties.Operation c = cfg();
+        long surgeonId = surgeonOf(cand);
+        int minutes = night ? Math.max(20, c.getNightMinutes()) : Math.max(15, t.minutes());
+        int lead = night ? Math.max(5, c.getNightLead()) : Math.max(5, c.getLeadMinutes());
+        LocalDateTime limit = night
+                ? nextDayStart(now, c)
+                : now.toLocalDate().atTime(LocalTime.parse(c.getDayEnd()));
+        List<String> rooms = night ? List.of(c.getNightRoom()) : c.roomList();
+        LocalDateTime earliest = now.plusMinutes(lead);
+        int gap = night ? Math.max(0, c.getNightGap()) : Math.max(0, c.getRoomGapMinutes());
+        List<Long> anesthes = anesthetistIds();
+
+        Slot best = null;
+        for (String room : rooms) {
+            if (room == null || room.isBlank()) {
+                continue;
+            }
+            LocalDateTime start = occ.roomFree(room, gap);
+            if (start.isBefore(earliest)) {
+                start = earliest;
+            }
+            start = roundUpTo5(start);
+
+            long anesth = 0;
+            // 主刀与麻醉互相让位：把开始时间推到两人都空出来的最早一刻，最多迭代三次
+            for (int i = 0; i < 3; i++) {
+                LocalDateTime s1 = occ.nextFree(surgeonId, start, minutes);
+                LocalDateTime chosenAt = null;
+                long chosen = 0;
+                for (long id : anesthes) {
+                    LocalDateTime s = occ.nextFree(id, s1, minutes);
+                    if (prefer(s, id, chosenAt, chosen, anesLoad)) {
+                        chosenAt = s;
+                        chosen = id;
+                    }
+                }
+                if (chosenAt == null) {
+                    break;
+                }
+                anesth = chosen;
+                if (chosenAt.equals(start)) {
+                    break;
+                }
+                start = chosenAt;
+            }
+            if (anesth == 0 || !occ.free(surgeonId, start, minutes) || !occ.free(anesth, start, minutes)) {
+                continue;
+            }
+            if (start.plusMinutes(minutes).isAfter(limit)) {
+                continue;
+            }
+            if (best == null || start.isBefore(best.start())) {
+                best = new Slot(room, start, start.plusMinutes(minutes), emergency, anesth);
             }
         }
-        if (best == null) {
-            return null;
-        }
-        LocalDateTime start = freeAt.get(best).isAfter(now.plusMinutes(lead))
-                ? freeAt.get(best) : now.plusMinutes(lead);
-        start = roundUpTo5(start);
-        if (!start.isBefore(dayEnd.minusMinutes(30)) || start.plusMinutes(duration).isAfter(dayEnd)) {
-            return null;
-        }
-        return new Slot(best, start, start.plusMinutes(duration), emergency);
+        return best;
     }
 
-    private record Slot(String room, LocalDateTime start, LocalDateTime end, boolean emergency) {
+    private record Slot(String room, LocalDateTime start, LocalDateTime end, boolean emergency, long anesthetistId) {
     }
 
-    /** 本地视图里的一条台次，只为算空档用（不参与推进、不回写）。 */
+    /** 本地视图里的一条台次，只为算台数与空档用（不参与推进、不回写）。 */
     private JsonNode syntheticSlot(Slot s) {
         ObjectNode n = http.mapper().createObjectNode();
         n.put("operationRoom", s.room());
@@ -367,30 +590,105 @@ public class OperationTheatreService {
     }
 
     /** 待排 + 已排 + 核对完成（还没收台）的台数。 */
-    private int backlogCount(List<JsonNode> rows) {
+    private int pendingCount(List<JsonNode> rows) {
         int n = 0;
         for (JsonNode r : rows) {
             int status = r.path("operationStatus").asInt(-1);
-            if ((status == 0 || status == 1 || status == 2)
-                    && (r.path("operationEndTime").isNull() || r.path("operationEndTime").asText("").isBlank())) {
+            boolean ended = !r.path("operationEndTime").isNull() && !r.path("operationEndTime").asText("").isBlank();
+            if (status >= 0 && status <= 2 && !ended) {
                 n++;
             }
         }
         return n;
     }
 
+    /** 现在是不是夜班（day-start 之前、day-end 之后）：只有值班间开急诊。 */
+    private boolean isNight(LocalDateTime now, BizSimProperties.Operation c) {
+        LocalTime t = now.toLocalTime();
+        LocalTime start = LocalTime.parse(c.getDayStart());
+        LocalTime end = LocalTime.parse(c.getDayEnd());
+        return t.isBefore(start) || !t.isBefore(end);
+    }
+
+    /** 夜班这一轮的截止时间：下一个 day-start（夜里排的台不能压到白班开台）。 */
+    private LocalDateTime nextDayStart(LocalDateTime now, BizSimProperties.Operation c) {
+        LocalDateTime end = now.toLocalDate().atTime(LocalTime.parse(c.getDayStart()));
+        return end.isAfter(now) ? end : end.plusDays(1);
+    }
+
+    /** 间与人的占用表：一张台要同时占住手术间、主刀、麻醉，三者任一冲突 HIS 都会拒。 */
+    private static final class Occupancy {
+        private final Map<String, List<LocalDateTime[]>> rooms = new HashMap<>();
+        private final Map<Long, List<LocalDateTime[]>> people = new HashMap<>();
+
+        void book(String room, LocalDateTime start, LocalDateTime end) {
+            if (room == null || room.isBlank() || start == null || end == null) {
+                return;
+            }
+            rooms.computeIfAbsent(room, k -> new ArrayList<>()).add(new LocalDateTime[]{start, end});
+        }
+
+        void book(long personId, LocalDateTime start, LocalDateTime end) {
+            if (personId <= 0 || start == null || end == null) {
+                return;
+            }
+            people.computeIfAbsent(personId, k -> new ArrayList<>()).add(new LocalDateTime[]{start, end});
+        }
+
+        /** 该间最早能开工的时刻（含清场间隔 gap 分钟）；从没排过就是 null，交给调用方当下班次。 */
+        LocalDateTime roomFree(String room, int gap) {
+            LocalDateTime free = null;
+            for (LocalDateTime[] iv : rooms.getOrDefault(room, List.of())) {
+                if (free == null || iv[1].isAfter(free)) {
+                    free = iv[1];
+                }
+            }
+            if (free == null) {
+                return LocalDateTime.MIN;
+            }
+            return gap > 0 ? free.plusMinutes(gap) : free;
+        }
+
+        /** 该人从 start 起、连续 minutes 分钟能空出来的最早时刻。 */
+        LocalDateTime nextFree(long personId, LocalDateTime start, int minutes) {
+            List<LocalDateTime[]> list = people.getOrDefault(personId, List.of());
+            if (list.isEmpty()) {
+                return start;
+            }
+            LocalDateTime s = start;
+            for (int guard = 0; guard <= list.size() + 1; guard++) {
+                boolean moved = false;
+                for (LocalDateTime[] iv : list) {
+                    if (s.isBefore(iv[1]) && iv[0].isBefore(s.plusMinutes(minutes))) {
+                        s = iv[1];
+                        moved = true;
+                        break;
+                    }
+                }
+                if (!moved) {
+                    break;
+                }
+            }
+            return s;
+        }
+
+        boolean free(long personId, LocalDateTime start, int minutes) {
+            LocalDateTime s = nextFree(personId, start, minutes);
+            return s.isEqual(start);
+        }
+    }
+
     // ── 铺台：申请 → 排台 → 术前核对 ─────────────────────────
 
     /** 排台：每台都按候选岗位轮着试，哪个岗位过了就用它把三步走完。返回 false = 该患者已有在途台、本轮跳过。 */
-    private boolean createCase(Case cand, int index, String room,
-                               LocalDateTime start, LocalDateTime end, boolean emergency) {
-        boolean em = emergency || gateFallback;
-        Exception last = tryCreate(cand, index, room, start, end, em);
+    private boolean createCase(Case cand, int index, Slot slot, Template t) {
+        boolean em = slot.emergency() || gateFallback;
+        Exception last = tryCreate(cand, index, slot, t, em);
         if (last != null && cfg().isEmergencyBypass() && !em && last.getMessage() != null
                 && last.getMessage().startsWith("申请被拒")) {
             // 择期台被「申请人没有手术授权」挡下：HIS 对急诊允许放行留痕，退成急诊加台
             log.info("择期台改走急诊加台（申请人无手术授权，走越权留痕）：{}", last.getMessage());
-            last = tryCreate(cand, index, room, start, end, true);
+            last = tryCreate(cand, index, slot, t, true);
             if (last == null) {
                 gateFallback = true;
                 return true;
@@ -407,12 +705,11 @@ public class OperationTheatreService {
     }
 
     /** 依次试候选岗位；成功返回 null，全部失败返回最后一个错误。 */
-    private Exception tryCreate(Case cand, int index, String room,
-                                LocalDateTime start, LocalDateTime end, boolean emergency) {
+    private Exception tryCreate(Case cand, int index, Slot slot, Template t, boolean emergency) {
         Exception last = null;
         for (String role : candidates()) {
             try {
-                if (!applyAndSchedule(tokenOf(role), cand, index, room, start, end, emergency)) {
+                if (!applyAndSchedule(tokenOf(role), cand, index, slot, t, emergency)) {
                     return SKIPPED;
                 }
                 activeApplicant = role;
@@ -429,12 +726,14 @@ public class OperationTheatreService {
     }
 
     /** @return true = 这次真的排上了（新建或复用待排期的旧单）；false = 已有在途台，本轮不动它 */
-    private boolean applyAndSchedule(String token, Case cand, int index, String room,
-                                     LocalDateTime start, LocalDateTime end, boolean emergency) {
+    private boolean applyAndSchedule(String token, Case cand, int index, Slot slot,
+                                     Template t, boolean emergency) {
         BizSimProperties.Operation c = cfg();
         JsonNode admission = cand.admission();
         BizSimProperties.Operation.Team team = cand.team();
-        Template t = templateFor(team, index);
+        LocalDateTime start = slot.start();
+        LocalDateTime end = slot.end();
+        String room = slot.room();
 
         // ① 手术申请（申请人必须同时满足：有 ipd:surgery:add 权限、有手术技术授权、数据范围覆盖该患者科室）
         // 先看这个住院有没有同术式的在途单：HIS 侧"同住院+同术式只允许一条在途"，
@@ -485,7 +784,7 @@ public class OperationTheatreService {
         schedule.put("plannedStartTime", start.format(DATETIME));
         schedule.put("plannedEndTime", end.format(DATETIME));
         schedule.put("surgeonId", team.getSurgeonId() == null ? c.getSurgeonId() : team.getSurgeonId());
-        schedule.put("anesthetistId", c.getAnesthetistId());
+        schedule.put("anesthetistId", slot.anesthetistId());
         schedule.put("scheduleRemark", "SIM 仿真排台");
         CallResult scheduled = http.post("/patient/inpatient/operationApply/schedule", token, schedule.toString());
         if (scheduled.bizCode() != 200) {
@@ -651,7 +950,7 @@ public class OperationTheatreService {
     private List<JsonNode> todayRows(String token) {
         String day = LocalDate.now().format(DATE);
         CallResult r = http.get("/patient/inpatient/operationApply/listPage?plannedDateFrom=" + day
-                + "&plannedDateTo=" + day + "&pageNum=1&pageSize=100", token);
+                + "&plannedDateTo=" + day + "&pageNum=1&pageSize=300", token);
         if (r.bizCode() != 200) {
             throw new IllegalStateException("取当天排台失败：" + r.message());
         }
@@ -700,6 +999,11 @@ public class OperationTheatreService {
                 if (id <= 0 || used.containsKey(id)) {
                     continue;
                 }
+                // 铺底里的测试患者（「行标B4_20747」「权限验证探针」这种）不进手术室：
+                // 墙屏上挂着这种名字，整个屏就露馅了
+                if (looksLikeTestPatient(n.path("patientName").asText(""))) {
+                    continue;
+                }
                 // 入院不足 2 小时的先不排：术前化验、访视都还没走完，当天就上台不合流程
                 LocalDateTime admitTime = parse(n.path("admitTime").asText(""));
                 if (admitTime != null && admitTime.isAfter(LocalDateTime.now().minusHours(2))) {
@@ -712,9 +1016,34 @@ public class OperationTheatreService {
         return null;
     }
 
+    /**
+     * 是不是铺底/联调留下的测试患者。
+     *
+     * <p>HIS 的测试数据往往是「行标B4_20747」「权限验证探针」「数据权限验证医生」这类带下划线、
+     * 带行标/测试/验证字样的名字。手术室墙屏是演示时最正面的一块屏，这类名字不能上台。
+     */
+    private static boolean looksLikeTestPatient(String name) {
+        if (name == null || name.isBlank()) {
+            return true;
+        }
+        return name.contains("_") || name.contains("行标") || name.contains("测试")
+                || name.contains("验证") || name.contains("探针") || name.contains("样例");
+    }
+
     private List<BizSimProperties.Operation.Team> teams() {
         BizSimProperties.Operation c = cfg();
         return c.getTeams() == null ? List.of() : c.getTeams();
+    }
+
+    /** 这台的主刀：团队配了就用团队的，没配才回落到全局兜底主刀。 */
+    private long surgeonOf(Case cand) {
+        Long id = cand.team() == null ? null : cand.team().getSurgeonId();
+        return id == null ? cfg().getSurgeonId() : id;
+    }
+
+    /** 麻醉医师池：四个间要四位麻醉，否则 HIS 的人力冲突闸会把台次压成一条连台的队。 */
+    private List<Long> anesthetistIds() {
+        return cfg().anesthetistList();
     }
 
     /** 术式按科室挑：普外做切开引流，心胸外科做胸腔引流——同一个科别里乱开会被查。 */
@@ -814,3 +1143,5 @@ public class OperationTheatreService {
         return v == null || v.isBlank() ? fallback : v;
     }
 }
+
+

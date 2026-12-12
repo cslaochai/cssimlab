@@ -18,6 +18,7 @@ import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.SlotInfo;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
@@ -478,6 +479,7 @@ public final class EdgeScenarios {
         c.persona = PersonaFactory.forDept(c.deptName);
         c.age = DeptProfile.ageOf(c.persona.birthDate());
         c.profile = DeptProfile.of(c.deptName);
+        c.allergy = AllergyFactory.of(c.persona);
         c.visit = c.profile.visit(c.persona.gender(), java.util.concurrent.ThreadLocalRandom.current());
         c.vitals = Vitals.of(c.persona.birthDate(), c.persona.gender(), c.visit.diagnosis().contains("炎")
                 || c.visit.diagnosis().contains("感染"), java.util.concurrent.ThreadLocalRandom.current());
@@ -501,6 +503,7 @@ public final class EdgeScenarios {
         }
         c.patientId = created.data().path("id").asLong();
         c.patientNo = created.data().path("patientNo").asText("");
+        AllergyWriter.write(this.http, this.pool.one("nurse"), c.patientId, c.allergy);
         ObjectNode a = this.http.mapper().createObjectNode();
         a.put("patientId", c.patientId);
         a.put("scheduleId", slot.scheduleId());
@@ -651,7 +654,7 @@ public final class EdgeScenarios {
         b.put("doctorName", c.doctorName);
         b.put("chiefComplaint", c.visit.chief());
         b.put("presentIllness", c.visit.present());
-        b.put("allergyHistory", "否认药物及食物过敏史");
+        b.put("allergyHistory", c.allergy == null ? "否认药物及食物过敏史" : c.allergy.text());
         b.put("pastHistory", c.profile.pastHistory(c.age));
         b.put("personalHistory", c.profile.personalHistory(c.age));
         b.put("familyHistory", "否认家族遗传病史");
@@ -706,6 +709,7 @@ public final class EdgeScenarios {
         Persona persona;
         int age;
         DeptProfile profile;
+        AllergyFactory.Profile allergy;
         DeptProfile.Visit visit;
         Vitals vitals;
         RoleSession cashier;

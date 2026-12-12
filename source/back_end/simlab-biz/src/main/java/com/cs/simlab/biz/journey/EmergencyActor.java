@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -150,6 +151,7 @@ public final class EmergencyActor {
         // 先建档：register 支持新患者模式，但它不回急诊记录 ID；
         // 自己建档后再登记，就能用患者号回读列表精确定位这条急诊，避免按姓名猜。
         Persona persona = PersonaFactory.next(16, 88);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         JsonNode created = createPatient(cashier, persona);
         if (created == null) {
             return StageResult.fail(STAGE_WAITING, "患者建档失败（收费员账号无患者新增权限或患者域报错）", null);
@@ -162,6 +164,8 @@ public final class EmergencyActor {
         if (v.patientId <= 0) {
             return StageResult.fail(STAGE_WAITING, "建档未返回患者 ID", null);
         }
+        // 急诊分诊护士(10054)有 patient:profile:add，登记过敏史不用再换岗位
+        AllergyWriter.write(http, triage, v.patientId, allergy);
 
         v.doctorId = doctor.employeeId();
         v.doctorName = doctor.realName();

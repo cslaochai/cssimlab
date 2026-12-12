@@ -1,8 +1,10 @@
 package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -94,6 +96,7 @@ public class SurgicalWardSeeder {
         }
         RoleSession cashier = pool.one("cashier");
         RoleSession admin = pool.one("admin");
+        RoleSession nurse = pool.one("nurse");
         if (cashier == null || admin == null) {
             notes.add("补造住院患者失败：岗位池里没有收费员或管理员账号");
             return 0;
@@ -113,7 +116,7 @@ public class SurgicalWardSeeder {
                 break;
             }
             try {
-                int n = seedOneDept(e.getValue(), cashier, admin);
+                int n = seedOneDept(e.getValue(), cashier, admin, nurse);
                 made += n;
             } catch (Exception ex) {
                 notes.add("补造住院患者失败（" + e.getValue().getDeptName() + "）：" + ex.getMessage());
@@ -128,7 +131,8 @@ public class SurgicalWardSeeder {
     }
 
     /** 一个科室补 2 位：够排一台下一班，又不至于一次把病区塞满。 */
-    private int seedOneDept(BizSimProperties.Operation.Team team, RoleSession cashier, RoleSession admin) {
+    private int seedOneDept(BizSimProperties.Operation.Team team, RoleSession cashier, RoleSession admin,
+                            RoleSession nurse) {
         long deptId = team.getDeptId();
         String deptName = team.getDeptName() == null ? "" : team.getDeptName();
 
@@ -151,7 +155,7 @@ public class SurgicalWardSeeder {
         for (int i = 0; i < quota; i++) {
             long bedId = beds.get(i).path("bedId").asLong();
             String bedNo = beds.get(i).path("bedNo").asText("");
-            long patientId = createPatient(cashier, deptName);
+            long patientId = createPatient(cashier, deptName, nurse);
             if (patientId <= 0) {
                 continue;
             }
@@ -197,8 +201,9 @@ public class SurgicalWardSeeder {
     }
 
     /** 门诊建档：患者档案是全院的，建档走收费员（门诊建档窗口就是它在做）。 */
-    private long createPatient(RoleSession cashier, String deptName) {
+    private long createPatient(RoleSession cashier, String deptName, RoleSession nurse) {
         var persona = PersonaFactory.forDept(deptName);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
         p.put("gender", persona.gender());
@@ -216,7 +221,9 @@ public class SurgicalWardSeeder {
             log.warn("患者建档被拒：{}", r.message());
             return 0;
         }
-        return r.data().path("id").asLong();
+        long patientId = r.data().path("id").asLong();
+        AllergyWriter.write(http, nurse, patientId, allergy);
+        return patientId;
     }
 
     /** 入院登记：分床占床、写入院诊断，时间用昨天。 */

@@ -8,11 +8,13 @@ import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.NurseRosterService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
+import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.VisitSession;
 import com.cs.simlab.persist.SimPersistService;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -274,6 +276,7 @@ public class JourneyService {
             throw new IllegalStateException("收费员岗位未登录，先点一次「按门诊节奏运行」");
         }
         Persona persona = PersonaFactory.next();
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         int age = java.time.Period.between(persona.birthDate(), java.time.LocalDate.now()).getYears();
         String insType = insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age, true);
 
@@ -304,6 +307,9 @@ public class JourneyService {
         p.put("medicalInsuranceType", insType);
         p.put("medicalInsuranceNo", persona.idCard());
         com.cs.simlab.common.http.CallResult r = http.post("/patient/patientUpsert", cashier.token(), p.toString());
+        if (r.bizCode() == 200) {
+            AllergyWriter.write(http, pool.one("nurse"), r.data().path("id").asLong(), allergy);
+        }
         out.put("ok", r.bizCode() == 200);
         out.put("patientNo", r.data().path("patientNo").asText(""));
         out.put("message", r.bizCode() == 200 ? "参保开户并已建档" : r.message());

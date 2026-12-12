@@ -22,6 +22,8 @@ public final class VisitSession {
     public String diagnosis;
     public String diagnosisCode;
     public String diagnosisName;
+    /** 病历「过敏史」：由 AllergyFactory 按人抽，不能再写死成「否认」。 */
+    public String allergyText = "否认药物及食物过敏史";
 
     /** 分诊体征：按年龄抽样，结诊病历与分诊台必须一致，不能这边 36.5 那边 38.2。 */
     public String temperature;

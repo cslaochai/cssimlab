@@ -2,6 +2,7 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
@@ -88,6 +89,8 @@ public final class JourneyRunner {
         int age = DeptProfile.ageOf(persona.birthDate());
         DeptProfile.Visit visit = profile.visit(persona.gender(), random);
         Vitals vitals = Vitals.of(persona.birthDate(), persona.gender(), feverOf(visit), random);
+        // 过敏史跟人走：同一份数据既写病历「过敏史」，也写健康档案的过敏明细
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona.birthDate(), persona.gender(), random);
 
         s.patientName = persona.name();
         s.gender = persona.gender();
@@ -95,6 +98,7 @@ public final class JourneyRunner {
         s.idCard = persona.idCard();
         s.phone = persona.phone();
         s.age = age;
+        s.allergyText = allergy.text();
         s.chiefComplaint = visit.chief();
         s.diagnosis = visit.diagnosis();
         s.diagnosisCode = visit.icd();
@@ -113,6 +117,8 @@ public final class JourneyRunner {
         s.doctorName = slot.doctorName();
 
         RoleSession cashier = pool.one("cashier");
+        // 过敏明细要有 patient:profile:add 的岗位：病区护士 10014 有，门诊分诊护士没有
+        RoleSession allergyNurse = pool.one("nurse");
         // 挂号与收费是同一个窗口：HIS 的 opd:appointments:add 只授给了收费员(10015)，
         // 前台导诊(10018) 的岗位职责写明「不挂号、不收费」，拿导诊账号挂号就是 403。
         RoleSession registrar = pool.registrar();
@@ -135,6 +141,10 @@ public final class JourneyRunner {
         p.put("occupation", persona.occupation());
         p.put("cardType", 1);
         p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+        // 护士在岗时走结构化明细；缺岗位才退回主档文本，避免 HIS 自动迁移出一条「未评估」的重复记录
+        if (allergy.hasAllergy() && allergyNurse == null) {
+            p.put("allergyHistory", allergy.summary());
+        }
 
         // 先在医保局端参保开户：HIS 只存费别和医保号，个账余额在医保侧，
         // 没有参保档案，挂号/收费走 2301 时医保侧认不到人，个账一分都扣不动。
@@ -153,6 +163,9 @@ public final class JourneyRunner {
         s.patientId = created.data().path("id").asLong();
         s.patientNo = created.data().path("patientNo").asText("");
         s.stage = "建档";
+        if (allergy.hasAllergy() && allergyNurse != null) {
+            AllergyWriter.write(http, allergyNurse, s.patientId, allergy);
+        }
         // 真实节奏：窗口建卡要排队，不是点一下就好
         dwell("register");
 
@@ -426,7 +439,7 @@ public final class JourneyRunner {
         // 结诊九项硬性必填：主诉/现病史/过敏史/既往史/个人史/家族史/体温/收缩压/诊断
         b.put("chiefComplaint", visit.chief());
         b.put("presentIllness", visit.present());
-        b.put("allergyHistory", "否认药物及食物过敏史");
+        b.put("allergyHistory", s.allergyText);
         b.put("pastHistory", profile.pastHistory(s.age));
         b.put("personalHistory", profile.personalHistory(s.age));
         b.put("familyHistory", "否认家族遗传病史");

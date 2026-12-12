@@ -20,6 +20,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -157,6 +159,10 @@ public class OperationTheatreService {
     private volatile boolean gateFallback;
     /** 单台失败后的冷却：HIS 拒了就别每 30 秒撞一次同一个错。 */
     private final Map<Long, Long> failUntil = new HashMap<>();
+    /** 已签过术前清点的台次：术中每个节拍都要补签一次的话，光查清点单就把 HIS 打满了。 */
+    private final Set<Long> preopCounted = ConcurrentHashMap.newKeySet();
+    /** 已补过麻醉文书（术前访视 + 麻醉记录）的台次，避免巡检反复打接口。 */
+    private final Set<Long> anesthesiaFiled = ConcurrentHashMap.newKeySet();
     /** 团队轮转游标：今天的台次在几个外科科室之间轮着来，而不是先把一个科的患者排光。 */
     private long teamCursor = 0;
     /** 在院名单缓存（科室 → 患者）：5 分钟一刷，节拍里不做十几个分页查询。 */
@@ -937,10 +943,21 @@ public class OperationTheatreService {
         List<JsonNode> rows = todayRows(token);
         int startedNow = 0;
         int finishedNow = 0;
+        int anesthesiaFilled = 0;
         List<String> notes = new ArrayList<>();
         for (JsonNode r : rows) {
             long applyId = r.path("id").asLong();
             int status = r.path("operationStatus").asInt(-1);
+            if (status == 3) {
+                // 今天已经收的台次：补术前访视与麻醉记录，麻醉工作站才有当天真实流水。
+                // 一轮最多补 20 台，免得启动瞬间几十台一起打 HIS。
+                if (!anesthesiaFiled.contains(applyId) && anesthesiaFilled < 20) {
+                    anesthesiaFilled++;
+                    LocalDateTime started = parse(r.path("operationStartTime").asText(""));
+                    ensureAnesthesiaDocs(token, applyId, r, started);
+                }
+                continue;
+            }
             if (status != 2) {           // 只推进「术前核对完成」的台；待排期/已取消/已完成都不碰
                 continue;
             }
@@ -962,9 +979,22 @@ public class OperationTheatreService {
                     }
                     continue;
                 }
-                if (hasStart && !hasEnd && plannedEnd != null && !now.isBefore(plannedEnd)) {
-                    LocalDateTime start = parse(r.path("operationStartTime").asText(""));
-                    if (finishCase(token, applyId, start == null ? plannedStart : start, plannedEnd, r)) finishedNow++;
+                if (hasStart && !hasEnd) {
+                    // 台上还没收的台次：补一次术前清点（覆盖重启、手工开台这类没走 startCase 的情况）
+                    if (r.path("operationLevel").asInt(1) >= 2 && !preopCounted.contains(applyId)) {
+                        try {
+                            ensureCountPhase(token, applyId, r, 1, 1);
+                            preopCounted.add(applyId);
+                        } catch (Exception e) {
+                            // 清点单已经在术前签过、或三阶段顺序已过，都别再每 10 秒撞一次
+                            preopCounted.add(applyId);
+                            log.warn("术前清点补签未成 applyId={}：{}", applyId, e.getMessage());
+                        }
+                    }
+                    if (plannedEnd != null && !now.isBefore(plannedEnd)) {
+                        LocalDateTime start = parse(r.path("operationStartTime").asText(""));
+                        if (finishCase(token, applyId, start == null ? plannedStart : start, plannedEnd, r)) finishedNow++;
+                    }
                 }
             } catch (Exception e) {
                 failed.increment();
@@ -998,13 +1028,28 @@ public class OperationTheatreService {
         }
         log.info("开台 {} {} 开始时间 {}", row.path("patientName").asText(""), row.path("operationRoom").asText(""),
                 start.format(HHMM));
+        // 术前器械清点是切皮前的事：开台就建单签第一轮，清点页在台上就能看到单号与进度
+        if (row.path("operationLevel").asInt(1) >= 2) {
+            try {
+                ensureCountPhase(token, applyId, row, 1, 1);
+                preopCounted.add(applyId);
+            } catch (Exception e) {
+                log.warn("术前清点未签成 applyId={}：{}", applyId, e.getMessage());
+            }
+        }
+        // 访视在入室前就该签完，麻醉记录留到收台时补
+        try {
+            ensureAnesthesiaVisit(token, applyId, row);
+        } catch (Exception e) {
+            log.warn("麻醉术前访视未成 applyId={}：{}", applyId, e.getMessage());
+        }
         return true;
     }
 
     private boolean finishCase(String token, long applyId, LocalDateTime start, LocalDateTime end, JsonNode row) {
         // 二级及以上：HIS 收台闸门要求先建器械清点单并走完三轮，仿真把这张单子按流程签完再收台
         if (row.path("operationLevel").asInt(1) >= 2) {
-            ensureCountDone(token, applyId, row);
+            ensureCountPhase(token, applyId, row, 2, 3);
         }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("applyId", applyId);
@@ -1026,6 +1071,7 @@ public class OperationTheatreService {
         }
         log.info("收台 {} {} {}~{}", row.path("patientName").asText(""), row.path("operationRoom").asText(""),
                 start.format(HHMM), end.format(HHMM));
+        ensureAnesthesiaDocs(token, applyId, row, start);
         return true;
     }
 
@@ -1038,6 +1084,16 @@ public class OperationTheatreService {
      * 已经签过的阶段会跳过：HIS 对重复登记是拒的，巡检重试时不能把整台卡死在这里。
      */
     private void ensureCountDone(String token, long applyId, JsonNode row) {
+        ensureCountPhase(token, applyId, row, 1, 3);
+    }
+
+    /**
+     * 把某一台次的清点单签出指定轮次区间（没有单子先建档）。
+     *
+     * <p>分两段调用才符合台上的真实节奏：开台前签「术前」，收台时签「关体前 / 关体后」。
+     * 一次性把三轮签完只适合补录，正常台次会让清点单在手术进行中还显示成"待建单"。
+     */
+    private void ensureCountPhase(String token, long applyId, JsonNode row, int fromPhase, int toPhase) {
         JsonNode sheet = countSheet(token, applyId);
         List<Long> nurses = cfg().countNurseList();
         if (sheet == null) {
@@ -1068,7 +1124,7 @@ public class OperationTheatreService {
         }
         long countId = sheet.path("id").asLong();
         long nurseId = nurses.isEmpty() ? 0L : nurses.get(0);
-        for (int phase = 1; phase <= 3; phase++) {
+        for (int phase = fromPhase; phase <= toPhase; phase++) {
             ObjectNode body = http.mapper().createObjectNode();
             body.put("countId", countId);
             body.put("phase", phase);
@@ -1085,8 +1141,8 @@ public class OperationTheatreService {
                 throw new IllegalStateException("第 " + phase + " 轮清点被拒：" + r.message());
             }
         }
-        log.info("器械清点签齐 applyId={} 清点单={} {}", applyId, sheet.path("countNo").asText(""),
-                row.path("patientName").asText(""));
+        log.info("器械清点 applyId={} 清点单={} 第 {}~{} 轮 {} {}", applyId, sheet.path("countNo").asText(""),
+                fromPhase, toPhase, row.path("patientName").asText(""));
     }
 
     /** 某台手术已有的清点单；没有返回 null。 */
@@ -1097,6 +1153,258 @@ public class OperationTheatreService {
         }
         JsonNode data = r.data();
         return data == null || data.isNull() ? null : data;
+    }
+
+    // ── 麻醉文书（术前访视 + 麻醉记录） ─────────────────────
+
+    /**
+     * 给一台手术补麻醉文书：术前访视签完成 + 开一张麻醉记录并提交。
+     *
+     * <p>麻醉工作站要的是「谁麻的、麻法、ASA、时长、记录有没有提交」，仿真不写这几张单子，
+     * 那个页面就永远是空的。失败只记日志：文书缺一张不该把整台手术卡住。
+     */
+    private void ensureAnesthesiaDocs(String token, long applyId, JsonNode row, LocalDateTime start) {
+        // 麻醉文书的权限点在麻醉岗上：手术室护士岗位的令牌进不了 /anesthesia/*，必须换麻醉医师的会话
+        String anesToken = token;
+        try {
+            anesToken = tokenOf("anesthesia");
+        } catch (Exception ignored) {
+            // 岗位池里没有麻醉账号时退回原令牌，接口会明确报权限错，日志里能看到原因
+        }
+        try {
+            ensureAnesthesiaVisit(anesToken, applyId, row);
+        } catch (Exception e) {
+            log.warn("麻醉术前访视未成 applyId={}：{}", applyId, e.getMessage());
+        }
+        try {
+            ensureAnesthesiaRecord(anesToken, applyId, row, start);
+        } catch (Exception e) {
+            log.warn("麻醉记录未成 applyId={}：{}", applyId, e.getMessage());
+        }
+        anesthesiaFiled.add(applyId);
+    }
+
+    /** 术前访视：没有就建一张、按 ASA Ⅱ 级签「可施行麻醉」；已经有就跳过。 */
+    private void ensureAnesthesiaVisit(String token, long applyId, JsonNode row) {
+        CallResult exist = http.get("/patient/inpatient/anesthesia/visitGetByApply?applyId=" + applyId, token);
+        if (exist.bizCode() != 200) {
+            throw new IllegalStateException("取术前访视失败：" + exist.message());
+        }
+        if (exist.data() != null && !exist.data().isNull()) {
+            return;
+        }
+        boolean emergency = row.path("isEmergency").asInt(0) == 1;
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("applyId", applyId);
+        body.put("asaGrade", 2);
+        body.put("asaEmergency", emergency ? 1 : 0);
+        body.put("mallampati", 1);
+        body.put("mouthOpenCm", 4.5);
+        body.put("neckMobility", 1);
+        body.put("difficultAirway", 0);
+        body.put("airwayNote", "张口度 4.5cm，甲颏距离正常，Mallampati Ⅰ 级，无困难气道征象");
+        body.put("pastAnesthesiaHistory", "既往无麻醉史，无麻醉相关不良反应");
+        body.put("allergyHistory", allergyTextOf(row));
+        body.put("medicationHistory", "长期用药：无；术前抗凝药已按要求停用");
+        body.put("smokeDrink", "不吸烟，偶有饮酒");
+        body.put("npoStatus", emergency ? 2 : 1);
+        body.put("heightCm", 168);
+        body.put("weightKg", 65);
+        body.put("examSummary", "血常规、凝血四项、肝肾功能、电解质未见明显异常；心电图窦性心律，胸片双肺纹理清晰");
+        body.put("anesthesiaPlan", planOf(row.path("anesthesiaType").asInt(1)));
+        body.put("monitoringPlan", "无创血压、心电、脉搏血氧饱和度、呼气末二氧化碳持续监测");
+        body.put("riskAssessment", "ASA Ⅱ 级，气道评估无困难，麻醉风险可接受");
+        body.put("backupPlan", "插管困难时改喉罩或纤维支气管镜引导插管");
+        body.put("conclusion", 1);
+        body.put("conclusionNote", "各项检查完善，禁食禁饮达标，可施行麻醉");
+        body.put("remark", "SIM 仿真：术前访视");
+        CallResult saved = http.post("/patient/inpatient/anesthesia/visitSave", token, body.toString());
+        if (saved.bizCode() != 200) {
+            throw new IllegalStateException("术前访视保存被拒：" + saved.message());
+        }
+        CallResult again = http.get("/patient/inpatient/anesthesia/visitGetByApply?applyId=" + applyId, token);
+        JsonNode visit = again.data();
+        if (visit == null || visit.isNull() || visit.path("id").asLong() == 0) {
+            throw new IllegalStateException("术前访视已保存但回读不到");
+        }
+        ObjectNode finish = http.mapper().createObjectNode();
+        finish.put("visitId", visit.path("id").asLong());
+        finish.put("conclusion", 1);
+        finish.put("conclusionNote", "各项检查完善，可施行麻醉");
+        CallResult done = http.post("/patient/inpatient/anesthesia/visitFinish", token, finish.toString());
+        if (done.bizCode() != 200) {
+            throw new IllegalStateException("术前访视完成被拒：" + done.message());
+        }
+    }
+
+    /**
+     * 术前访视的过敏史从患者健康档案读，档案里空着才写「否认」。
+     *
+     * <p>麻醉访视单看不到档案里登记的青霉素、碘造影剂过敏，等于把最该在术前知道的风险漏掉；
+     * 但读档案要 patient:profile:list，麻醉岗没有，所以借护士岗位的令牌读一次（只读，不写）。
+     */
+    private String allergyTextOf(JsonNode row) {
+        long patientId = row.path("patientId").asLong(0);
+        if (patientId <= 0) {
+            return "否认药物、食物及消毒剂过敏";
+        }
+        try {
+            ObjectNode q = http.mapper().createObjectNode();
+            q.put("patientId", patientId);
+            CallResult r = http.post("/patient/allergy/list", tokenOf("nurse"), q.toString());
+            if (r.bizCode() == 200 && r.data() != null && r.data().isArray() && !r.data().isEmpty()) {
+                List<String> parts = new ArrayList<>();
+                for (JsonNode n : r.data()) {
+                    String name = n.path("allergenName").asText("");
+                    String severity = n.path("allergySeverity").asText("");
+                    if (!name.isBlank()) {
+                        parts.add(severity.isBlank() ? name : name + "（" + severity + "）");
+                    }
+                }
+                if (!parts.isEmpty()) {
+                    return String.join("、", parts);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取患者过敏史失败，术前访视按否认处理：{}", e.getMessage());
+        }
+        return "否认药物、食物及消毒剂过敏";
+    }
+
+    /** 麻醉记录：没有就开一张并提交；麻醉医师取排台时定的那位，没定就按池子轮。 */
+    private void ensureAnesthesiaRecord(String token, long applyId, JsonNode row, LocalDateTime start) {
+        CallResult exist = http.get("/patient/inpatient/anesthesia/recordGetByApply?applyId=" + applyId, token);
+        if (exist.bizCode() != 200) {
+            throw new IllegalStateException("取麻醉记录失败：" + exist.message());
+        }
+        JsonNode rec = exist.data();
+        if (rec != null && !rec.isNull() && rec.path("id").asLong() > 0) {
+            // 已经有记录：多半是上一轮建了单却没提交成功的草稿，继续往下补登记与提交；
+            // 真已提交的会在提交那一步被 HIS 拒掉，容错里放行，不走新建。
+        } else {
+            List<Long> pool = cfg().anesthetistList();
+            long anesthetistId = row.path("anesthetistId").asLong(0);
+            if (anesthetistId == 0) {
+                anesthetistId = pool.isEmpty() ? cfg().getAnesthetistId() : pool.get((int) Math.abs(applyId % pool.size()));
+            }
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("applyId", applyId);
+            body.put("anesthetistId", anesthetistId);
+            int type = row.path("anesthesiaType").asInt(0);
+            body.put("anesthesiaType", type >= 1 && type <= 5 ? type : 1);
+            body.put("asaGrade", 2);
+            if (start != null) {
+                body.put("enterRoomTime", start.format(DATETIME));
+            }
+            body.put("remark", "SIM 仿真：麻醉记录单");
+            CallResult created = http.post("/patient/inpatient/anesthesia/recordCreate", token, body.toString());
+            if (created.bizCode() != 200) {
+                throw new IllegalStateException("麻醉记录开立被拒：" + created.message());
+            }
+            CallResult again = http.get("/patient/inpatient/anesthesia/recordGetByApply?applyId=" + applyId, token);
+            rec = again.data();
+            if (rec == null || rec.isNull() || rec.path("id").asLong() == 0) {
+                throw new IllegalStateException("麻醉记录已开立但回读不到");
+            }
+        }
+        ObjectNode submit = http.mapper().createObjectNode();
+        submit.put("id", rec.path("id").asLong());
+        submit.put("remark", "SIM 仿真：麻醉记录提交");
+        // 提交前先把术中体征铺上：没有体征的麻醉记录等于「台上没人在看着」，HIS 直接拒提交。
+        ensureVitals(token, rec.path("id").asLong(), start, row);
+        // 提交前把麻醉起止登记上：没时长算不出监护费，HIS 会直接拒提交。
+        // 诱导比切皮早 15 分钟，麻醉结束比收台晚 10 分钟，这是台上的真实节奏。
+        LocalDateTime surgeryStart = start != null ? start : LocalDateTime.now().withNano(0);
+        // 麻醉结束优先取台次实际收台时间，取不到才用 60 分钟兜底，别让所有台次都变成同一时长
+        LocalDateTime surgeryEnd = parse(row.path("operationEndTime").asText(""));
+        if (surgeryEnd == null) {
+            surgeryEnd = surgeryStart.plusMinutes(60);
+        }
+        ObjectNode upd = http.mapper().createObjectNode();
+        upd.put("recordId", rec.path("id").asLong());
+        upd.put("airwayDevice", 1);
+        upd.put("ventilationMode", 1);
+        upd.put("anesthesiaStartTime", surgeryStart.minusMinutes(15).format(DATETIME));
+        upd.put("operationStartTime", surgeryStart.format(DATETIME));
+        upd.put("operationEndTime", surgeryEnd.format(DATETIME));
+        LocalDateTime anesEnd = surgeryEnd.plusMinutes(10);
+        upd.put("anesthesiaEndTime", anesEnd.format(DATETIME));
+        upd.put("leaveRoomTime", anesEnd.plusMinutes(10).format(DATETIME));
+        upd.put("crystalloid", 500);
+        upd.put("urineOutput", 150);
+        upd.put("bloodLoss", 10);
+        upd.put("anesthesiaEffect", 1);
+        upd.put("postopDisposition", 1);
+        upd.put("remark", "SIM 仿真：麻醉小结");
+        CallResult updated = http.post("/patient/inpatient/anesthesia/recordUpdate", token, upd.toString());
+        if (updated.bizCode() != 200 && !alreadyDone(updated.message())) {
+            throw new IllegalStateException("麻醉记录登记被拒：" + updated.message());
+        }
+        CallResult submitted = http.post("/patient/inpatient/anesthesia/recordSubmit", token, submit.toString());
+        if (submitted.bizCode() != 200 && !alreadyDone(submitted.message())) {
+            throw new IllegalStateException("麻醉记录提交被拒：" + submitted.message());
+        }
+        log.info("麻醉记录 applyId={} 单号={} 医师={}", applyId, rec.path("recordNo").asText(""), rec.path("anesthetistName").asText(""));
+    }
+
+    /** 访视里的麻醉计划要跟这台台次实际用的麻醉方式对得上，别一台局麻手术写着「气管插管全麻」。 */
+    private String planOf(int anesthesiaType) {
+        switch (anesthesiaType) {
+            case 2:
+                return "椎管内麻醉（腰麻-硬膜外联合），术中按需硬膜外追加局麻药";
+            case 3:
+                return "超声引导下神经阻滞，辅助静脉镇静";
+            case 4:
+                return "局部浸润麻醉，术中监测生命体征，按需追加";
+            case 5:
+                return "其他麻醉方式，按术前讨论方案执行";
+            default:
+                return "气管插管全身麻醉，静吸复合维持，术毕按苏醒情况拔管";
+        }
+    }
+
+    /** 已有生命体征就跳过，没有就按 5 分钟一个点铺满整台手术。 */
+    private void ensureVitals(String token, long recordId, LocalDateTime start, JsonNode row) {
+        CallResult exist = http.get("/patient/inpatient/anesthesia/listVitals?recordId=" + recordId, token);
+        if (exist.bizCode() == 200 && exist.data() != null && exist.data().isArray() && !exist.data().isEmpty()) {
+            return;
+        }
+        LocalDateTime begin = start != null ? start : LocalDateTime.now().withNano(0);
+        LocalDateTime end = parse(row.path("operationEndTime").asText(""));
+        if (end == null) {
+            end = begin.plusMinutes(60);
+        }
+        java.util.Random rnd = new java.util.Random(recordId);
+        // 每 15 分钟一个点，最多 16 个点：够画出术中趋势，又不至于把接口刷爆
+        LocalDateTime t = begin.minusMinutes(10);
+        int points = 0;
+        while (!t.isAfter(end) && points < 16) {
+            ObjectNode v = http.mapper().createObjectNode();
+            v.put("recordId", recordId);
+            v.put("sampleTime", t.format(DATETIME));
+            v.put("systolic", 110 + rnd.nextInt(22));
+            v.put("diastolic", 65 + rnd.nextInt(15));
+            v.put("heartRate", 62 + rnd.nextInt(24));
+            v.put("respiration", 12 + rnd.nextInt(5));
+            v.put("temperature", java.math.BigDecimal.valueOf(36.2 + rnd.nextInt(6) / 10.0).setScale(1, java.math.RoundingMode.HALF_UP));
+            v.put("spo2", 96 + rnd.nextInt(4));
+            v.put("etco2", 33 + rnd.nextInt(8));
+            v.put("remark", "SIM 仿真：术中监测");
+            CallResult r = http.post("/patient/inpatient/anesthesia/addVital", token, v.toString());
+            if (r.bizCode() != 200 && !alreadyDone(r.message())) {
+                throw new IllegalStateException("术中体征登记被拒：" + r.message());
+            }
+            points++;
+            t = t.plusMinutes(15);
+        }
+    }
+
+    /** HIS 对"已提交/已审核"这类重复动作的拒绝不算失败：巡检重试时不能把整台卡死。 */
+    private boolean alreadyDone(String message) {
+        if (message == null) {
+            return false;
+        }
+        return message.contains("已提交") || message.contains("已审核") || message.contains("已计费") || message.contains("已");
     }
 
     private ObjectNode countItem(int category, String name, String spec, int qty) {

@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -743,6 +744,7 @@ public final class InpatientDayScenarios {
     private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
         // 住院场景默认落在呼吸内科成人病区（社区获得性肺炎），患者按成人段造
         var persona = PersonaFactory.next(18, 85);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         // 先在医保局端按概率随机参保：抽中才开户并回写费别/医保号，未抽中按自费建档。
         int age = persona.birthDate() == null ? 30
                 : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
@@ -772,6 +774,7 @@ public final class InpatientDayScenarios {
         if (created.bizCode() != 200) {
             return null;
         }
+        AllergyWriter.write(http, pool.one("nurse"), created.data().path("id").asLong(), allergy);
         PersonaCard card = new PersonaCard();
         card.name = persona.name();
         card.patientId = created.data().path("id").asLong();

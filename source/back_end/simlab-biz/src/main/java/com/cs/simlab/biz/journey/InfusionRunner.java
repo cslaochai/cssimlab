@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -100,6 +101,7 @@ public final class InfusionRunner {
 
         // 门诊输液室归口心血管内科，收的是成人患者；儿童输液在小儿输液区，不在这个闭环里
         Persona persona = PersonaFactory.next(16, 85);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         int age = Period.between(persona.birthDate(), LocalDate.now()).getYears();
         data.put("patientName", persona.name());
         data.put("age", age);
@@ -124,6 +126,7 @@ public final class InfusionRunner {
         }
         long patientId = created.data().path("id").asLong();
         String patientNo = created.data().path("patientNo").asText("");
+        AllergyWriter.write(http, nurse, patientId, allergy);
         data.put("patientId", patientId);
         data.put("patientNo", patientNo);
 
@@ -150,7 +153,7 @@ public final class InfusionRunner {
             return fail("等空座", "输液室满座超过 " + cfg.getMaxSeatWaitMinutes() + " 分钟，本次放弃收治",
                     data, steps);
         }
-        BizSimProperties.Infusion.Drug drug = pickDrug();
+        BizSimProperties.Infusion.Drug drug = pickDrug(allergy);
         boolean wantSkinTest = (forceSkinTest || (drug.isSkinTest() && rnd() < cfg.getSkinTestRatio()))
                 && (forceSkinTest || cfg.getTimeScale() <= 2.0);
         String drugSummary = drug.getName() + "（" + drug.getVolume() + "ml，" + drug.getDripRate() + "滴/分）";
@@ -640,12 +643,22 @@ public final class InfusionRunner {
         return pool.one("nurse");
     }
 
-    private BizSimProperties.Infusion.Drug pickDrug() {
+    private BizSimProperties.Infusion.Drug pickDrug(AllergyFactory.Profile allergy) {
         List<BizSimProperties.Infusion.Drug> list = cfg.getDrugs();
         if (list == null || list.isEmpty()) {
             return new BizSimProperties.Infusion.Drug("0.9%氯化钠注射液 250ml", false, 250, 60);
         }
-        return list.get(ThreadLocalRandom.current().nextInt(list.size()));
+        // 已知过敏的药直接避让：给青霉素过敏的人挂一瓶头孢曲松，皮试还没做就已经是事故了
+        List<BizSimProperties.Infusion.Drug> usable = new ArrayList<>();
+        for (BizSimProperties.Infusion.Drug d : list) {
+            if (allergy == null || !allergy.conflictsWith(d.getName())) {
+                usable.add(d);
+            }
+        }
+        if (usable.isEmpty()) {
+            usable = list;
+        }
+        return usable.get(ThreadLocalRandom.current().nextInt(usable.size()));
     }
 
     private String skinTestDrug(String drugSummary) {

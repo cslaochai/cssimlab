@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -229,6 +230,7 @@ public final class LoopWalker {
         }
         // 种子在院患者落在医生本科室病区（心血管内科），年龄按成人段造
         Persona persona = PersonaFactory.next(18, 88);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
         p.put("gender", persona.gender());
@@ -248,6 +250,7 @@ public final class LoopWalker {
         }
         long patientId = created.data().path("id").asLong();
         ctx.put("patientId", patientId);
+        AllergyWriter.write(http, pool.one("nurse"), patientId, allergy);
 
         JsonNode ward = null;
         CallResult wards = http.get("/patient/inpatient/ward/list", doctor.token());

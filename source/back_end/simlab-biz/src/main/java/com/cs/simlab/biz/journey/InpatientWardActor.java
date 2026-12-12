@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -185,6 +186,7 @@ public final class InpatientWardActor {
         // 建档：先在医保局端按概率参保，抽中才开户并回写费别/医保号，未抽中按自费。
         // 病区是呼吸内科成人病房：患者年龄卡在成人段，别把学龄前儿童收进成人床
         Persona persona = PersonaFactory.next(18, 85);
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         int age = persona.birthDate() == null ? 30
                 : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
         String insType = insurance == null ? null
@@ -213,6 +215,7 @@ public final class InpatientWardActor {
         }
         long patientId = created.data().path("id").asLong();
         String patientNo = created.data().path("patientNo").asText("");
+        AllergyWriter.write(http, nurse, patientId, allergy);
 
         LocalDateTime admitAt = LocalDateTime.now().withNano(0);
         WardContext ctx = new WardContext();

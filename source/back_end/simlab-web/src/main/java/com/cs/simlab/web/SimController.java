@@ -142,6 +142,40 @@ public class SimController {
         return out;
     }
 
+    /**
+     * 全院总值班：医疗/护理/行政/院领导带班四条线，各归口账号排、另一个账号审。
+     *
+     * <p>同步返回每条约的缺口（权限/归口/资质/点位），量不大（默认 42 天 × 14 个位），
+     * 不用异步；dryRun=true 只看缺口不写库。
+     */
+    @PostMapping("/duty-roster/run")
+    public Map<String, Object> dutyRosterRun(@RequestParam(defaultValue = "0") int daysAhead,
+                                             @RequestParam(defaultValue = "false") boolean dryRun) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.dutyRoster().run(daysAhead, dryRun));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 总值班仿真进度与上一轮结果。 */
+    @GetMapping("/duty-roster/status")
+    public Map<String, Object> dutyRosterStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.dutyRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
     @GetMapping("/insurance/board")
     public Map<String, Object> insuranceBoard() {

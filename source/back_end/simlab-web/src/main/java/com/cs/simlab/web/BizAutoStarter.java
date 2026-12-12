@@ -39,6 +39,8 @@ public class BizAutoStarter implements ApplicationRunner {
     private ScheduledExecutorService retry;
     /** 护理排班补铺：独立节拍，不受门诊链路「启动成功就停重试」影响。 */
     private ScheduledExecutorService rosterTick;
+    /** 总值班补铺：医疗/护理/行政/院领导带班四条线，按天往前滚。 */
+    private ScheduledExecutorService dutyTick;
     /** 手术室巡检：铺台/开台/收台，同样独立于门诊链路。 */
     private ScheduledExecutorService operationTick;
     /** 收单流量：直接调 chaipay 下单，跨境这部分 HIS 造不出来。 */
@@ -61,6 +63,7 @@ public class BizAutoStarter implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         startNurseRoster();
+        startDutyRoster();
         startOperationTheatre();
         startPayFlow();
         startSettlement();
@@ -163,11 +166,40 @@ public class BizAutoStarter implements ApplicationRunner {
         }, 90, 60 * 60, TimeUnit.SECONDS);
     }
 
+    /**
+     * 总值班补铺。
+     *
+     * <p>跟护理排班同构：真实医院每月下旬排下个月，仿真进程常驻时本月过完就空岗。
+     * 排班是幂等的（已存在的位直接跳过），所以按天巡检没有副作用；
+     * 缺权限/缺资质的线只会得到一条缺口，不会反复撞报错。
+     *
+     * <p>关掉：{@code cs-sim.duty-roster.auto=false}（默认就是关，靠接口手动触发）。
+     */
+    private void startDutyRoster() {
+        BizSimProperties.DutyRoster cfg = props.getDutyRoster();
+        if (!cfg.isEnabled() || !cfg.isAuto()) {
+            return;
+        }
+        int tick = Math.max(30, cfg.getTickMinutes());
+        dutyTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-duty-roster"));
+        dutyTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = journey.dutyRoster().run(0, false);
+                log.info("总值班巡检：{}", r.get("state"));
+            } catch (Exception e) {
+                log.warn("总值班巡检未成功：{}", e.getMessage());
+            }
+        }, 120, tick * 60L, TimeUnit.SECONDS);
+    }
+
     @PreDestroy
     public void close() {
         shutdown();
         if (rosterTick != null) {
             rosterTick.shutdownNow();
+        }
+        if (dutyTick != null) {
+            dutyTick.shutdownNow();
         }
         if (operationTick != null) {
             operationTick.shutdownNow();

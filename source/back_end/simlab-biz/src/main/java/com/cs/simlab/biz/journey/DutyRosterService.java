@@ -1,0 +1,484 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.biz.auth.AuthClient;
+import com.cs.simlab.biz.auth.Session;
+import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 全院总值班仿真：四条线各归口、各排各的、另一个人审。
+ *
+ * <p>HIS 的总值班不是一张表铺满就完事：
+ * <ul>
+ *   <li>每条线（医疗/护理/行政/院领导带班）在 biz_duty_type 上挂着归口科室，排班人必须在归口科室
+ *       且带 {@code org:duty:edit}，否则服务层直接拒（{@code assertDutyLineManageable}）；</li>
+ *   <li>点位（biz_duty_post）自带班次、班内角色、要求的岗位类别与职务：「院领导带班」只认院级领导，
+ *       「护理总值班」只认护士长以上，人不对照样拒；</li>
+ *   <li>排完是草稿 → 提交审核（排班人）→ 审核发布（另一个人，{@code org:duty:audit}），
+ *       自己审自己会被 {@code selfAudit} 挡掉。</li>
+ * </ul>
+ *
+ * <p>所以这里按线配「排班账号 + 审核账号」，缺权限、缺资质、缺点位都落成一条缺口，
+ * 不拿系统管理员去糊 —— 管理员能排不是因为医院允许，而是因为它豁免归口校验。
+ * 每条线跑完都把缺口原样带回去，仿真台一眼能看出是数据没铺还是人没授权。
+ */
+public final class DutyRosterService {
+
+    private static final Logger log = LoggerFactory.getLogger(DutyRosterService.class);
+
+    /** 线的顺序就是值班表上从上到下的顺序。 */
+    private static final List<String> LINE_ORDER = List.of("MEDICAL", "NURSING", "ADMIN", "LEADER");
+
+    private static final Map<String, String> LINE_ALIAS = Map.of(
+            "MEDICAL", "医疗总值班",
+            "NURSING", "护理总值班",
+            "ADMIN", "行政总值班",
+            "LEADER", "院领导带班");
+
+    private final BizSimProperties props;
+    private final JsonHttp http;
+    private final AuthClient auth;
+
+    /** 排班账号按「账号 + 角色 + 科室」缓存：一条线的排班与审核共用同一批登录。 */
+    private final Map<String, RoleSession> sessions = new HashMap<>();
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile String phase = "idle";
+    private volatile Map<String, Object> lastRun = Map.of("state", "还没有跑过");
+
+    public DutyRosterService(BizSimProperties props, JsonHttp http, AuthClient auth) {
+        this.props = props;
+        this.http = http;
+        this.auth = auth;
+    }
+
+    public Map<String, Object> status() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("running", running.get());
+        out.put("phase", phase);
+        out.put("lastRun", lastRun);
+        return out;
+    }
+
+    /**
+     * 铺总值班：默认从「今天 - daysBack」铺到「今天 + daysAhead」。
+     *
+     * @param daysAhead 往后铺几天，&lt;=0 用配置值
+     * @param dryRun    只算不写（看缺口用）
+     */
+    public Map<String, Object> run(int daysAhead, boolean dryRun) {
+        if (!running.compareAndSet(false, true)) {
+            return Map.of("state", "busy", "message", "上一轮总值班仿真还在跑");
+        }
+        try {
+            return doRun(daysAhead, dryRun);
+        } catch (Exception e) {
+            log.error("总值班仿真失败", e);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("state", "failed");
+            out.put("message", e.getMessage());
+            lastRun = out;
+            return out;
+        } finally {
+            running.set(false);
+            phase = "idle";
+        }
+    }
+
+    public void runAsync(int daysAhead, boolean dryRun) {
+        Thread.ofVirtual().name("duty-roster-sim").start(() -> run(daysAhead, dryRun));
+    }
+
+    private Map<String, Object> doRun(int daysAhead, boolean dryRun) {
+        BizSimProperties.DutyRoster cfg = props.getDutyRoster();
+        LocalDate today = LocalDate.now();
+        int back = Math.max(0, cfg.getDaysBack());
+        int ahead = daysAhead > 0 ? daysAhead : Math.max(0, cfg.getDaysAhead());
+        LocalDate begin = today.minusDays(back);
+        LocalDate end = today.plusDays(ahead);
+
+        List<String> dates = new ArrayList<>();
+        for (LocalDate d = begin; !d.isAfter(end); d = d.plusDays(1)) {
+            dates.add(d.toString());
+        }
+
+        phase = "铺 " + begin + " ~ " + end;
+        List<Map<String, Object>> lines = new ArrayList<>();
+        for (String key : LINE_ORDER) {
+            BizSimProperties.DutyRoster.Line lineCfg = cfg.getLines().get(key);
+            if (lineCfg == null || lineCfg.getRegistrar() == null || lineCfg.getRegistrar().isBlank()) {
+                lines.add(gapResult(key, "没有配排班账号：这条线归口科室还没有人拿到 org:duty:edit"));
+                continue;
+            }
+            lines.add(runLine(key, lineCfg, dates, dryRun));
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("state", "done");
+        out.put("dryRun", dryRun);
+        out.put("window", begin + " ~ " + end);
+        out.put("lines", lines);
+        out.put("finishedAt", java.time.LocalDateTime.now().toString());
+        lastRun = out;
+        return out;
+    }
+
+    /** 排一条线：认类型 → 认点位 → 认人 → 排 + 提交 → 换人审。 */
+    private Map<String, Object> runLine(String key, BizSimProperties.DutyRoster.Line cfg,
+                                        List<String> dates, boolean dryRun) {
+        phase = LINE_ALIAS.getOrDefault(key, key) + "排班";
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("line", key);
+        out.put("lineName", LINE_ALIAS.getOrDefault(key, key));
+
+        RoleSession reg;
+        try {
+            reg = session(cfg.getRegistrar(), cfg.getRoleCode(), cfg.getDeptId() == null ? 0 : cfg.getDeptId());
+        } catch (Exception e) {
+            return gapResult(key, "排班账号登不上：" + e.getMessage());
+        }
+        out.put("registrar", reg.realName() + "（" + cfg.getRoleCode() + "@" + cfg.getDeptId() + "）");
+
+        // 1) 该账号能不能管这条线：HIS 的 /dutyType/list 会带 manageable 标记，直接照抄它的判断
+        JsonNode type = null;
+        CallResult types = http.get("/system/dutyType/list", reg.token());
+        if (types.bizCode() == 200) {
+            for (JsonNode n : types.data()) {
+                if (key.equalsIgnoreCase(n.path("typeCode").asText(""))) {
+                    type = n;
+                    break;
+                }
+            }
+        }
+        if (type == null) {
+            return gapResult(key, "HIS 里没有启用的「" + LINE_ALIAS.get(key) + "」值班类型");
+        }
+        if (!type.path("manageable").asBoolean(false)) {
+            return gapResult(key, "当前岗位不是这条线的归口科室（归口 "
+                    + type.path("manageDeptName").asText("?") + "），服务层会拒");
+        }
+        long typeId = type.path("id").asLong();
+        out.put("dutyTypeId", typeId);
+
+        // 2) 点位：班次/班内角色/响应形态都由点位定，排班只挑人
+        List<DutyPost> posts = loadPosts(reg.token(), typeId);
+        if (posts.isEmpty()) {
+            return gapResult(key, "这条线没有启用的点位（biz_duty_post），先铺点位再排人");
+        }
+        out.put("posts", posts.size());
+
+        // 3) 人：岗位类别 + 职务两把尺子都在类型上写着
+        List<Candidate> people = loadCandidates(reg.token(), type);
+        if (people.isEmpty()) {
+            return gapResult(key, "找不到符合资质的人：要求岗位类别 "
+                    + type.path("requiredStaffType").asText("?") + "、职务 "
+                    + type.path("requiredPositions").asText("?")
+                    + "（多为员工档案的岗位类别与职务对不上）");
+        }
+        out.put("candidates", people.size());
+
+        // 4) 已经排过的位不再覆盖，免得把已发布的月度表打成「已变更」
+        Set<String> taken = loadTaken(reg.token(), typeId, dates);
+
+        int planned = 0;
+        int created = 0;
+        int skipped = 0;
+        int failed = 0;
+        int reused = 0;
+        List<String> errors = new ArrayList<>();
+        List<Long> pendingAudit = new ArrayList<>();
+        Map<Long, Integer> load = new HashMap<>();
+        Map<Long, String> lastNight = new HashMap<>();
+        Map<Long, String> lastAny = new HashMap<>();
+
+        for (String date : dates) {
+            for (DutyPost post : posts) {
+                planned++;
+                if (taken.contains(date + "|" + post.id())) {
+                    skipped++;
+                    continue;
+                }
+                Candidate pick = pick(people, load, lastAny, lastNight, date, post);
+                if (pick == null) {
+                    failed++;
+                    addOnce(errors, "候选池凑不满 " + date + " 的 " + post.name());
+                    continue;
+                }
+                if (pick.reshuffled()) {
+                    reused++;
+                }
+                if (dryRun) {
+                    created++;
+                    bump(load, pick.employeeId());
+                    lastAny.put(pick.employeeId(), date);
+                    if (post.night()) {
+                        lastNight.put(pick.employeeId(), date);
+                    }
+                    continue;
+                }
+                CallResult up = upsert(reg.token(), post, pick.employeeId(), date);
+                if (up.bizCode() != 200) {
+                    failed++;
+                    addOnce(errors, date + " " + post.name() + "：" + up.message());
+                    continue;
+                }
+                created++;
+                bump(load, pick.employeeId());
+                lastAny.put(pick.employeeId(), date);
+                if (post.night()) {
+                    lastNight.put(pick.employeeId(), date);
+                }
+                long id = up.data().path("id").asLong(0);
+                if (id <= 0) {
+                    continue;
+                }
+                CallResult submit = http.post("/system/dutyRoster/submit?id=" + id, reg.token(), "{}");
+                if (submit.bizCode() != 200) {
+                    addOnce(errors, date + " " + post.name() + " 提交审核失败：" + submit.message());
+                    continue;
+                }
+                pendingAudit.add(id);
+            }
+        }
+
+        // 5) 审核发布：换一个账号，自己审自己会被服务层的 selfAudit 挡掉
+        int published = 0;
+        int auditFailed = 0;
+        RoleSession auditor = null;
+        if (!dryRun && !pendingAudit.isEmpty()) {
+            try {
+                auditor = session(cfg.getAuditor(), cfg.getAuditorRole(),
+                        cfg.getAuditorDeptId() == null ? 0 : cfg.getAuditorDeptId());
+                out.put("auditor", auditor.realName());
+            } catch (Exception e) {
+                auditFailed = pendingAudit.size();
+                addOnce(errors, "审核账号登不上：" + e.getMessage());
+            }
+        }
+        for (Long id : pendingAudit) {
+            if (auditor == null) {
+                break;
+            }
+            CallResult audit = http.post("/system/dutyRoster/auditPublish?id=" + id, auditor.token(), "{}");
+            if (audit.bizCode() == 200) {
+                published++;
+            } else {
+                auditFailed++;
+                addOnce(errors, "审核发布失败：" + audit.message());
+            }
+        }
+
+        out.put("state", failed == 0 && auditFailed == 0 ? "ok" : "partial");
+        out.put("planned", planned);
+        out.put("created", created);
+        out.put("skipped", skipped);
+        out.put("failed", failed);
+        out.put("reused", reused);
+        out.put("published", published);
+        out.put("auditFailed", auditFailed);
+        if (!errors.isEmpty()) {
+            out.put("errors", errors);
+        }
+        return out;
+    }
+
+    private Map<String, Object> gapResult(String key, String reason) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("line", key);
+        out.put("lineName", LINE_ALIAS.getOrDefault(key, key));
+        out.put("state", "gap");
+        out.put("reason", reason);
+        log.info("总值班 {} 没排：{}", out.get("lineName"), reason);
+        return out;
+    }
+
+    /** 点位：白班/夜班 + 主班/副班。夜班按开始时间 18:00 认，不靠名字猜。 */
+    private List<DutyPost> loadPosts(String token, long typeId) {
+        List<DutyPost> out = new ArrayList<>();
+        CallResult r = http.get("/system/dutyPost/selectList?dutyTypeId=" + typeId, token);
+        if (r.bizCode() != 200) {
+            return out;
+        }
+        for (JsonNode n : r.data()) {
+            String start = n.path("startTime").asText("");
+            out.add(new DutyPost(
+                    n.path("id").asLong(),
+                    n.path("postName").asText(""),
+                    start.startsWith("18") ? 2 : 1,
+                    n.path("roleType").asInt(1)));
+        }
+        out.sort(Comparator.comparingInt(DutyPost::shiftType).thenComparingInt(DutyPost::roleType));
+        return out;
+    }
+
+    /** 候选池：岗位类别 + 职务（点位上写的 required_positions 是逗号分隔的职务码）。 */
+    private List<Candidate> loadCandidates(String token, JsonNode type) {
+        String staffType = type.path("requiredStaffType").asText("");
+        String positions = type.path("requiredPositions").asText("");
+        List<Candidate> out = new ArrayList<>();
+        Set<Long> seen = new TreeSet<>();
+        for (String pos : positions.split(",")) {
+            if (pos.isBlank()) {
+                continue;
+            }
+            StringBuilder url = new StringBuilder("/system/employee/listPage?pageNum=1&pageSize=200&status=1&employmentStatus=1");
+            if (!staffType.isBlank()) {
+                url.append("&staffType=").append(URLEncoder.encode(staffType, StandardCharsets.UTF_8));
+            }
+            url.append("&position=").append(URLEncoder.encode(pos.trim(), StandardCharsets.UTF_8));
+            CallResult r = http.get(url.toString(), token);
+            if (r.bizCode() != 200) {
+                continue;
+            }
+            for (JsonNode n : r.data().path("records")) {
+                long id = n.path("id").asLong();
+                String name = n.path("empName").asText("");
+                // 超级管理员是给运维留的后门账号，不排进值班表
+                if (id <= 0 || "超级管理员".equals(name) || !seen.add(id)) {
+                    continue;
+                }
+                out.add(new Candidate(id, name, n.path("positionName").asText("")));
+            }
+        }
+        return out;
+    }
+
+    /** 已排的「日期|点位」，含草稿与已发布：重复排只会把已发布的表打成已变更。 */
+    private Set<String> loadTaken(String token, long typeId, List<String> dates) {
+        Set<String> taken = new TreeSet<>();
+        if (dates.isEmpty()) {
+            return taken;
+        }
+        String begin = dates.get(0);
+        String end = dates.get(dates.size() - 1);
+        for (int page = 1; page <= 5; page++) {
+            String body = "{\"beginDate\":\"" + begin + "\",\"endDate\":\"" + end + "\",\"dutyTypeId\":" + typeId
+                    + ",\"adminOnly\":true,\"pageNum\":" + page + ",\"pageSize\":200}";
+            CallResult r = http.post("/system/dutyRoster/listPage", token, body);
+            if (r.bizCode() != 200) {
+                break;
+            }
+            JsonNode records = r.data().path("records");
+            if (!records.isArray() || records.isEmpty()) {
+                break;
+            }
+            for (JsonNode n : records) {
+                taken.add(n.path("dutyDate").asText("") + "|" + n.path("postId").asLong());
+            }
+            if (records.size() < 200) {
+                break;
+            }
+        }
+        return taken;
+    }
+
+    /**
+     * 挑人：优先排得少的人；同一天不重复；夜班避开前一晚刚值过夜的人。
+     * 三个都满足不了（人太少）就退一步复用，并在统计里记一笔 reused，别让人误以为是正常轮转。
+     */
+    private Candidate pick(List<Candidate> people, Map<Long, Integer> load,
+                           Map<Long, String> lastAny, Map<Long, String> lastNight,
+                           String date, DutyPost post) {
+        List<Candidate> ordered = new ArrayList<>(people);
+        ordered.sort(Comparator.comparingInt((Candidate c) -> load.getOrDefault(c.employeeId(), 0))
+                .thenComparingLong(Candidate::employeeId));
+        for (Candidate c : ordered) {
+            long id = c.employeeId();
+            if (date.equals(lastAny.get(id))) {
+                continue;
+            }
+            if (post.night() && date.equals(lastNight.get(id))) {
+                continue;
+            }
+            return c.withReshuffled(false);
+        }
+        Candidate fallback = ordered.get(0);
+        return fallback.withReshuffled(true);
+    }
+
+    private CallResult upsert(String token, DutyPost post, long employeeId, String date) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("postId", post.id());
+        body.put("dutyDate", date);
+        body.put("shiftType", post.shiftType());
+        body.put("roleType", post.roleType());
+        body.put("employeeId", employeeId);
+        return http.post("/system/dutyRoster/dutyRosterUpsert", token, body.toString());
+    }
+
+    private RoleSession session(String username, String roleCode, long deptId) {
+        String key = username + "@" + roleCode + "@" + deptId;
+        RoleSession cached = sessions.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        Session base = auth.login(username, props.getPassword());
+        long target = deptId;
+        if (target <= 0) {
+            for (AuthClient.PostRef ref : auth.postList(base.token())) {
+                if (roleCode.equals(ref.roleCode())) {
+                    target = ref.deptId();
+                    break;
+                }
+            }
+        }
+        var switched = auth.switchPost(base.token(), roleCode, target);
+        long empId = 0;
+        String name = username;
+        CallResult cur = http.get("/system/employee/current", switched.token());
+        if (cur.bizCode() == 200) {
+            empId = cur.data().path("id").asLong(0);
+            String empName = cur.data().path("empName").asText("");
+            if (!empName.isBlank()) {
+                name = empName;
+            }
+        }
+        RoleSession s = new RoleSession(roleCode, switched.token(), roleCode, target, empId, name);
+        sessions.put(key, s);
+        return s;
+    }
+
+    private static void bump(Map<Long, Integer> load, long id) {
+        load.merge(id, 1, Integer::sum);
+    }
+
+    private static void addOnce(List<String> errors, String msg) {
+        if (errors.size() < 12) {
+            errors.add(msg);
+        }
+    }
+
+    private record DutyPost(long id, String name, int shiftType, int roleType) {
+        boolean night() {
+            return shiftType == 2;
+        }
+    }
+
+    private record Candidate(long employeeId, String name, String positionName, boolean reshuffled) {
+        Candidate(long employeeId, String name, String positionName) {
+            this(employeeId, name, positionName, false);
+        }
+
+        Candidate withReshuffled(boolean value) {
+            return new Candidate(employeeId, name, positionName, value);
+        }
+    }
+}

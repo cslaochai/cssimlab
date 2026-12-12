@@ -8,6 +8,7 @@ import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.NurseRosterService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
+import com.cs.simlab.biz.journey.DutyRosterService;
 import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
@@ -86,6 +87,8 @@ public class JourneyService {
     private volatile Map<String, Object> lastDraftWatch = Map.of();
     /** 护理排班仿真；首次触发时建一次，之后复用同一批已登录的排班账号。 */
     private volatile NurseRosterService nurseRoster;
+    /** 全院总值班仿真；同样懒建，四条线各用各的归口账号。 */
+    private volatile DutyRosterService dutyRoster;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -1360,6 +1363,25 @@ public class JourneyService {
                     nurseRoster = new NurseRosterService(props, new JsonHttp(props.getBaseUrl()));
                 }
                 s = nurseRoster;
+            }
+        }
+        return s;
+    }
+
+    /**
+     * 全院总值班：四条线各认各的归口，缺权限/缺资质/缺点位都落成缺口，不拿管理员兜底。
+     *
+     * <p>懒建：平时门诊链路正常跑的时候一条总值班请求都不发。
+     */
+    public DutyRosterService dutyRoster() {
+        DutyRosterService s = this.dutyRoster;
+        if (s == null) {
+            synchronized (this) {
+                if (dutyRoster == null) {
+                    JsonHttp http = new JsonHttp(props.getBaseUrl());
+                    dutyRoster = new DutyRosterService(props, http, new AuthClient(http));
+                }
+                s = dutyRoster;
             }
         }
         return s;

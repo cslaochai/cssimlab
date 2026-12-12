@@ -463,6 +463,51 @@ cs-sim:
         surgeon-name: 宋爱娟
         ops: 小儿阑尾切除术,隐睾下降固定术,小儿清创缝合术,小儿疝囊高位结扎术
 
+  # ───────────── 全院总值班：医疗/护理/行政/院领导带班，四条线各排各的 ─────────────
+  # 每条线在 biz_duty_type 上有归口科室：排班人必须在归口科室且带 org:duty:edit，
+  # 审核人带 org:duty:audit 且不能是本人（服务层挡自己审自己）。
+  # 所以按线配「排班账号 + 审核账号」，谁没权限就留空并落一条缺口，不拿系统管理员兜底。
+  # 资质也是 HIS 说了算：点位要求岗位类别 + 职务，人不对直接拒（院领导带班只认院级领导）。
+  duty-roster:
+    enabled: true
+    # 默认手动触发一次看效果；确认无误后改 true 按 tick-minutes 补铺（幂等，已排的位跳过）
+    auto: false
+    tick-minutes: 720
+    days-ahead: 30
+    # 往前补本月已过的日子，「今日值班」「工时核对」才查得到人
+    days-back: 11
+    lines:
+      MEDICAL:
+        registrar: tanxiangli   # 医务科管理员 谭向礼（归口医务科 19580077）
+        role-code: "10036"
+        dept-id: 19580077
+        auditor: caifang        # 院办值班管理员 蔡芳
+        auditor-role: "10046"
+        auditor-dept-id: 19580076
+      NURSING:
+        # 护理部没有人带 org:duty:edit（10039 护理部主任、10044 护理调配员都没有），
+        # 就算填了账号也会被归口校验拒掉：留空 = 只报缺口，等 HIS 补权限再填。
+        registrar: ""
+        role-code: "10046"
+        dept-id: 19580078
+        auditor: caifang
+        auditor-role: "10046"
+        auditor-dept-id: 19580076
+      ADMIN:
+        registrar: caifang      # 院办值班管理员登记
+        role-code: "10046"
+        dept-id: 19580076
+        auditor: yuyulan        # 另一名院办值班管理员审核（同角色不同人，过得了自审闸）
+        auditor-role: "10046"
+        auditor-dept-id: 19580076
+      LEADER:
+        registrar: caifang
+        role-code: "10046"
+        dept-id: 19580076
+        auditor: yuyulan
+        auditor-role: "10046"
+        auditor-dept-id: 19580076
+
   # ───────────── 病区护理排班：护士长铺班 → 科护士长审核 → 护理部备案 ─────────────
   # 这不是一个超级账号统铺：HIS 三步要三个岗位的权限，且拒「自己提交自己审核」。
   # 所以按科室配本科室护士长账号（同步自 sys_employee_post role_id=10 + sys_user），

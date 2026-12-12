@@ -94,6 +94,9 @@ public class BizSimProperties {
     /** 病区护理排班仿真：护士长铺班 → 科护士长审核 → 护理部备案，三级各用各的账号。 */
     private NurseRoster nurseRoster = new NurseRoster();
 
+    /** 全院总值班：医疗/护理/行政/院领导带班四条线，各归口科室用自己的账号排、另一个账号审。 */
+    private DutyRoster dutyRoster = new DutyRoster();
+
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
@@ -137,6 +140,14 @@ public class BizSimProperties {
 
     public void setNurseRoster(NurseRoster nurseRoster) {
         this.nurseRoster = nurseRoster;
+    }
+
+    public DutyRoster getDutyRoster() {
+        return dutyRoster;
+    }
+
+    public void setDutyRoster(DutyRoster dutyRoster) {
+        this.dutyRoster = dutyRoster;
     }
 
     public InpatientWard getInpatientWard() {
@@ -1586,6 +1597,140 @@ public class BizSimProperties {
 
         public void setPosts(Map<String, Integer> posts) {
             this.posts = posts;
+        }
+    }
+
+    /**
+     * 全院总值班参数：四条线（医疗/护理/行政/院领导带班）各自归口、各自排、另一个账号审。
+     *
+     * <p>排班不是「管理员一键铺满」：HIS 里每条值班线有归口科室（biz_duty_type.manage_dept_id），
+     * 排班人必须是归口科室的人且带 org:duty:edit，审核人必须带 org:duty:audit 且不能是本人。
+     * 所以这里按线配「排班账号 + 审核账号」，缺一条线就记一条缺口，不拿系统管理员去糊。
+     */
+    public static class DutyRoster {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 是否随造数轮次自动补齐（默认关，靠 /api/sim/duty-roster/run 手动触发）。 */
+        private boolean auto = false;
+        /** 自动补齐间隔（分钟）。 */
+        private int tickMinutes = 720;
+        /** 往后铺多少天（含今天）。 */
+        private int daysAhead = 30;
+        /** 往前补多少天（补本月已过的日子，让「今日值班」与工时核对都查得到）。 */
+        private int daysBack = 11;
+        /** 每条线一份配置；键用 HIS 的值班类型编码 MEDICAL/NURSING/ADMIN/LEADER。 */
+        private Map<String, Line> lines = new LinkedHashMap<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isAuto() {
+            return auto;
+        }
+
+        public void setAuto(boolean auto) {
+            this.auto = auto;
+        }
+
+        public int getTickMinutes() {
+            return tickMinutes;
+        }
+
+        public void setTickMinutes(int tickMinutes) {
+            this.tickMinutes = tickMinutes;
+        }
+
+        public int getDaysAhead() {
+            return daysAhead;
+        }
+
+        public void setDaysAhead(int daysAhead) {
+            this.daysAhead = daysAhead;
+        }
+
+        public int getDaysBack() {
+            return daysBack;
+        }
+
+        public void setDaysBack(int daysBack) {
+            this.daysBack = daysBack;
+        }
+
+        public Map<String, Line> getLines() {
+            return lines;
+        }
+
+        public void setLines(Map<String, Line> lines) {
+            this.lines = lines;
+        }
+
+        /**
+         * 一条值班线的排班人与审核人。
+         */
+        public static class Line {
+            /** 排班人账号（必须在归口科室、带 org:duty:edit）。 */
+            private String registrar = "";
+            /** 排班人切岗用的角色编码。 */
+            private String roleCode = "";
+            /** 排班人切岗用的科室（= 该线归口科室）。 */
+            private Long deptId;
+            /** 审核发布人账号（带 org:duty:audit，不能与排班人同一个员工）。 */
+            private String auditor = "";
+            private String auditorRole = "";
+            private Long auditorDeptId;
+
+            public String getRegistrar() {
+                return registrar;
+            }
+
+            public void setRegistrar(String registrar) {
+                this.registrar = registrar;
+            }
+
+            public String getRoleCode() {
+                return roleCode;
+            }
+
+            public void setRoleCode(String roleCode) {
+                this.roleCode = roleCode;
+            }
+
+            public Long getDeptId() {
+                return deptId;
+            }
+
+            public void setDeptId(Long deptId) {
+                this.deptId = deptId;
+            }
+
+            public String getAuditor() {
+                return auditor;
+            }
+
+            public void setAuditor(String auditor) {
+                this.auditor = auditor;
+            }
+
+            public String getAuditorRole() {
+                return auditorRole;
+            }
+
+            public void setAuditorRole(String auditorRole) {
+                this.auditorRole = auditorRole;
+            }
+
+            public Long getAuditorDeptId() {
+                return auditorDeptId;
+            }
+
+            public void setAuditorDeptId(Long auditorDeptId) {
+                this.auditorDeptId = auditorDeptId;
+            }
         }
     }
 

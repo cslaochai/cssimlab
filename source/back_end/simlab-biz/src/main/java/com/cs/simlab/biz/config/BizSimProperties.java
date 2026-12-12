@@ -1644,7 +1644,7 @@ public class BizSimProperties {
         /** 开机自动巡检。 */
         private boolean auto = true;
         /** 巡检间隔（秒）：开台/收台的时间误差就在这个量级。 */
-        private int tickSeconds = 30;
+        private int tickSeconds = 10;
         /** 当天最多排几台（含已完成的），防止一天无限增长。 */
         private int maxPerDay = 150;
         /** 待排+在途的台次低于这个数就补台：手术室排台是滚动排的，不是早上一次排死。 */
@@ -1707,6 +1707,13 @@ public class BizSimProperties {
                 + "897001491";
         /** 手术间，逗号分隔；台次排进最早空出来的那一间。 */
         private String rooms = "1号手术间,2号手术间,3号手术间,4号手术间,5号手术间,6号手术间,7号手术间,8号手术间,9号手术间,10号手术间,11号手术间,12号手术间,13号手术间,14号手术间,15号手术间,16号手术间,17号手术间,18号手术间,19号手术间";
+        /**
+         * 器械清点护士（员工ID，逗号分隔，第一位洗手、第二位巡回）。
+         *
+         * <p>二级及以上台次收台前要先建器械清点单并走完术前/关体前/关体后三轮，
+         * 清点单上签的是真人（手术室护士 高淑敏、邓雪梅），不是伪造成一个不存在的工号。
+         */
+        private String countNurses = "8999000000000093007,8999000000000093008";
         /**
          * 手术团队：一个外科科室 + 该科一位有手术授权的术者 + 该科常做的一级术式。
          *
@@ -1781,6 +1788,30 @@ public class BizSimProperties {
         public void setNightPending(int nightPending) { this.nightPending = nightPending; }
         public String getAnesthetists() { return anesthetists; }
         public void setAnesthetists(String anesthetists) { this.anesthetists = anesthetists; }
+        public String getCountNurses() { return countNurses; }
+        public void setCountNurses(String countNurses) { this.countNurses = countNurses; }
+
+        /** 器械清点护士池（去空、去重）；顺序即洗手、巡回。 */
+        public java.util.List<Long> countNurseList() {
+            java.util.List<Long> out = new java.util.ArrayList<>();
+            if (countNurses != null) {
+                for (String s : countNurses.split(",")) {
+                    String v = s.trim();
+                    if (v.isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        long id = Long.parseLong(v);
+                        if (id > 0 && !out.contains(id)) {
+                            out.add(id);
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // 配错了就当没配这一条，收台时会在日志里报缺护士
+                    }
+                }
+            }
+            return out;
+        }
 
         /** 麻醉医师池（去空、去重）；没配就用单条 anesthetistId。 */
         public java.util.List<Long> anesthetistList() {

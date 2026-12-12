@@ -41,32 +41,92 @@ public class OperationTheatreService {
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
     /**
-     * 择期小手术目录：内科住院期间需要外科处理的那几台，都收在一级手术里。
+     * 术式目录（58 条）：按科室给本科室真正常做的术式，级别、切口、麻醉方式、计划时长按真实台次标。
      *
-     * <p>为什么全是一级：HIS 的「完成」闸门对二级及以上要求先建器械清点单并走完三轮，
-     * 一级手术（穿刺、换药、浅表切开）器械不入体腔，不强制。仿真不该为了凑台次去伪造清点单。
+     * <p>为什么不再全是一级：HIS 的「完成」闸门对二级及以上要求先建器械清点单并走完三轮，
+     * 仿真现在自己把这张单子建出来、三轮签齐（{@link #ensureCountDone}），所以二三四级台次
+     * 也能正常收台。清点数量三阶段给的是同一个数，不伪造「少了把钳子」的差异。
      *
-     * <p>每台的计划时长写进目录：清创缝合 35 分钟、深静脉穿刺 25 分钟。以前全院按 90 分钟
-     * 一台排，一间手术室一天只出五台、四个间只用了两个，屏上就永远稀稀拉拉几条——不是屏坏了，
-     * 是排台的时长口径不像手术室。
+     * <p>目录按科室分组：普外做胆囊疝气、骨科做关节骨折、甲乳做甲状腺乳腺，同一个科里乱开
+     * 术式，同行一眼就能看出是编的。同一个术式跨科复用（如乳腺癌改良根治术），共用一条。
+     *
+     * <p>每台的计划时长写进目录：清创缝合 35 分钟、腹腔镜胆囊 80 分钟。以前全院按 90 分钟
+     * 一台排，一间手术室一天只出五台，屏上就永远稀稀拉拉几条——不是屏坏了，是时长口径不像手术室。
      */
     private static final List<Template> TEMPLATES = List.of(
-            new Template("胸腔闭式引流术", 1, 2, 4, 50,
-                    "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
-            new Template("体表脓肿切开引流术", 1, 2, 4, 30,
-                    "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
-            new Template("清创缝合术", 1, 2, 4, 35,
-                    "皮肤软组织裂伤，需清创缝合，避免继发感染"),
-            new Template("深静脉穿刺置管术", 1, 1, 4, 25,
-                    "长期静脉治疗，外周血管条件差，需中心静脉通路"),
-            new Template("体表肿物切除术", 1, 1, 4, 40,
-                    "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
-            new Template("腱鞘囊肿切除术", 1, 1, 4, 35,
-                    "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
-            new Template("拔甲术", 1, 1, 1, 25,
-                    "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
-            new Template("包皮环切术", 1, 1, 1, 30,
-                    "包茎反复感染，影响排尿与清洁，择期手术")
+            // ── 普通外科 ──
+            new Template("腹腔镜胆囊切除术", 3, 2, 1, 80, "胆囊结石伴慢性胆囊炎反复右上腹痛，结石直径>2cm，择期手术"),
+            new Template("腹股沟疝无张力修补术", 2, 1, 2, 55, "右侧腹股沟斜疝，站立时包块坠入阴囊，影响日常活动"),
+            new Template("阑尾切除术", 2, 2, 2, 50, "急性阑尾炎，右下腹压痛反跳痛，白细胞升高"),
+            new Template("甲状腺次全切除术", 3, 1, 1, 100, "结节性甲状腺肿伴气管受压移位，保守观察无缩小"),
+            new Template("大隐静脉高位结扎剥脱术", 2, 1, 2, 65, "左下肢大隐静脉曲张伴色素沉着，CEAP 分级 C4"),
+            new Template("体表肿物切除术", 1, 1, 4, 40, "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
+            new Template("体表脓肿切开引流术", 1, 2, 4, 30, "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
+            new Template("清创缝合术", 1, 2, 4, 35, "皮肤软组织裂伤，需清创缝合，避免继发感染"),
+            new Template("腱鞘囊肿切除术", 1, 1, 4, 35, "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
+            // ── 骨科 ──
+            new Template("股骨颈骨折闭合复位内固定术", 3, 2, 1, 90, "右股骨颈骨折 Garden Ⅲ 型，伤前可独立行走"),
+            new Template("膝关节镜下半月板部分切除术", 3, 0, 2, 70, "右膝内侧半月板撕裂，反复交锁，保守治疗无效"),
+            new Template("桡骨远端骨折切开复位内固定术", 2, 2, 3, 65, "左桡骨远端粉碎性骨折，闭合复位后位置丢失"),
+            new Template("腰椎间盘髓核摘除术", 3, 1, 1, 110, "L4/5 椎间盘突出，规范保守 6 周无效，下肢放射痛"),
+            new Template("人工全髋关节置换术", 4, 1, 1, 120, "右髋骨关节炎Ⅳ期，静息痛影响睡眠，活动受限"),
+            new Template("拔甲术", 1, 1, 3, 25, "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
+            // ── 肝胆外科 ──
+            new Template("胆总管切开取石＋T 管引流术", 4, 2, 1, 140, "胆总管结石伴梗阻性黄疸，MRCP 证实结石嵌顿"),
+            new Template("肝囊肿开窗引流术", 3, 2, 1, 85, "肝右叶巨大囊肿压迫邻近脏器，腹胀明显"),
+            new Template("经皮肝穿刺胆道引流术", 2, 1, 4, 45, "梗阻性黄疸合并胆道感染，先行减黄控制感染"),
+            new Template("腹腔镜肝部分切除术", 4, 2, 1, 180, "肝左外叶占位，影像提示恶性可能，需手术切除"),
+            new Template("深静脉穿刺置管术", 1, 1, 4, 25, "长期静脉治疗，外周血管条件差，需中心静脉通路"),
+            // ── 泌尿外科 ──
+            new Template("经尿道前列腺电切术", 3, 0, 2, 90, "前列腺增生伴反复尿潴留，药物控制不佳"),
+            new Template("输尿管镜下钬激光碎石取石术", 3, 0, 2, 60, "左输尿管上段结石 1.2cm，伴肾积水"),
+            new Template("腹腔镜肾囊肿去顶减压术", 3, 1, 1, 75, "右肾下极囊肿直径 8cm，腰部胀痛"),
+            new Template("睾丸鞘膜翻转术", 2, 1, 2, 45, "左侧睾丸鞘膜积液进行性增大，坠胀不适"),
+            new Template("膀胱镜检查＋活检术", 2, 0, 4, 30, "无痛性肉眼血尿待查，超声提示膀胱占位"),
+            new Template("包皮环切术", 1, 1, 1, 30, "包茎反复感染，影响排尿与清洁，择期手术"),
+            // ── 甲乳外科 ──
+            new Template("乳腺癌改良根治术", 4, 2, 1, 150, "右乳浸润性癌，穿刺病理证实，临床分期ⅡA"),
+            new Template("甲状腺全切除＋中央区淋巴结清扫术", 4, 1, 1, 120, "甲状腺乳头状癌，BRAF 突变阳性，需根治性切除"),
+            new Template("乳腺区段切除＋冰冻活检术", 2, 1, 1, 60, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
+            new Template("超声引导下乳腺旋切活检术", 2, 0, 4, 40, "左乳多发小结节，最大 1.5cm，需微创活检"),
+            new Template("甲状腺腺叶切除＋喉返神经探查术", 3, 1, 1, 95, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
+            // ── 心胸外科 ──
+            new Template("胸腔镜下肺大疱切除术", 3, 1, 1, 95, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
+            new Template("胸腔镜下纵隔肿瘤切除术", 4, 1, 1, 150, "前纵隔占位 4cm，考虑胸腺瘤，需手术切除"),
+            new Template("冠状动脉旁路移植术", 4, 1, 1, 210, "三支病变，左主干狭窄 70%，药物与介入均不适合"),
+            new Template("心包穿刺置管引流术", 2, 1, 4, 40, "中等量心包积液伴心包填塞先兆，需引流缓解"),
+            new Template("胸腔闭式引流术", 1, 2, 4, 50, "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
+            // ── 肛肠外科 ──
+            new Template("痔上黏膜环切钉合术", 2, 2, 2, 55, "Ⅲ度内痔反复脱出需手托回纳，保守治疗无效"),
+            new Template("肛周脓肿切开引流术", 2, 2, 2, 40, "肛周红肿热痛伴波动感，坐立不安，需急诊切开"),
+            new Template("肛瘘切开挂线术", 2, 2, 2, 50, "低位单纯性肛瘘反复溢脓，括约肌功能良好"),
+            new Template("混合痔外剥内扎术", 2, 2, 2, 60, "混合痔反复出血伴脱出，保守治疗半年无效"),
+            // ── 神经外科 ──
+            new Template("开颅血肿清除＋去骨瓣减压术", 4, 1, 1, 180, "高血压脑出血 45ml，意识障碍进行性加重"),
+            new Template("慢性硬膜下血肿钻孔引流术", 3, 1, 4, 70, "双侧慢性硬膜下血肿，头痛伴对侧肢体乏力"),
+            new Template("腰椎管减压＋内固定术", 4, 1, 1, 200, "腰椎管狭窄伴间歇性跛行 200 米，影像证实压迫"),
+            new Template("脑室－腹腔分流术", 3, 1, 1, 90, "交通性脑积水，进行性认知下降伴步态不稳"),
+            new Template("颅内动脉瘤夹闭术", 4, 1, 1, 220, "前交通动脉瘤 6mm，形态不规则，破裂风险高"),
+            // ── 烧伤整形外科 ──
+            new Template("游离皮片移植术", 3, 2, 1, 110, "右小腿深度烧伤创面 6%TBSA，肉芽创面需植皮"),
+            new Template("瘢痕切除＋局部皮瓣转移术", 3, 1, 1, 100, "面部烧伤后瘢痕挛缩致下睑外翻，影响闭眼"),
+            new Template("皮肤软组织扩张器置入术", 2, 1, 1, 70, "头皮瘢痕性秃发，需扩张正常头皮后修复"),
+            new Template("清创＋负压封闭引流术", 2, 2, 1, 60, "左足糖尿病足溃疡深达肌腱，感染已控制需清创"),
+            // ── 血管外科 ──
+            new Template("下腔静脉滤器置入术", 3, 0, 4, 50, "下肢深静脉血栓合并肺栓塞风险，抗凝禁忌"),
+            new Template("下肢动脉球囊扩张＋支架置入术", 4, 0, 4, 90, "右下肢动脉硬化闭塞，间歇性跛行 100 米，ABI 0.45"),
+            new Template("大隐静脉曲张腔内激光闭合术", 2, 1, 4, 55, "双下肢静脉曲张伴淤积性皮炎，微创闭合"),
+            new Template("动静脉内瘘成形术", 2, 1, 4, 60, "慢性肾衰需长期血透，前臂血管条件可"),
+            // ── 肿瘤外科 ──
+            new Template("胃癌根治术", 4, 2, 1, 200, "胃窦腺癌，术前分期 T3N1M0，需根治性切除"),
+            new Template("腹腔镜结肠癌根治术", 4, 2, 1, 190, "升结肠腺癌，肠镜活检证实，无远处转移"),
+            new Template("腹腔镜直肠癌根治术", 4, 2, 1, 210, "直肠上段腺癌，距肛缘 10cm，需保肛根治"),
+            new Template("腹腔镜探查＋腹膜活检术", 2, 1, 1, 60, "不明原因腹水，影像提示腹膜增厚，需病理明确"),
+            // ── 小儿外科 ──
+            new Template("小儿疝囊高位结扎术", 2, 1, 1, 40, "右侧腹股沟斜疝反复嵌顿，1 岁 3 月，需手术"),
+            new Template("小儿阑尾切除术", 2, 2, 1, 50, "小儿急性阑尾炎，发热伴右下腹压痛"),
+            new Template("隐睾下降固定术", 2, 1, 1, 55, "左侧隐睾，2 岁仍未下降至阴囊"),
+            new Template("小儿清创缝合术", 1, 2, 1, 35, "额部裂伤 3cm，需全麻下清创缝合")
     );
 
     private record Template(String name, int level, int incision, int anesthesia, int minutes, String reason) {
@@ -75,6 +135,8 @@ public class OperationTheatreService {
     private final BizSimProperties props;
     private final JourneyService journey;
     private final JsonHttp http;
+    /** 外科在院名单用光时补造择期住院患者：手术室要有人上台，屏才不会上午就灯全灭。 */
+    private final SurgicalWardSeeder wardSeeder;
 
     private final LongAdder planned = new LongAdder();
     private final LongAdder started = new LongAdder();
@@ -111,6 +173,7 @@ public class OperationTheatreService {
         this.props = props;
         this.journey = journey;
         this.http = new JsonHttp(props.getBaseUrl());
+        this.wardSeeder = new SurgicalWardSeeder(this.http);
     }
 
     private BizSimProperties.Operation cfg() {
@@ -278,11 +341,26 @@ public class OperationTheatreService {
         int pending = pendingCount(today);
         int target = night ? Math.max(1, c.getNightPending()) : Math.max(1, c.getBacklog());
         int guard = 0;
+        // 一轮巡检最多补造一次住院：造人是重活，别在一个 while 里把 120 个名额一次抽干
+        boolean seededThisRound = false;
         while (pending < target && today.size() < c.getMaxPerDay() && guard++ < 40) {
             if (wardByDept == null) {
                 wardByDept = inWardByDept(token);
             }
             Case cand = nextCase(wardByDept, usedAdmission);
+            if (cand == null && !seededThisRound) {
+                // 名单用光不是「今天没手术」：择期患者提前一天收住院，第二天上台。
+                // 这里按这个节奏把外科住院补出来（入院时间记在昨天），补完再挑一次，
+                // 不然屏上十一点就写「今日待开始台次已排完」，看着像手术室停摆。
+                int sowed = wardSeeder.seed(teams(), pool(), Math.max(2, target - pending), notes);
+                seededThisRound = sowed > 0;
+                if (sowed > 0) {
+                    wardCacheAt = 0L;
+                    wardCache = Map.of();
+                    wardByDept = inWardByDept(token);
+                    cand = nextCase(wardByDept, usedAdmission);
+                }
+            }
             if (cand == null) {
                 notes.add("外科各科在院名单里没有可排台的患者");
                 break;
@@ -312,9 +390,11 @@ public class OperationTheatreService {
                     notes.add("跳过已有在途台的患者：" + cand.admission().path("patientName").asText(""));
                 }
             } catch (Exception e) {
+                // 单个患者排不进去（多为主刀/麻醉在同一时段被占、或该科数据范围不批）不该拖垮整轮：
+                // 患者已记为已用，直接换下一个，否则一轮巡检只排成一两台的科室会把后面全堵住。
                 notes.add("补台没成功：" + e.getMessage());
                 log.warn("手术台次没排成（admissionId={}）：{}", admissionId, e.getMessage());
-                break;
+                continue;
             }
         }
 
@@ -922,6 +1002,10 @@ public class OperationTheatreService {
     }
 
     private boolean finishCase(String token, long applyId, LocalDateTime start, LocalDateTime end, JsonNode row) {
+        // 二级及以上：HIS 收台闸门要求先建器械清点单并走完三轮，仿真把这张单子按流程签完再收台
+        if (row.path("operationLevel").asInt(1) >= 2) {
+            ensureCountDone(token, applyId, row);
+        }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("applyId", applyId);
         body.put("actualOperationName", row.path("plannedOperationName").asText(""));
@@ -943,6 +1027,85 @@ public class OperationTheatreService {
         log.info("收台 {} {} {}~{}", row.path("patientName").asText(""), row.path("operationRoom").asText(""),
                 start.format(HHMM), end.format(HHMM));
         return true;
+    }
+
+    // ── 器械清点（二三级台次） ─────────────────────────────
+
+    /**
+     * 二三级台次的器械清点：没有清点单就按标配器械包建档，再把术前、关体前、关体后三轮签齐。
+     *
+     * <p>三阶段数量给的是同一个数——仿真要的是「流程走完」，不是编一出异物遗留。
+     * 已经签过的阶段会跳过：HIS 对重复登记是拒的，巡检重试时不能把整台卡死在这里。
+     */
+    private void ensureCountDone(String token, long applyId, JsonNode row) {
+        JsonNode sheet = countSheet(token, applyId);
+        List<Long> nurses = cfg().countNurseList();
+        if (sheet == null) {
+            if (nurses.size() < 2) {
+                throw new IllegalStateException("未配置器械清点护士（cs-sim.operation.count-nurses）");
+            }
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("applyId", applyId);
+            body.put("instrumentNurseId", nurses.get(0));
+            body.put("circulateNurseId", nurses.get(1));
+            var items = body.putArray("items");
+            items.add(countItem(1, "止血钳", "弯 16cm", 12));
+            items.add(countItem(2, "纱布块", "10cm×10cm", 20));
+            items.add(countItem(3, "圆针", "7×17", 6));
+            body.put("remark", "SIM 仿真：按台次标配器械包建档");
+            CallResult created = http.post("/patient/inpatient/operationCount/create", token, body.toString());
+            if (created.bizCode() != 200) {
+                throw new IllegalStateException("器械清点建档被拒：" + created.message());
+            }
+            sheet = countSheet(token, applyId);
+            if (sheet == null) {
+                throw new IllegalStateException("清点单已建立但回读不到");
+            }
+        }
+        JsonNode items = sheet.path("items");
+        if (!items.isArray() || items.isEmpty()) {
+            throw new IllegalStateException("清点单没有明细项，无法登记三轮");
+        }
+        long countId = sheet.path("id").asLong();
+        long nurseId = nurses.isEmpty() ? 0L : nurses.get(0);
+        for (int phase = 1; phase <= 3; phase++) {
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("countId", countId);
+            body.put("phase", phase);
+            body.put("nurseId", nurseId);
+            var quantities = body.putArray("quantities");
+            for (JsonNode it : items) {
+                ObjectNode q = quantities.addObject();
+                q.put("itemId", it.path("id").asLong());
+                q.put("qty", it.path("beforeQty").asInt(0));
+            }
+            body.put("remark", "SIM 仿真：第 " + phase + " 轮清点相符");
+            CallResult r = http.post("/patient/inpatient/operationCount/countPhase", token, body.toString());
+            if (r.bizCode() != 200 && !(r.message() != null && r.message().contains("已"))) {
+                throw new IllegalStateException("第 " + phase + " 轮清点被拒：" + r.message());
+            }
+        }
+        log.info("器械清点签齐 applyId={} 清点单={} {}", applyId, sheet.path("countNo").asText(""),
+                row.path("patientName").asText(""));
+    }
+
+    /** 某台手术已有的清点单；没有返回 null。 */
+    private JsonNode countSheet(String token, long applyId) {
+        CallResult r = http.get("/patient/inpatient/operationCount/getByApply?applyId=" + applyId, token);
+        if (r.bizCode() != 200) {
+            throw new IllegalStateException("取清点单失败：" + r.message());
+        }
+        JsonNode data = r.data();
+        return data == null || data.isNull() ? null : data;
+    }
+
+    private ObjectNode countItem(int category, String name, String spec, int qty) {
+        ObjectNode n = http.mapper().createObjectNode();
+        n.put("itemCategory", category);
+        n.put("itemName", name);
+        n.put("spec", spec);
+        n.put("beforeQty", qty);
+        return n;
     }
 
     // ── 取数与登录 ─────────────────────────────────────────
@@ -974,8 +1137,10 @@ public class OperationTheatreService {
             if (deptId == null || byDept.containsKey(deptId)) {
                 continue;
             }
+            // 一科 60 条：术式目录扩到几十种以后，单台时长也拉长了（胆囊 80 分钟、胃癌根治 200 分钟），
+            // 一科只取 20 条在院名单的话，上午排十几台就把名单用光，下午屏上全是「已排完」
             CallResult r = http.get("/patient/inpatient/listPage?admitStatus=1&deptId=" + deptId
-                    + "&pageNum=1&pageSize=20", token);
+                    + "&pageNum=1&pageSize=60", token);
             if (r.bizCode() != 200) {
                 throw new IllegalStateException("取在院名单失败：" + r.message());
             }

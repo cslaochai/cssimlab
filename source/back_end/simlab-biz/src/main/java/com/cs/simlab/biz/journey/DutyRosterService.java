@@ -186,7 +186,7 @@ public final class DutyRosterService {
         out.put("posts", posts.size());
 
         // 3) 人：岗位类别 + 职务两把尺子都在类型上写着
-        List<Candidate> people = loadCandidates(reg.token(), type);
+        List<Candidate> people = loadCandidates(reg.token(), type, cfg);
         if (people.isEmpty()) {
             return gapResult(key, "找不到符合资质的人：要求岗位类别 "
                     + type.path("requiredStaffType").asText("?") + "、职务 "
@@ -195,67 +195,112 @@ public final class DutyRosterService {
         }
         out.put("candidates", people.size());
 
-        // 4) 已经排过的位不再覆盖，免得把已发布的月度表打成「已变更」
-        Set<String> taken = loadTaken(reg.token(), typeId, dates);
+        // 4) 已经排过的位：已发布/已变更/调班中的不动（重复排会把发布表打成「已变更」）；
+        //    草稿与待审核的补提交、补审核，别留半成品在表里
+        Map<String, Existing> existing = loadExisting(reg.token(), typeId, dates);
 
         int planned = 0;
         int created = 0;
         int skipped = 0;
         int failed = 0;
         int reused = 0;
+        int submitted = 0;
         List<String> errors = new ArrayList<>();
         List<Long> pendingAudit = new ArrayList<>();
         Map<Long, Integer> load = new HashMap<>();
         Map<Long, String> lastNight = new HashMap<>();
         Map<Long, String> lastAny = new HashMap<>();
+        // 一天一个人的线（院领导带班）：同一天的后几个班次沿用当天已定的人
+        Map<String, Candidate> dayOwner = new HashMap<>();
+        // 昨天值守的人，今天要换人：24 小时制连着两天排同一个人会撞岗后休息
+        Candidate yesterday = null;
 
         for (String date : dates) {
             for (DutyPost post : posts) {
                 planned++;
-                if (taken.contains(date + "|" + post.id())) {
-                    skipped++;
+                Existing old = existing.get(date + "|" + post.id());
+                if (old != null) {
+                    if (old.status() >= 2) {
+                        skipped++;
+                        continue;
+                    }
+                    if (old.status() == 1) {
+                        pendingAudit.add(old.id());
+                        continue;
+                    }
+                    CallResult resubmit = http.post("/system/dutyRoster/submit?id=" + old.id(), reg.token(), "{}");
+                    if (resubmit.bizCode() == 200) {
+                        pendingAudit.add(old.id());
+                        submitted++;
+                    } else {
+                        failed++;
+                        addOnce(errors, date + " " + post.name() + " 补提交失败：" + resubmit.message());
+                    }
                     continue;
                 }
-                Candidate pick = pick(people, load, lastAny, lastNight, date, post);
+
+                // 一个人一个位：先挑今天还没上过班的；撞上 HIS 的休息/门诊冲突就换下一个，
+                // 全排不上才退回复用（统计里记 reused，别让人以为是正常轮转）
+                List<Candidate> attempts = new ArrayList<>();
+                Candidate owner = cfg.isOnePerDay() ? dayOwner.get(date) : null;
+                if (owner != null) {
+                    // 当天的位全归同一个人，半途换人就成了「白班甲、夜班乙」这种排不出来的组合
+                    attempts.add(owner);
+                } else if (cfg.isOnePerDay()) {
+                    List<Candidate> alt = order(people, load, lastAny, lastNight, date, post);
+                    if (yesterday != null) {
+                        Candidate prev = yesterday;
+                        alt.sort(Comparator.comparingInt(c -> c.employeeId() == prev.employeeId() ? 1 : 0));
+                    }
+                    attempts.addAll(alt);
+                } else {
+                    attempts.addAll(order(people, load, lastAny, lastNight, date, post));
+                }
+                Candidate pick = null;
+                long id = 0;
+                String lastError = null;
+                for (Candidate c : attempts) {
+                    if (dryRun) {
+                        pick = c;
+                        break;
+                    }
+                    CallResult up = upsert(reg.token(), post, c.employeeId(), date);
+                    if (up.bizCode() == 200) {
+                        pick = c;
+                        id = up.data().path("id").asLong(0);
+                        break;
+                    }
+                    lastError = up.message();
+                }
                 if (pick == null) {
                     failed++;
-                    addOnce(errors, "候选池凑不满 " + date + " 的 " + post.name());
+                    addOnce(errors, date + " " + post.name() + "：" + lastError);
                     continue;
                 }
                 if (pick.reshuffled()) {
                     reused++;
                 }
-                if (dryRun) {
-                    created++;
-                    bump(load, pick.employeeId());
-                    lastAny.put(pick.employeeId(), date);
-                    if (post.night()) {
-                        lastNight.put(pick.employeeId(), date);
-                    }
-                    continue;
-                }
-                CallResult up = upsert(reg.token(), post, pick.employeeId(), date);
-                if (up.bizCode() != 200) {
-                    failed++;
-                    addOnce(errors, date + " " + post.name() + "：" + up.message());
-                    continue;
-                }
                 created++;
+                if (cfg.isOnePerDay()) {
+                    dayOwner.put(date, pick);
+                    yesterday = pick;
+                }
                 bump(load, pick.employeeId());
                 lastAny.put(pick.employeeId(), date);
                 if (post.night()) {
                     lastNight.put(pick.employeeId(), date);
                 }
-                long id = up.data().path("id").asLong(0);
-                if (id <= 0) {
+                if (dryRun || id <= 0) {
                     continue;
                 }
                 CallResult submit = http.post("/system/dutyRoster/submit?id=" + id, reg.token(), "{}");
-                if (submit.bizCode() != 200) {
+                if (submit.bizCode() == 200) {
+                    pendingAudit.add(id);
+                    submitted++;
+                } else {
+                    failed++;
                     addOnce(errors, date + " " + post.name() + " 提交审核失败：" + submit.message());
-                    continue;
                 }
-                pendingAudit.add(id);
             }
         }
 
@@ -291,6 +336,7 @@ public final class DutyRosterService {
         out.put("created", created);
         out.put("skipped", skipped);
         out.put("failed", failed);
+        out.put("submitted", submitted);
         out.put("reused", reused);
         out.put("published", published);
         out.put("auditFailed", auditFailed);
@@ -330,7 +376,7 @@ public final class DutyRosterService {
     }
 
     /** 候选池：岗位类别 + 职务（点位上写的 required_positions 是逗号分隔的职务码）。 */
-    private List<Candidate> loadCandidates(String token, JsonNode type) {
+    private List<Candidate> loadCandidates(String token, JsonNode type, BizSimProperties.DutyRoster.Line cfg) {
         String staffType = type.path("requiredStaffType").asText("");
         String positions = type.path("requiredPositions").asText("");
         List<Candidate> out = new ArrayList<>();
@@ -355,17 +401,21 @@ public final class DutyRosterService {
                 if (id <= 0 || "超级管理员".equals(name) || !seen.add(id)) {
                     continue;
                 }
+                if (cfg != null && cfg.getExcludeEmployeeIds() != null
+                        && cfg.getExcludeEmployeeIds().contains(id)) {
+                    continue;
+                }
                 out.add(new Candidate(id, name, n.path("positionName").asText("")));
             }
         }
         return out;
     }
 
-    /** 已排的「日期|点位」，含草稿与已发布：重复排只会把已发布的表打成已变更。 */
-    private Set<String> loadTaken(String token, long typeId, List<String> dates) {
-        Set<String> taken = new TreeSet<>();
+    /** 已排的「日期|点位」→ 主键与发布态：已发布的跳过，草稿/待审核的补提交审核。 */
+    private Map<String, Existing> loadExisting(String token, long typeId, List<String> dates) {
+        Map<String, Existing> out = new HashMap<>();
         if (dates.isEmpty()) {
-            return taken;
+            return out;
         }
         String begin = dates.get(0);
         String end = dates.get(dates.size() - 1);
@@ -381,37 +431,41 @@ public final class DutyRosterService {
                 break;
             }
             for (JsonNode n : records) {
-                taken.add(n.path("dutyDate").asText("") + "|" + n.path("postId").asLong());
+                out.put(n.path("dutyDate").asText("") + "|" + n.path("postId").asLong(),
+                        new Existing(n.path("id").asLong(), n.path("publishStatus").asInt(0)));
             }
             if (records.size() < 200) {
                 break;
             }
         }
-        return taken;
+        return out;
     }
 
     /**
-     * 挑人：优先排得少的人；同一天不重复；夜班避开前一晚刚值过夜的人。
-     * 三个都满足不了（人太少）就退一步复用，并在统计里记一笔 reused，别让人误以为是正常轮转。
+     * 挑人顺序：排得少的在前；能今天没上过班的排前面，其次才轮到复用的人。
+     * 真正的「能不能排」由 HIS 判（休息时长、门诊重叠），所以这里给的是尝试顺序，
+     * 撞了就换下一个，而不是自己先假定谁能上。
      */
-    private Candidate pick(List<Candidate> people, Map<Long, Integer> load,
-                           Map<Long, String> lastAny, Map<Long, String> lastNight,
-                           String date, DutyPost post) {
+    private List<Candidate> order(List<Candidate> people, Map<Long, Integer> load,
+                                  Map<Long, String> lastAny, Map<Long, String> lastNight,
+                                  String date, DutyPost post) {
         List<Candidate> ordered = new ArrayList<>(people);
         ordered.sort(Comparator.comparingInt((Candidate c) -> load.getOrDefault(c.employeeId(), 0))
                 .thenComparingLong(Candidate::employeeId));
+        List<Candidate> fresh = new ArrayList<>();
+        List<Candidate> rest = new ArrayList<>();
         for (Candidate c : ordered) {
             long id = c.employeeId();
-            if (date.equals(lastAny.get(id))) {
-                continue;
+            boolean sameDay = date.equals(lastAny.get(id));
+            boolean prevNight = post.night() && date.equals(lastNight.get(id));
+            if (sameDay || prevNight) {
+                rest.add(c.withReshuffled(true));
+            } else {
+                fresh.add(c.withReshuffled(false));
             }
-            if (post.night() && date.equals(lastNight.get(id))) {
-                continue;
-            }
-            return c.withReshuffled(false);
         }
-        Candidate fallback = ordered.get(0);
-        return fallback.withReshuffled(true);
+        fresh.addAll(rest);
+        return fresh;
     }
 
     private CallResult upsert(String token, DutyPost post, long employeeId, String date) {
@@ -464,6 +518,10 @@ public final class DutyRosterService {
         if (errors.size() < 12) {
             errors.add(msg);
         }
+    }
+
+    /** 已存在的一行：主键 + 发布态（0-草稿 1-待审核 2-已发布 3-调班中 4-已变更）。 */
+    private record Existing(long id, int status) {
     }
 
     private record DutyPost(long id, String name, int shiftType, int roleType) {

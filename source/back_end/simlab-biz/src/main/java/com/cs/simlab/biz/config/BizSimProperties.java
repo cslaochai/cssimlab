@@ -1683,6 +1683,29 @@ public class BizSimProperties {
             private String auditor = "";
             private String auditorRole = "";
             private Long auditorDeptId;
+            /**
+             * 一天只排一个人：院领导带班是 24 小时制，白班与夜班必须同一个人，
+             * 否则两个人轮不出「岗后休息 16 小时」的合规班表。
+             */
+            private boolean onePerDay = false;
+            /** 不进这条线的候选池：院领导同时在行政值班池里，会跟自己的带班撞同一个班。 */
+            private java.util.List<Long> excludeEmployeeIds = new java.util.ArrayList<>();
+
+            public java.util.List<Long> getExcludeEmployeeIds() {
+                return excludeEmployeeIds;
+            }
+
+            public void setExcludeEmployeeIds(java.util.List<Long> excludeEmployeeIds) {
+                this.excludeEmployeeIds = excludeEmployeeIds;
+            }
+
+            public boolean isOnePerDay() {
+                return onePerDay;
+            }
+
+            public void setOnePerDay(boolean onePerDay) {
+                this.onePerDay = onePerDay;
+            }
 
             public String getRegistrar() {
                 return registrar;

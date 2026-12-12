@@ -470,8 +470,9 @@ cs-sim:
   # 资质也是 HIS 说了算：点位要求岗位类别 + 职务，人不对直接拒（院领导带班只认院级领导）。
   duty-roster:
     enabled: true
-    # 默认手动触发一次看效果；确认无误后改 true 按 tick-minutes 补铺（幂等，已排的位跳过）
-    auto: false
+    # 常驻巡检：进程起来 2 分钟后先补一次，之后每 tick-minutes 再看一遍，
+    # 「往后 30 天」的窗口随日期滑动，哪天缺位就补哪天（已发布的位直接跳过，不会重复写）
+    auto: true
     tick-minutes: 720
     days-ahead: 30
     # 往前补本月已过的日子，「今日值班」「工时核对」才查得到人
@@ -485,10 +486,10 @@ cs-sim:
         auditor-role: "10046"
         auditor-dept-id: 19580076
       NURSING:
-        # 护理部没有人带 org:duty:edit（10039 护理部主任、10044 护理调配员都没有），
-        # 就算填了账号也会被归口校验拒掉：留空 = 只报缺口，等 HIS 补权限再填。
-        registrar: ""
-        role-code: "10046"
+        # 护理部主任 陈梦玉：原来 10039 只有 org:duty:list（看得见排不了），
+        # 已按「归口科室自己排」补了 org:duty:edit / org:duty:substitute
+        registrar: chenmengyu
+        role-code: "10039"
         dept-id: 19580078
         auditor: caifang
         auditor-role: "10046"
@@ -497,6 +498,10 @@ cs-sim:
         registrar: caifang      # 院办值班管理员登记
         role-code: "10046"
         dept-id: 19580076
+        # 程定庆、温宏林要占院领导带班 24 小时，行政值班不再排他俩，否则带班夜班撞自己次日的行政白班
+        exclude-employee-ids:
+          - 897001422
+          - 897001423
         auditor: yuyulan        # 另一名院办值班管理员审核（同角色不同人，过得了自审闸）
         auditor-role: "10046"
         auditor-dept-id: 19580076
@@ -504,6 +509,8 @@ cs-sim:
         registrar: caifang
         role-code: "10046"
         dept-id: 19580076
+        # 院领导带班是 24 小时一个人：白班和夜班必须是同一位，否则两人轮不出岗后 16 小时休息
+        one-per-day: true
         auditor: yuyulan
         auditor-role: "10046"
         auditor-dept-id: 19580076

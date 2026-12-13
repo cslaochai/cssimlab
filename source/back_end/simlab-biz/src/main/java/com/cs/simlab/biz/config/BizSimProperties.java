@@ -308,6 +308,13 @@ public class BizSimProperties {
         /** 清算批账号：跑批要 settlement:run，归财务专员(10003)，和收单账号分开。 */
         private String settleUsername = "wangjianjun";
         private String settlePassword = "admin123";
+        /**
+         * 台账账号：只读商户与通道（merchant:view + channel:view），归审计只读(10009)。
+         * 收单账号是运营专员，没有通道查看权，拿它拉 /api/channels 一律 403，
+         * 台账拉不到就退回内置兜底配方，国内本币单会直接归零。
+         */
+        private String ledgerUsername = "jixiaodong";
+        private String ledgerPassword = "admin123";
 
         public boolean isEnabled() {
             return enabled;
@@ -387,6 +394,22 @@ public class BizSimProperties {
 
         public void setSettlePassword(String settlePassword) {
             this.settlePassword = settlePassword;
+        }
+
+        public String getLedgerUsername() {
+            return ledgerUsername;
+        }
+
+        public void setLedgerUsername(String ledgerUsername) {
+            this.ledgerUsername = ledgerUsername;
+        }
+
+        public String getLedgerPassword() {
+            return ledgerPassword;
+        }
+
+        public void setLedgerPassword(String ledgerPassword) {
+            this.ledgerPassword = ledgerPassword;
         }
     }
     public static class Account {

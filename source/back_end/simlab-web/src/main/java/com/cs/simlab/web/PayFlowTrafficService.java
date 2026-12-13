@@ -116,6 +116,14 @@ public class PayFlowTrafficService {
      */
     private final ChaipayConsoleSession settleSession;
     /**
+     * 台账会话：只读商户和通道，归审计只读岗位。
+     *
+     * <p>收单账号是运营专员，只有 merchant:view 没有 channel:view，拿它拉
+     * {@code /api/channels} 直接 403；台账一断，配方只能退回内置兜底表，
+     * 那张表里没有境内商户组合，国内本币单就一笔也造不出来。
+     */
+    private final ChaipayConsoleSession ledgerSession;
+    /**
      * 台账驱动的配方：商户、国家、币种、支付方式全部来自平台真实数据。
      * 上面那张静态表只作兜底——真实商户是进件出来的，仿真不该自己编商户号。
      */
@@ -149,6 +157,8 @@ public class PayFlowTrafficService {
                 props.getPayFlow().getUsername(), props.getPayFlow().getPassword());
         this.settleSession = http == null ? null : new ChaipayConsoleSession(http,
                 props.getPayFlow().getSettleUsername(), props.getPayFlow().getSettlePassword());
+        this.ledgerSession = http == null ? null : new ChaipayConsoleSession(http,
+                props.getPayFlow().getLedgerUsername(), props.getPayFlow().getLedgerPassword());
     }
 
     public boolean enabled() {
@@ -266,6 +276,7 @@ public class PayFlowTrafficService {
         // 用的是哪个岗位账号：权限不够时看板要能看出是账号问题还是平台问题
         out.put("operator", session == null ? null : session.username());
         out.put("settleOperator", settleSession == null ? null : settleSession.username());
+        out.put("ledgerOperator", ledgerSession == null ? null : ledgerSession.username());
         // 台账口径：配方是不是来自平台真实商户/通道，一眼能看出来
         out.put("ledgerMerchants", ledgerMerchants);
         out.put("domesticMerchants", domesticMerchants.size());
@@ -394,8 +405,9 @@ public class PayFlowTrafficService {
      * 银行通道出 BANK。通道支持什么就只造什么，路由不会因为没候选白丢单。
      */
     private List<Recipe> loadRecipesFromLedger() {
-        String token = session.token();
-        CallResult merchantResp = http.get("/api/merchants", token);
+        String token = ledgerSession.token();
+        // 铺底商户两万多家，默认只回 100 条；放宽到接口上限，国内商户的城市才铺得开
+        CallResult merchantResp = http.get("/api/merchants?limit=500", token);
         if (!merchantResp.transportOk()) {
             throw new IllegalStateException("拉商户台账失败：" + merchantResp.message());
         }

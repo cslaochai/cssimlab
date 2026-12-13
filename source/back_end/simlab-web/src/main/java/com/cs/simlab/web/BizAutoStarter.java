@@ -242,8 +242,9 @@ public class BizAutoStarter implements ApplicationRunner {
     /**
      * 结算跑批。
      *
-     * <p>真实业务是 T+1 出款，演示里没必要等到第二天：收单跑起来之后每 5 分钟
-     * 调一次 {@code POST /api/settlements/run}，把这段时间新收的钱滚进当天的清算批，
+     * <p>真实业务是 T+1 出款，演示里没必要等到第二天：收单跑起来之后按
+     * {@code cs-sim.pay-flow.settle-seconds}（默认 30 分钟）调一次
+     * {@code POST /api/settlements/run}，把这段时间新收的钱滚进当天的清算批，
      * 结算批次、出款、账单才有真实数据。平台侧只结「通道已成功且未结过」的尝试，
      * 重跑不会重复计，所以这个节拍可以一直挂在那儿。
      */
@@ -253,6 +254,8 @@ public class BizAutoStarter implements ApplicationRunner {
             return;
         }
         settleTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-settle"));
+        // 间隔可配：跑一次就多出几条「渠道 × 币种」批次，5 分钟一批等于结算页整天在刷屏
+        int settleSeconds = Math.max(60, cfg.getSettleSeconds());
         settleTick.scheduleWithFixedDelay(() -> {
             try {
                 Map<String, Object> r = payFlow.settleOnce();
@@ -262,7 +265,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("清算批未成功：{}", e.getMessage());
             }
-        }, 120, 300, TimeUnit.SECONDS);
+        }, 120, settleSeconds, TimeUnit.SECONDS);
     }
 
     /**

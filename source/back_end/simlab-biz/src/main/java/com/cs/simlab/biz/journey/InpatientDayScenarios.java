@@ -145,8 +145,10 @@ public final class InpatientDayScenarios {
             out.put("failedReason", "建档失败，见步骤明细");
             return out;
         }
+        // 入院诊断按病区所属科室取，呼吸内科才写肺炎
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName);
         long admissionId = admit(registrar, doctor, persona, wardId, bedId, deptId, admitAt,
-                "社区获得性肺炎", "J18.900", steps);
+                diag.name(), diag.icd(), steps);
         if (admissionId <= 0) {
             out.put("success", false);
             out.put("failedReason", "入院办理失败，见步骤明细");
@@ -190,7 +192,7 @@ public final class InpatientDayScenarios {
 
         // ── 8. 结算 → 出院 → 床位释放 ──
         boolean discharged = settleAndDischarge(cashier, registrar, doctor, persona, admissionId,
-                wardId, bedId, now, steps);
+                wardId, bedId, diag.name(), now, steps);
 
         out.put("success", discharged);
         out.put("assessmentCount", assessCount);
@@ -239,8 +241,8 @@ public final class InpatientDayScenarios {
      * <p>仿真只造数据、造时点、按角色调接口；「能不能出」由 HIS 判，「批不批」由上级医师签。
      *
      * @param losDays       指定住院天数，&lt;=0 时按病种区间抽样
-     * @param icdCodeInput  入院诊断 ICD 编码，默认 J18.900
-     * @param diagnosisName 入院诊断名称，默认社区获得性肺炎
+     * @param icdCodeInput  入院诊断 ICD 编码，留空时按收治科室取
+     * @param diagnosisName 入院诊断名称，留空时按收治科室取
      */
     public Map<String, Object> runRealistic(int losDays, String icdCodeInput, String diagnosisNameInput) {
         List<Map<String, Object>> steps = new ArrayList<>();
@@ -261,21 +263,7 @@ public final class InpatientDayScenarios {
             return out;
         }
 
-        String icdCode = icdCodeInput == null || icdCodeInput.isBlank() ? "J18.900" : icdCodeInput.trim();
-        String diagnosisName = diagnosisNameInput == null || diagnosisNameInput.isBlank()
-                ? defaultDiagnosisName(icdCode) : diagnosisNameInput.trim();
-        int stayDays = losDays > 0 ? Math.min(losDays, 40) : sampleLos(icdCode);
-
-        LocalDateTime now = LocalDateTime.now().withNano(0);
-        // 出院时点固定在「5 分钟前」，入院时点由它倒推 stayDays 天，时间轴全程落在过去
-        LocalDateTime dischargeAt = now.minusMinutes(5);
-        LocalDateTime admitAt = dischargeAt.minusDays(stayDays).withHour(9).withMinute(10).withSecond(0);
-
-        out.put("losDays", stayDays);
-        out.put("icdCode", icdCode);
-        out.put("admissionDiagnosis", diagnosisName);
-        out.put("admitTime", admitAt.format(TS));
-        out.put("plannedDischargeTime", dischargeAt.format(TS));
+        // 诊断留到选完病区再定：住院主要诊断必须与收治科室对得上
 
         // ── 0. 电子签名证书：医嘱链路要软签，没有证书这一段会 SKIP ──
         Map<String, Object> cert = new LinkedHashMap<>();
@@ -320,7 +308,25 @@ public final class InpatientDayScenarios {
         out.put("wardName", wardName);
         out.put("bedNo", bedNo);
 
-        // ── 2. 建档 → 入院（诊断码一并落库，评估才匹配得到标准项） ──
+        // ── 2. 定诊断（按收治科室）→ 住院天数 → 时间轴 ──
+        WardDiagnosis.Case wardDiag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName);
+        String icdCode = icdCodeInput == null || icdCodeInput.isBlank() ? wardDiag.icd() : icdCodeInput.trim();
+        String diagnosisName = diagnosisNameInput == null || diagnosisNameInput.isBlank()
+                ? wardDiag.name() : diagnosisNameInput.trim();
+        int stayDays = losDays > 0 ? Math.min(losDays, 40) : sampleLos(icdCode);
+
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        // 出院时点固定在「5 分钟前」，入院时点由它倒推 stayDays 天，时间轴全程落在过去
+        LocalDateTime dischargeAt = now.minusMinutes(5);
+        LocalDateTime admitAt = dischargeAt.minusDays(stayDays).withHour(9).withMinute(10).withSecond(0);
+
+        out.put("losDays", stayDays);
+        out.put("icdCode", icdCode);
+        out.put("admissionDiagnosis", diagnosisName);
+        out.put("admitTime", admitAt.format(TS));
+        out.put("plannedDischargeTime", dischargeAt.format(TS));
+
+        // ── 3. 建档 → 入院（诊断码一并落库，评估才匹配得到标准项） ──
         PersonaCard persona = createPatient(cashier, steps);
         if (persona == null) {
             out.put("success", false);
@@ -409,16 +415,6 @@ public final class InpatientDayScenarios {
             return 8 + rnd.nextInt(9);
         }
         return 7 + rnd.nextInt(6);
-    }
-
-    private String defaultDiagnosisName(String icdCode) {
-        if (icdCode.startsWith("I50")) {
-            return "心力衰竭";
-        }
-        if (icdCode.startsWith("S72")) {
-            return "股骨颈骨折";
-        }
-        return "社区获得性肺炎";
     }
 
     /**
@@ -725,8 +721,8 @@ public final class InpatientDayScenarios {
         dis.put("dischargeWay", 1);
         dis.put("deathFlag", 0);
         dis.put("dischargeDiagnosis", diagnosisName + "（好转）");
-        dis.put("dischargeSummary", "住院 " + stayDays + " 天，予抗感染、对症支持治疗，体温恢复正常，"
-                + "咳嗽缓解，复查炎症指标回落，符合出院标准，嘱门诊随访。");
+        dis.put("dischargeSummary", "住院 " + stayDays + " 天，予专科治疗及对症支持，症状好转，复查指标改善，"
+                + "符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
         Map<String, Object> dstep = step("办理出院（走 HIS 门闩校验）", "POST /patient/inpatient/discharge", d);
         dstep.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
@@ -1050,7 +1046,8 @@ public final class InpatientDayScenarios {
 
     private boolean settleAndDischarge(RoleSession cashier, RoleSession registrar, RoleSession doctor,
                                        PersonaCard persona, long admissionId, long wardId, long bedId,
-                                       LocalDateTime now, List<Map<String, Object>> steps) {
+                                       String diagnosisName, LocalDateTime now,
+                                       List<Map<String, Object>> steps) {
         ObjectNode settle = http.mapper().createObjectNode();
         settle.put("admissionId", admissionId);
         // 参保患者按医保方式出账，自费患者按自费；医保核验不过时后端会自行降级自费，不拦单。
@@ -1076,8 +1073,8 @@ public final class InpatientDayScenarios {
         dis.put("dischargeDoctorId", doctor.employeeId());
         dis.put("dischargeWay", 1);
         dis.put("deathFlag", 0);
-        dis.put("dischargeDiagnosis", "社区获得性肺炎（好转）");
-        dis.put("dischargeSummary", "住院期间抗感染、补液治疗，体温恢复正常，复查血常规好转，准予出院。");
+        dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
+        dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
         Map<String, Object> dst = step("办理出院（释放床位）", "POST /patient/inpatient/discharge", d);
         dst.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));

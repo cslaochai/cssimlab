@@ -291,14 +291,15 @@ public class BizSimProperties {
         /** chaipay 平台根地址（不带 /api）。 */
         private String baseUrl = "http://localhost:8099";
         /** 每批间隔秒数。 */
-        private int tickSeconds = 12;
-        /** 每批下单笔数。 */
-        private int batchSize = 3;
+        private int tickSeconds = 5;
+        /** 每批下单笔数：2 笔一批，国内与跨境各一笔。 */
+        private int batchSize = 2;
         /**
          * 每批里国内本币收单的占比（0~1）：境内商户收境内买家的钱，
          * 走 CN 通道落 CN 商户，国内流向图才有全国各地的出发城市。
+         * 0.5 配合 2 笔一批，就是国内、跨境各 5 秒一笔。
          */
-        private double domesticRatio = 0.6;
+        private double domesticRatio = 0.5;
         /**
          * 收单账号：代客下单要 chaipay:operate，归运营专员(10002)。
          * 平台管理员 10001 只读，拿它建单一律 403。
@@ -315,6 +316,11 @@ public class BizSimProperties {
          */
         private String ledgerUsername = "jixiaodong";
         private String ledgerPassword = "admin123";
+        /**
+         * 清算跑批间隔（秒）。平台每跑一次就多出「渠道 × 币种」几条批次，
+         * 太密的话结算页一屏全是新批，看不出节奏；默认 30 分钟一批。
+         */
+        private int settleSeconds = 1800;
 
         public boolean isEnabled() {
             return enabled;
@@ -411,6 +417,14 @@ public class BizSimProperties {
         public void setLedgerPassword(String ledgerPassword) {
             this.ledgerPassword = ledgerPassword;
         }
+
+        public int getSettleSeconds() {
+            return settleSeconds;
+        }
+
+        public void setSettleSeconds(int settleSeconds) {
+            this.settleSeconds = settleSeconds;
+        }
     }
     public static class Account {
         /** 岗位别名：cashier / triage / doctor / pharmacist / lab / inspection / admin。 */
@@ -496,6 +510,12 @@ public class BizSimProperties {
         private String diagnosisFee = "10.00";
         /** 可用号源少于这个数才补排班，避免每次启动都写库。 */
         private int lowWaterSource = 10;
+        /** 排班窗口：从今天起往后铺几天（含今天）。真实门诊提前一周放号，挂号页才有未来号可选。 */
+        private int scheduleDaysAhead = 7;
+        /** 每个科室每天出诊医生数下限（按花名册轮转，不把全科医生一天排满）。 */
+        private int scheduleDoctorsPerDeptMin = 2;
+        /** 每个科室每天出诊医生数上限。 */
+        private int scheduleDoctorsPerDeptMax = 4;
         /** 处方用药：必须是药房有库存的普通药品（避开抗菌药，那个要处方权）。 */
         private Long drugId = -1L;
         /** 药名全称：药房库存查询只按药名过滤，没有按 drugId 查的口子，名字空着会查到别的药的批次。 */
@@ -682,6 +702,30 @@ public class BizSimProperties {
 
         public void setLowWaterSource(int lowWaterSource) {
             this.lowWaterSource = lowWaterSource;
+        }
+
+        public int getScheduleDaysAhead() {
+            return scheduleDaysAhead;
+        }
+
+        public void setScheduleDaysAhead(int scheduleDaysAhead) {
+            this.scheduleDaysAhead = scheduleDaysAhead;
+        }
+
+        public int getScheduleDoctorsPerDeptMin() {
+            return scheduleDoctorsPerDeptMin;
+        }
+
+        public void setScheduleDoctorsPerDeptMin(int scheduleDoctorsPerDeptMin) {
+            this.scheduleDoctorsPerDeptMin = scheduleDoctorsPerDeptMin;
+        }
+
+        public int getScheduleDoctorsPerDeptMax() {
+            return scheduleDoctorsPerDeptMax;
+        }
+
+        public void setScheduleDoctorsPerDeptMax(int scheduleDoctorsPerDeptMax) {
+            this.scheduleDoctorsPerDeptMax = scheduleDoctorsPerDeptMax;
         }
 
         public int getPaceMinSeconds() {

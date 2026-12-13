@@ -819,6 +819,9 @@ public final class SettlementScenarios {
         }
         long deptId = ward.path("deptId").asLong();
         long bedId = bed.path("bedId").asLong();
+        // 主要诊断跟收治科室走，不能所有病区都造肺炎
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
+                ward.path("wardName").asText(""));
         String fail = "";
         // 在院名单偶尔取不到（列表字段口径不一致），那就靠 HIS 的二次校验兜底：撞上了换下一位
         for (Object[] c : candidates) {
@@ -831,8 +834,9 @@ public final class SettlementScenarios {
             body.put("admitDoctorId", doctor.employeeId());
             body.put("admitTime", LocalDateTime.now().minusMinutes(2).format(TS));
             body.put("admitWay", 1);
-            body.put("admitDiagnosisName", "社区获得性肺炎");
-            body.put("diagnosis", "社区获得性肺炎");
+            body.put("admitDiagnosisName", diag.name());
+            body.put("admitDiagnosisCode", diag.icd());
+            body.put("diagnosis", diag.name());
             CallResult admitted = http.post("/patient/inpatient/admit", actorToken, body.toString());
             if (admitted.bizCode() != 200) {
                 usedPatients.add(patientId);
@@ -847,6 +851,7 @@ public final class SettlementScenarios {
             p.wardId = wardId;
             p.bedId = bedId;
             p.deptId = deptId;
+            p.diagnosisName = diag.name();
             p.doctorId = doctor.employeeId();
             p.doctorToken = actorToken;
             usedPatients.add(patientId);
@@ -1057,7 +1062,7 @@ public final class SettlementScenarios {
         dis.put("dischargeTime", LocalDateTime.now().format(TS));
         dis.put("dischargeDoctorId", doctor.employeeId());
         dis.put("dischargeWay", 1);
-        dis.put("dischargeDiagnosis", "社区获得性肺炎（好转）");
+        dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(p.diagnosisName));
         dis.put("dischargeSummary", "仿真：抗感染治疗后体温正常，准予出院。");
         CallResult d = http.post("/patient/inpatient/discharge", p.doctorToken, dis.toString());
         if (d.bizCode() != 200) {
@@ -1118,6 +1123,7 @@ public final class SettlementScenarios {
         long admissionId;
         long wardId;
         long bedId;
+        String diagnosisName = "";
         long deptId;
         long doctorId;
         String doctorToken = "";

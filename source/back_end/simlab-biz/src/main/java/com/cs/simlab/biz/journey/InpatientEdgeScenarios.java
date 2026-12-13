@@ -277,6 +277,8 @@ public final class InpatientEdgeScenarios {
         String wardName = "";
         String bedNo = "";
         long deptId;
+        String diagnosisName = "";
+        String diagnosisCode = "";
         LocalDateTime admitTime = LocalDateTime.now();
         boolean disposed;
     }
@@ -339,6 +341,9 @@ public final class InpatientEdgeScenarios {
     private Placement placeInWard(RoleSession doctor, JsonNode ward, long preferBedId) {
         long wardId = ward.path("wardId").asLong();
         long deptId = ward.path("deptId").asLong();
+        // 主要诊断按病区所属科室取，别把神内的住院单写成肺炎
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
+                ward.path("wardName").asText(""));
         JsonNode freeBed = null;
         if (preferBedId > 0) {
             CallResult one = http.get("/patient/inpatient/bed/list?wardId=" + wardId, doctor.token());
@@ -380,6 +385,8 @@ public final class InpatientEdgeScenarios {
             candidate.wardId = wardId;
             candidate.bedId = freeBed.path("bedId").asLong();
             candidate.deptId = deptId;
+            candidate.diagnosisName = diag.name();
+            candidate.diagnosisCode = diag.icd();
             candidate.admitTime = LocalDateTime.now().minusDays(3).withHour(6).withMinute(0).withSecond(0).withNano(0);
             admitted = admit(doctor, patientId, candidate);
             if (admitted.bizCode() == 200) {
@@ -400,6 +407,8 @@ public final class InpatientEdgeScenarios {
         p.wardId = wardId;
         p.bedId = freeBed.path("bedId").asLong();
         p.deptId = deptId;
+        p.diagnosisName = diag.name();
+        p.diagnosisCode = diag.icd();
         p.wardName = ward.path("wardName").asText("");
         p.bedNo = freeBed.path("bedNo").asText("");
         p.admitTime = LocalDateTime.now().minusMinutes(1);
@@ -475,9 +484,9 @@ public final class InpatientEdgeScenarios {
         body.put("admitDoctorId", doctor.employeeId());
         body.put("admitTime", p.admitTime.format(TS));
         body.put("admitWay", 1);
-        body.put("admitDiagnosisName", "社区获得性肺炎");
-        body.put("admitDiagnosisCode", "J18.900");
-        body.put("diagnosis", "社区获得性肺炎");
+        body.put("admitDiagnosisName", p.diagnosisName);
+        body.put("admitDiagnosisCode", p.diagnosisCode);
+        body.put("diagnosis", p.diagnosisName);
         return http.post("/patient/inpatient/admit", doctor.token(), body.toString());
     }
 
@@ -509,7 +518,7 @@ public final class InpatientEdgeScenarios {
         body.put("dischargeDoctorId", doc().employeeId());
         body.put("dischargeWay", 1);
         body.put("deathFlag", 0);
-        body.put("dischargeDiagnosis", "社区获得性肺炎好转");
+        body.put("dischargeDiagnosis", WardDiagnosis.dischargeName(p.diagnosisName));
         return body;
     }
 

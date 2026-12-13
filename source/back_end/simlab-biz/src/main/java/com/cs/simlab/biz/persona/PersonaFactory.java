@@ -97,7 +97,9 @@ public final class PersonaFactory {
             "远", "长", "青", "红", "兵", "勇", "刚", "毅", "忠", "孝",
             "仁", "义", "礼", "智", "信", "宽", "厚", "勤", "和", "温",
             "良", "恭", "谦", "满", "堂", "全", "胜", "利", "建", "寿",
-            "光", "明", "新", "中", "水", "生", "森"};
+            "光", "明", "新", "中", "水", "生", "森",
+            "岳", "岩", "洲", "望", "舒", "朗", "澄", "沐", "彦", "承",
+            "启", "元", "衡", "砚", "舟", "野", "阔", "铮", "铎", "钧"};
     private static final String[] OLD_M_SINGLE = {
             "福", "贵", "荣", "才", "发", "生", "山", "林", "江", "河",
             "海", "成", "明", "德", "玉", "金", "石", "全", "军", "平",
@@ -114,7 +116,9 @@ public final class PersonaFactory {
             "琴", "芝", "莲", "菊", "荣", "娟", "秀", "芬", "玉", "玲",
             "妹", "娇", "萍", "慧", "敏", "静", "华", "琼", "桂", "凤",
             "淑", "月", "春", "秋", "雪", "美", "红", "桃", "柳", "荷",
-            "蓉", "媛", "瑞", "珠", "环", "娴", "翠", "彩", "银", "爱"};
+            "蓉", "媛", "瑞", "珠", "环", "娴", "翠", "彩", "银", "爱",
+            "蒲", "苓", "韵", "澜", "澄", "菡", "婕", "婉", "湄", "荔",
+            "薏", "蕖", "禾", "穗", "砚", "瑗", "珺", "瑾", "璐", "蔓"};
     private static final String[] OLD_F_SINGLE = {
             "英", "兰", "芳", "珍", "花", "云", "香", "娥", "梅", "霞",
             "琴", "芝", "莲", "菊", "娟", "芬", "玉", "玲", "妹", "秀",
@@ -137,6 +141,7 @@ public final class PersonaFactory {
             "凯", "旭", "宁", "建", "志", "鑫", "俊", "帅", "楠", "帆",
             "毅", "坤", "哲", "睿", "铭", "跃", "彬", "川", "洲", "昊",
             "晨", "泽", "瑞", "祺", "煜", "宸", "骁", "硕", "霖", "琛",
+            "铎", "砚", "洲", "衡", "舒", "朗", "澄", "沐", "彦", "野",
             "锋", "钧", "翔", "捷", "诚"};
     private static final String[] MID_M_SINGLE = {
             "伟", "强", "军", "磊", "涛", "杰", "明", "勇", "刚", "辉",
@@ -157,7 +162,9 @@ public final class PersonaFactory {
             "莹", "婷", "怡", "芬", "云", "艳", "秀", "蕾", "薇", "瑶",
             "珊", "璐", "萌", "妍", "媛", "佳", "思", "蓉", "兰", "玉",
             "秋", "春", "月", "萱", "涵", "琪", "悦", "欣", "桐", "曦",
-            "可", "馨", "甜", "娇", "妮", "婉"};
+            "可", "馨", "甜", "娇", "妮", "婉",
+            "澜", "澄", "菡", "婕", "湄", "荔", "薏", "蕖", "禾", "穗",
+            "砚", "瑗", "珺", "瑾", "璐", "蔓", "韵", "蒲", "苓", "岚"};
     private static final String[] MID_F_SINGLE = {
             "芳", "娜", "敏", "静", "丽", "燕", "娟", "霞", "莉", "红",
             "玲", "丹", "萍", "华", "慧", "倩", "洁", "梅", "雪", "琳",
@@ -171,13 +178,15 @@ public final class PersonaFactory {
             "天", "明", "晨", "泽", "睿", "书", "承", "亦", "昱", "启",
             "星", "铭", "锦", "景", "云", "凡", "楚", "予", "言", "之",
             "以", "立", "安", "恒", "澈", "洵", "晏", "熙", "珩", "珏",
-            "琰", "勋", "哲", "朗", "翊", "旭"};
+            "琰", "勋", "哲", "朗", "翊", "旭",
+            "湛", "衍", "朔", "砚", "洲", "衡", "彦", "昀", "岐", "斯"};
     private static final String[] NEW_M_SUFFIX = {
             "轩", "辰", "宇", "泽", "晨", "阳", "然", "航", "凯", "瑞",
             "铭", "鑫", "睿", "豪", "杰", "涛", "博", "文", "昊", "霖",
             "楠", "祺", "煜", "硕", "琛", "骁", "宸", "鸣", "川", "舟",
             "言", "安", "宁", "远", "卓", "珩", "珏", "琰", "佑", "熙",
-            "澈", "洵", "晏", "帆", "磊", "坤", "毅", "哲", "峥", "牧"};
+            "澈", "洵", "晏", "帆", "磊", "坤", "毅", "哲", "峥", "牧",
+            "铎", "砚", "野", "洲", "衡", "朗", "澄", "沐", "彦", "昀"};
     private static final String[] NEW_M_SINGLE = {
             "浩", "宇", "轩", "睿", "泽", "晨", "阳", "帆", "昊", "然",
             "辰", "航", "凯", "瑞", "铭", "鑫", "毅", "坤", "哲", "楠",
@@ -188,13 +197,15 @@ public final class PersonaFactory {
             "梓", "欣", "语", "雨", "诗", "若", "可", "沐", "思", "依",
             "雅", "梦", "紫", "芷", "一", "安", "书", "艺", "恬", "悦",
             "心", "嘉", "念", "星", "千", "妍", "汐", "婉", "晴", "沅",
-            "知", "予", "初", "楚", "之", "亦", "文", "清"};
+            "知", "予", "初", "楚", "之", "亦", "文", "清",
+            "禾", "澜", "湄", "菀", "韵", "苓", "岚", "蒲", "荔", "薏"};
     private static final String[] NEW_F_SUFFIX = {
             "涵", "萱", "怡", "琪", "琳", "悦", "婷", "瑶", "诺", "馨",
             "妍", "桐", "曦", "菲", "彤", "玥", "颖", "洁", "露", "柔",
             "昕", "潼", "淼", "溪", "可", "宁", "安", "然", "语", "心",
             "笙", "禾", "汐", "晴", "萦", "菡", "婧", "婵", "妤", "恬",
-            "朦", "菀", "乔", "澜", "澄"};
+            "朦", "菀", "乔", "澜", "澄",
+            "蕖", "穗", "砚", "瑗", "珺", "瑾", "蔓", "沅", "昀", "知"};
     private static final String[] NEW_F_SINGLE = {
             "婷", "悦", "欣", "怡", "萱", "涵", "琪", "琳", "娜", "倩",
             "蕾", "薇", "瑶", "珊", "璐", "萌", "妍", "媛", "佳", "思",
@@ -264,14 +275,14 @@ public final class PersonaFactory {
     public static final String SIM_PATIENT_REMARK = "SIM 仿真造数";
 
     /**
-     * 进程内最近用过的姓名（LRU 8000）。门诊大屏上并排两个「张伟」，演示时会被当成造数 bug，
+     * 进程内最近用过的姓名（LRU 3 万）。门诊大屏上并排两个「张伟」，演示时会被当成造数 bug，
      * 所以最近这一段窗口内尽量不重名；跨进程、重启后仍可能撞名——真正的唯一性是身份证号。
      */
     private static final Map<String, Boolean> RECENT_NAMES = Collections.synchronizedMap(
             new LinkedHashMap<>(1024, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                    return size() > 8000;
+                    return size() > 30000;
                 }
             });
 
@@ -365,14 +376,27 @@ public final class PersonaFactory {
     }
 
     private static String name(Random r, int gender, int birthYear) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 24; i++) {
             String candidate = composeName(r, gender, birthYear);
             if (RECENT_NAMES.putIfAbsent(candidate, Boolean.TRUE) == null) {
                 return candidate;
             }
         }
-        // 重抽六次还撞名就认了：名字撞车不影响建档，身份证号才是主键
-        return composeName(r, gender, birthYear);
+        // 抽 24 次还撞名：改用三字名（姓名组合空间比单字名大两个数量级），
+        // 演示时宁可名字长一点，也别让大屏上出现第二个同名患者
+        return composeTriple(r, gender, birthYear);
+    }
+
+    /** 强制三字名：跳过单字名分支，用「姓 + 双字名」拼，撞字时重抽第二字。 */
+    private static String composeTriple(Random r, int gender, int birthYear) {
+        String surname = SURNAMES[pick(r, SURNAME_WEIGHTS)];
+        NamePool pool = NamePool.of(birthYear, gender);
+        String first = pool.prefix()[r.nextInt(pool.prefix().length)];
+        String last = pool.suffix()[r.nextInt(pool.suffix().length)];
+        for (int i = 0; i < 3 && first.equals(last); i++) {
+            last = pool.suffix()[r.nextInt(pool.suffix().length)];
+        }
+        return surname + first + last;
     }
 
     private static String composeName(Random r, int gender, int birthYear) {
@@ -397,17 +421,17 @@ public final class PersonaFactory {
             boolean male = gender == 1;
             if (birthYear < 1975) {
                 return male
-                        ? new NamePool(OLD_M_SINGLE, OLD_M_PREFIX, OLD_M_SUFFIX, 40)
-                        : new NamePool(OLD_F_SINGLE, OLD_F_PREFIX, OLD_F_SUFFIX, 40);
+                        ? new NamePool(OLD_M_SINGLE, OLD_M_PREFIX, OLD_M_SUFFIX, 26)
+                        : new NamePool(OLD_F_SINGLE, OLD_F_PREFIX, OLD_F_SUFFIX, 26);
             }
             if (birthYear < 1995) {
                 return male
-                        ? new NamePool(MID_M_SINGLE, MID_M_PREFIX, MID_M_SUFFIX, 28)
-                        : new NamePool(MID_F_SINGLE, MID_F_PREFIX, MID_F_SUFFIX, 28);
+                        ? new NamePool(MID_M_SINGLE, MID_M_PREFIX, MID_M_SUFFIX, 16)
+                        : new NamePool(MID_F_SINGLE, MID_F_PREFIX, MID_F_SUFFIX, 16);
             }
             return male
-                    ? new NamePool(NEW_M_SINGLE, NEW_M_PREFIX, NEW_M_SUFFIX, 15)
-                    : new NamePool(NEW_F_SINGLE, NEW_F_PREFIX, NEW_F_SUFFIX, 15);
+                    ? new NamePool(NEW_M_SINGLE, NEW_M_PREFIX, NEW_M_SUFFIX, 6)
+                    : new NamePool(NEW_F_SINGLE, NEW_F_PREFIX, NEW_F_SUFFIX, 6);
         }
     }
 

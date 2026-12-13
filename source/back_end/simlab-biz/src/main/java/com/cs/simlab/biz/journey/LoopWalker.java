@@ -269,6 +269,9 @@ public final class LoopWalker {
         }
         long wardId = ward.path("wardId").asLong();
         long deptId = ward.path("deptId").asLong();
+        // 诊断跟病区科室走，不能把心血管内科的病区写成社区获得性肺炎
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
+                ward.path("wardName").asText(""));
         CallResult beds = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=1", doctor.token());
         if (beds.bizCode() != 200 || !beds.data().iterator().hasNext()) {
             return "病区 " + wardId + " 取不到空闲床位";
@@ -284,8 +287,9 @@ public final class LoopWalker {
         admit.put("admitDoctorId", doctor.employeeId());
         admit.put("admitTime", LocalDateTime.now().format(TS));
         admit.put("admitWay", 1);
-        admit.put("admitDiagnosisName", "社区获得性肺炎");
-        admit.put("diagnosis", "社区获得性肺炎");
+        admit.put("admitDiagnosisName", diag.name());
+        admit.put("admitDiagnosisCode", diag.icd());
+        admit.put("diagnosis", diag.name());
         CallResult r = http.post("/patient/inpatient/admit", doctor.token(), admit.toString());
         if (r.bizCode() != 200) {
             return "入院失败：" + r.message();

@@ -135,6 +135,8 @@ public class PayFlowTrafficService {
     private volatile int ledgerMerchants;
     private volatile int ledgerChannels;
     private final ReentrantLock lock = new ReentrantLock();
+    /** 国内配额没用完的小数部分，带到下一批继续算（误差扩散），保证长期占比准确。 */
+    private double domesticCarry;
     // 重启后从时间派生一个起点，避免又和当天已经用掉的流水号撞上
     private final AtomicLong seq = new AtomicLong(System.currentTimeMillis() % 90000 + 10000);
     private final AtomicLong sent = new AtomicLong();
@@ -227,7 +229,14 @@ public class PayFlowTrafficService {
             // 国内池为空（台账没开 CN 通道或没有境内商户）就整批走跨境，不至于空转。
             List<Recipe> domestic = domesticPool();
             double ratio = Math.min(1.0, Math.max(0.0, props.getPayFlow().getDomesticRatio()));
-            int quota = domestic.isEmpty() ? 0 : (int) Math.round(batch * ratio);
+            // 配额按「误差扩散」算，不按四舍五入：batch=1 时 round(0.65) 会固定成 1 笔，
+            // 跨境单直接归零；把余数带到下一批，长期占比才真的等于 domestic-ratio
+            int quota = 0;
+            if (!domestic.isEmpty()) {
+                domesticCarry += batch * ratio;
+                quota = (int) domesticCarry;
+                domesticCarry -= quota;
+            }
             int ok = 0;
             int wait = 0;
             int bad = 0;

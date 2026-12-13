@@ -29,6 +29,8 @@ public final class MasterDataService {
     private final ScheduleSeeder seeder;
 
     private volatile List<SlotInfo> slots = new ArrayList<>();
+    /** 排班窗口（今日起 N 天）是否已铺过：装配后只铺一次，补号轮次不再重复查排班。 */
+    private volatile boolean windowSeeded;
     private volatile Drug drug;
     private volatile Item labItem;
     private volatile Item inspectionItem;
@@ -72,6 +74,14 @@ public final class MasterDataService {
         }
         LocalDate today = LocalDate.now();
         BizSimProperties.Journey cfg = props.getJourney();
+        // 每次装配只铺一次排班窗口：当天起 N 天、每科 2~4 名医生分班。
+        // 不能每轮补号都铺——那会把「查已有排班」放大成几百次请求，HIS 侧也全是无谓写。
+        if (!windowSeeded) {
+            windowSeeded = true;
+            seeder.loadRooms(visible);
+            seeder.ensureWindowSchedule(scheduler, outpatient, visible, today,
+                    Math.max(1, cfg.getScheduleDaysAhead()));
+        }
         List<ScheduleSeeder.Plan> plans = seeder.plans();
         java.util.LinkedHashMap<Long, String> deptNames = new java.util.LinkedHashMap<>();
         for (ScheduleSeeder.Plan p : plans) {

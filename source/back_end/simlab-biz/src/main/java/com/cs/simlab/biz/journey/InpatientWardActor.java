@@ -88,6 +88,9 @@ public final class InpatientWardActor {
         public String bedNo = "";
         public long deptId;
         public String deptName = "";
+        /** 本次住院的主要诊断（按收治科室取），出院诊断与病案首页都以它为准。 */
+        public String diagnosisName = "";
+        public String diagnosisCode = "";
         public long doctorId;
         public String doctorName = "";
         /** 入院时参保结果快照：只用于仿真选结算方式，险种正本以 HIS 住院账户为准，不在这里记业务事实。 */
@@ -228,6 +231,10 @@ public final class InpatientWardActor {
         ctx.bedNo = bed.path("bedNo").asText("");
         ctx.deptId = ward.path("deptId").asLong();
         ctx.deptName = ward.path("deptName").asText("");
+        // 主要诊断跟收治科室走：神内收脑梗、骨科收骨折，不能所有病区都写肺炎
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ctx.deptName, ctx.wardName);
+        ctx.diagnosisName = diag.name();
+        ctx.diagnosisCode = diag.icd();
         ctx.doctorId = doctor.employeeId();
         ctx.doctorName = doctor.realName();
         ctx.insured = insType != null;
@@ -245,8 +252,9 @@ public final class InpatientWardActor {
         body.put("admitDoctorId", ctx.doctorId);
         body.put("admitTime", admitAt.format(TS));
         body.put("admitWay", 1);
-        body.put("admitDiagnosisName", "社区获得性肺炎");
-        body.put("diagnosis", "社区获得性肺炎");
+        body.put("admitDiagnosisName", ctx.diagnosisName);
+        body.put("admitDiagnosisCode", ctx.diagnosisCode);
+        body.put("diagnosis", ctx.diagnosisName);
         CallResult r = http.post("/patient/inpatient/admit", nurse.token(), body.toString());
         if (r.bizCode() != 200) {
             return new AdmitOutcome(null, "入院办理失败：" + r.message());
@@ -517,8 +525,11 @@ public final class InpatientWardActor {
         dis.put("dischargeDoctorId", doctor.employeeId());
         dis.put("dischargeWay", 1);
         dis.put("deathFlag", 0);
-        dis.put("dischargeDiagnosis", "社区获得性肺炎（好转）");
-        dis.put("dischargeSummary", "住院期间抗感染、补液治疗，体温恢复正常，复查血常规好转，准予出院。");
+        // 老上下文可能没有诊断（上线前已入院的），按当前病区科室补一条，避免出院写成「待查」
+        String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
+                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName).name() : ctx.diagnosisName;
+        dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
+        dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
         if (d.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);

@@ -1,0 +1,11 @@
+{
+  "coding": 0,
+  "audit": 0,
+  "chronic": 0,
+  "chronicCancel": 0,
+  "chronicReject": 0,
+  "deduct": 15,
+  "deductAppeal": 6,
+  "deductPaid": 3,
+  "errors": []
+}

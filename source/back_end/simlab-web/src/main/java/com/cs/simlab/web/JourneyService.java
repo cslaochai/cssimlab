@@ -7,6 +7,7 @@ import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.NurseRosterService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
+import com.cs.simlab.biz.journey.ProcurementSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
 import com.cs.simlab.biz.journey.DutyRosterService;
 import com.cs.simlab.biz.journey.AllergyWriter;
@@ -81,6 +82,8 @@ public class JourneyService {
     private volatile List<LoopSpec> loops;
     /** 药房库存水位巡检器；首次巡检时按当时的岗位池建一次。 */
     private volatile PharmacyStockSweeper stockSweeper;
+    /** 采购需求巡检器；首次巡检时按当时的岗位池建一次。 */
+    private volatile ProcurementSweeper procurementSweeper;
     /** 超时催办办理器；首次巡检时按当时的岗位池建一次。 */
     private volatile DraftOverdueSweeper draftSweeper;
     /** 最近一轮催办办理汇总，看板只读展示。 */
@@ -1189,6 +1192,108 @@ public class JourneyService {
         } catch (Exception e) {
             log.warn("[simlab-persist] 库存巡检留痕失败: {}", e.getMessage());
         }
+    }
+
+    /**
+     * 采购需求巡检：按在库水位、近期消耗、批次效期与设备状态决定「要不要买、买多少」。
+     *
+     * <p>和库存水位巡检的分工：那条管「药房→药库」的院内调拨，这条管「药库→供应商」的进货，
+     * 一条单只有在品种真撑不到覆盖天数（或在途量不足、远期批次断档）时才会开出来。
+     * 到货入库隔天做，采购单上留下的入库单号是 HIS 自己的凭证。
+     */
+    public Map<String, Object> sweepProcurement() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        ProcurementSweeper sweeper = this.procurementSweeper;
+        if (sweeper == null) {
+            sweeper = new ProcurementSweeper(props, http, current);
+            this.procurementSweeper = sweeper;
+        }
+        try {
+            ProcurementSweeper.Report report = sweeper.sweep();
+            recordProcurement(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("drugScanned", report.drugScanned());
+            m.put("consumableScanned", report.consumableScanned());
+            m.put("equipmentScanned", report.equipmentScanned());
+            m.put("received", report.inTransitReceived());
+            m.put("placed", report.placed());
+            m.put("failed", report.failed());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            return m;
+        } catch (Exception e) {
+            log.warn("采购需求巡检失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
+     * 采购巡检结果写留痕：一条动作一个环节，观察台按 PROCUREMENT 实例回看「为什么买」。
+     *
+     * <p>「扫过但没到采购线」也要落一条实例——这一天的巡检记录本身就是节拍器的判重依据，
+     * 只在有动作时才写，会让静默日重启后反复补跑。三个分支一台设备/一个品种都没扫到，
+     * 基本是 HIS 不可用，这种情况不落痕，留给下一轮重试。
+     */
+    private void recordProcurement(ProcurementSweeper.Report report) {
+        if (persist == null) {
+            return;
+        }
+        int scanned = report.drugScanned() + report.consumableScanned() + report.equipmentScanned();
+        if (scanned <= 0) {
+            log.warn("采购巡检三个分支都没扫到数据，疑似 HIS 不可用，本轮不落留痕，下一轮重试");
+            return;
+        }
+        try {
+            int failed = (int) report.failed();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "PROCUREMENT", "采购需求巡检", null, null, null, null, null, null,
+                    "采购巡检", null, "PROCUREMENT:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (ProcurementSweeper.Action a : report.actions()) {
+                steps.add(new SimPersistService.StepRecord(
+                        a.kind() + "·" + a.subject(), procurementRole(a.kind()),
+                        procurementPath(a.kind()), null, null, a.ok(), null, a.detail()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "采购巡检", failed == 0 ? null : failed + " 条动作未完成", null,
+                    "药品 " + report.drugScanned() + " 个品种、耗材 " + report.consumableScanned()
+                            + " 个品种、设备 " + report.equipmentScanned() + " 台；下单/建批 "
+                            + report.placed() + " 条，到货入库 " + report.inTransitReceived() + " 张"
+                            + (report.placed() == 0 && report.inTransitReceived() == 0
+                            ? "，未到采购线" : ""));
+            persist.bumpDaily("PROCUREMENT", "total", 1, null);
+            persist.bumpDaily("PROCUREMENT", "placed", report.placed(), null);
+            persist.bumpDaily("PROCUREMENT", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 采购巡检留痕失败: {}", e.getMessage());
+        }
+    }
+
+    private static String procurementRole(String kind) {
+        return switch (kind) {
+            case "DRUG", "RECEIVE" -> "warehouse";
+            case "CONSUMABLE" -> "supplies";
+            case "EQUIPMENT" -> "asset";
+            default -> "admin";
+        };
+    }
+
+    private static String procurementPath(String kind) {
+        return switch (kind) {
+            case "DRUG" -> "/purchase/upsert";
+            case "RECEIVE" -> "/drugInbound/stockIn";
+            case "CONSUMABLE" -> "/supplies/stockUpsert";
+            case "EQUIPMENT" -> "/equipment/equipment/listPage";
+            default -> "/purchase/upsert";
+        };
     }
 
     /**

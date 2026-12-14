@@ -287,21 +287,19 @@ public final class JourneyRunner {
         dwell("consult");
 
         // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
-        MasterDataService.Drug drug = master.drug(pool.one("admin"));
-        // 开方会校验药房库存，库存见底时药房先补一批（现实里是药库调拨到药房，这里直接落药房入库）
-        String stockErr = ensureDrugStock(pharmacist, drug);
-        if (stockErr != null) {
-            return fail(s, "备药", stockErr);
-        }
+        // 处方按真实目录随机开：张数 0~2 张、每张 1~3 味、西药/中成药按科室倾斜。
+        // 以前全院共用一味维生素C片，HIS 里看着就像"所有人都没开处方"。
+        RoleSession admin = pool.one("admin");
+        List<PrescriptionPlan> plans = planPrescriptions(admin, pharmacist, slot.deptName());
         // 产科、产前诊断不做常规胸片：放射线对胎儿，检查段整段跳过（不是失败）
         boolean doInspection = withInspection && profile.inspectionAllowed();
-        ObjectNode rec = recordBody(s, slot, drug, withLab, doInspection, profile, visit);
+        ObjectNode rec = recordBody(s, slot, plans, withLab, doInspection, profile, visit);
         CallResult submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
         if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
             // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
             // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
             // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
-            String forced = forceRestock(pharmacist, drug);
+            String forced = forceRestockAll(pharmacist, plans);
             if (forced == null) {
                 submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
             } else {
@@ -328,28 +326,32 @@ public final class JourneyRunner {
 
         // ⑨ 药房：药师审方 → 整单发药（处方查询用医生岗位，收费/药房岗位没有该患者的数据范围）
         boolean signed = false;
-        if (pharmacist != null && drug != null) {
-            s.prescriptionId = findPrescription(doctor, s);
-            if (s.prescriptionId <= 0) {
+        if (pharmacist != null && !plans.isEmpty()) {
+            List<Long> rxIds = findPrescriptions(doctor, s);
+            if (rxIds.isEmpty()) {
                 return fail(s, "发药", "缴费后查不到处方");
             }
-            ObjectNode audit = http.mapper().createObjectNode();
-            audit.put("prescriptionId", s.prescriptionId);
-            audit.put("auditResult", 1);
-            audit.put("auditOpinion", "用法用量适宜");
-            audit.put("pin", props.getJourney().getSignPin());
-            CallResult audited = call("审方", "/prescription/audit", doctor, audit);
-            if (!ok(audited)) {
-                // 审方要带医生电子签名：签名证书没过 CA 签发（cert_status=0）时必然失败，
-                // 而发药明细正是审方通过时才生成的；同理检验/检查的费用也只在有签结诊时才记。
-                // 本机签名证书不可用时跳过这两段，不把整条动线判死。
-                log.warn("审方未通过（签名证书未签发），跳过发药：{}", audited.message());
-                steps.add(new StepTrace("发药", false, 0, "跳过：签名证书未签发", 0));
-                s.stage = "发药跳过";
-            } else {
+            // 本次可能开了两张处方（西药 + 中成药），逐张审方、逐张发药
+            for (Long rxId : rxIds) {
+                s.prescriptionId = rxId;
+                ObjectNode audit = http.mapper().createObjectNode();
+                audit.put("prescriptionId", rxId);
+                audit.put("auditResult", 1);
+                audit.put("auditOpinion", "用法用量适宜");
+                audit.put("pin", props.getJourney().getSignPin());
+                CallResult audited = call("审方", "/prescription/audit", doctor, audit);
+                if (!ok(audited)) {
+                    // 审方要带医生电子签名：签名证书没过 CA 签发（cert_status=0）时必然失败，
+                    // 而发药明细正是审方通过时才生成的；同理检验/检查的费用也只在有签结诊时才记。
+                    // 本机签名证书不可用时跳过这两段，不把整条动线判死。
+                    log.warn("审方未通过（签名证书未签发），跳过发药：{}", audited.message());
+                    steps.add(new StepTrace("发药", false, 0, "跳过：签名证书未签发", 0));
+                    s.stage = "发药跳过";
+                    break;
+                }
                 signed = true;
                 ObjectNode d = http.mapper().createObjectNode();
-                d.put("prescriptionId", s.prescriptionId);
+                d.put("prescriptionId", rxId);
                 CallResult disp = call("发药", "/charge/dispensing/dispenseByPrescription", pharmacist, d);
                 if (!ok(disp)) {
                     return fail(s, "发药", disp.message());
@@ -423,7 +425,7 @@ public final class JourneyRunner {
      * 于是小儿内科三岁患儿的病历上写着「否认高血压、糖尿病史」，查体身高一米六八——
      * 数据能跑通，但演示时被临床的人看一眼就问「这谁编的」。
      */
-    private ObjectNode recordBody(VisitSession s, SlotInfo slot, MasterDataService.Drug drug,
+    private ObjectNode recordBody(VisitSession s, SlotInfo slot, List<PrescriptionPlan> plans,
                                   boolean withLab, boolean withInspection,
                                   DeptProfile profile, DeptProfile.Visit visit) {
         ObjectNode b = http.mapper().createObjectNode();
@@ -458,22 +460,26 @@ public final class JourneyRunner {
         b.put("operationType", 2);
         b.put("pin", props.getJourney().getSignPin());
 
-        if (drug != null) {
+        if (!plans.isEmpty()) {
             ArrayNode rxs = b.putArray("prescriptions");
-            ObjectNode rx = rxs.addObject();
-            rx.put("prescriptionType", 1);
-            ArrayNode details = rx.putArray("details");
-            ObjectNode dt = details.addObject();
-            dt.put("drugId", drug.id());
-            dt.put("drugName", drug.name());
-            dt.put("specification", drug.specification());
-            dt.put("unit", drug.unit());
-            dt.put("singleDosage", "1 片");
-            dt.put("frequency", "一日三次");
-            dt.put("route", "口服");
-            dt.put("quantity", new BigDecimal("2"));
-            dt.put("duration", 3);
-            dt.put("remark", "饭后服");
+            for (PrescriptionPlan plan : plans) {
+                ObjectNode rx = rxs.addObject();
+                rx.put("prescriptionType", plan.type());
+                ArrayNode details = rx.putArray("details");
+                for (MasterDataService.Drug d : plan.drugs()) {
+                    ObjectNode dt = details.addObject();
+                    dt.put("drugId", d.id());
+                    dt.put("drugName", d.name());
+                    dt.put("specification", d.specification());
+                    dt.put("unit", d.unit());
+                    dt.put("singleDosage", dosageOf(d.name(), d.unit()));
+                    dt.put("frequency", frequencyOf(d.name()));
+                    dt.put("route", routeOf(d.name()));
+                    dt.put("quantity", new BigDecimal(quantityOf()));
+                    dt.put("duration", durationOf());
+                    dt.put("remark", remarkOf(d.name()));
+                }
+            }
         }
         if (withLab) {
             MasterDataService.Item item = master.labItem(pool.one("admin"));
@@ -835,22 +841,22 @@ public final class JourneyRunner {
         return 0;
     }
 
-    private long findPrescription(RoleSession reader, VisitSession s) {
+    private List<Long> findPrescriptions(RoleSession reader, VisitSession s) {
         CallResult r = http.get("/prescription/getByPatientId?patientId=" + s.patientId + "&registId=" + s.registId,
                 reader.token());
         if (!ok(r)) {
             log.warn("查处方失败：{}", r.message());
-            return 0;
+            return List.of();
         }
+        List<Long> ids = new ArrayList<>();
         for (JsonNode n : r.data()) {
-            // 处方状态 2 = 已缴费待发药（各版本码值不同，按「有待发药明细」由发药接口兜底判断）
+            // paymentStatus 的码值各版本不同，这里只按「属于本次就诊」收口，能不能发由发药接口兜底判断
             long id = n.path("id").asLong();
-            int paymentStatus = n.path("paymentStatus").asInt(-1);
-            if (id > 0 && (paymentStatus == 1 || paymentStatus == 2 || paymentStatus == 0)) {
-                return id;
+            if (id > 0) {
+                ids.add(id);
             }
         }
-        return r.data().size() > 0 ? r.data().get(0).path("id").asLong() : 0;
+        return ids;
     }
 
     // ── 医技 ───────────────────────────────────────────────
@@ -1049,6 +1055,171 @@ public final class JourneyRunner {
     }
 
     // ── 工具 ───────────────────────────────────────────────
+
+    // ── 处方（随机开方） ───────────────────────────────────
+
+    /** 一张处方：1-西药 2-中成药；drugs 已按药房在架有效批次过滤过。 */
+    private record PrescriptionPlan(int type, List<MasterDataService.Drug> drugs) {
+    }
+
+    /**
+     * 本次就诊开什么药：张数、品类、味数全部随机，但都落在真实药品目录里。
+     *
+     * <p>以前全院共用一味维生素C片，HIS 里翻十份病历都是同一张方，
+     * 看着就像"医生根本没写处方"。随机处方同时承担「备药」：拿不到在架有效批次的药
+     * 直接从这张处方里剔掉——宁可少开一味，也不让整条动线卡在「库存不足」。
+     */
+    private List<PrescriptionPlan> planPrescriptions(RoleSession admin, RoleSession pharmacist, String deptName) {
+        // 真实门诊不是人人带药回家：复诊、咨询、只做检查的患者本来就可能一张方都没有
+        if (random.nextDouble() < 0.10) {
+            return List.of();
+        }
+        List<MasterDataService.Drug> western = dispensible(master.westernCatalog(admin));
+        List<MasterDataService.Drug> patent = dispensible(master.patentCatalog(admin));
+        if (western.isEmpty() && patent.isEmpty()) {
+            // 目录接口不可用：退回 yml 配置的单味药，别把整条动线停掉
+            MasterDataService.Drug fallback = master.drug(admin);
+            if (fallback == null) {
+                return List.of();
+            }
+            western = List.of(fallback);
+        }
+        boolean tcmDept = deptName != null
+                && (deptName.contains("中医") || deptName.contains("针灸") || deptName.contains("康复"));
+        boolean preferPatent = !patent.isEmpty() && random.nextDouble() < (tcmDept ? 0.55 : 0.15);
+        List<PrescriptionPlan> plans = new ArrayList<>();
+        if (preferPatent) {
+            plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
+            if (tcmDept && !western.isEmpty() && random.nextDouble() < 0.5) {
+                plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
+            }
+        } else if (!western.isEmpty()) {
+            plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
+            if (!patent.isEmpty() && random.nextDouble() < 0.12) {
+                plans.add(new PrescriptionPlan(2, pick(patent, 1)));
+            }
+        } else {
+            plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
+        }
+
+        List<PrescriptionPlan> ready = new ArrayList<>();
+        for (PrescriptionPlan plan : plans) {
+            List<MasterDataService.Drug> ok = new ArrayList<>();
+            for (MasterDataService.Drug d : plan.drugs()) {
+                String err = ensureDrugStock(pharmacist, d);
+                if (err != null) {
+                    log.warn("备药失败，放弃 {}：{}", d.name(), err);
+                    continue;
+                }
+                ok.add(d);
+            }
+            if (!ok.isEmpty()) {
+                ready.add(new PrescriptionPlan(plan.type(), List.copyOf(ok)));
+            }
+        }
+        return ready;
+    }
+
+    /** 每条处方开几味：一味居多，两味次之，三味少见（真实门诊的常见组合）。 */
+    private int drugCount() {
+        double roll = random.nextDouble();
+        return roll < 0.55 ? 1 : (roll < 0.88 ? 2 : 3);
+    }
+
+    private List<MasterDataService.Drug> pick(List<MasterDataService.Drug> pool, int n) {
+        List<MasterDataService.Drug> copy = new ArrayList<>(pool);
+        java.util.Collections.shuffle(copy, random);
+        return copy.subList(0, Math.min(n, copy.size()));
+    }
+
+    /** 门诊口服/外用为主：注射剂、疫苗、输液类不进随机处方（那属于输液室和皮试流程）。 */
+    private static List<MasterDataService.Drug> dispensible(List<MasterDataService.Drug> catalog) {
+        List<MasterDataService.Drug> out = new ArrayList<>();
+        for (MasterDataService.Drug d : catalog) {
+            String n = d.name();
+            if (n.contains("注射") || n.contains("粉针") || n.contains("输液") || n.contains("疫苗")) {
+                continue;
+            }
+            out.add(d);
+        }
+        return out;
+    }
+
+    private static boolean externalUse(String name) {
+        return name.contains("软膏") || name.contains("乳膏") || name.contains("凝胶") || name.contains("贴")
+                || name.contains("搽剂") || name.contains("涂剂") || name.contains("洗剂") || name.contains("喷雾")
+                || name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻") || name.contains("栓");
+    }
+
+    private String dosageOf(String name, String unit) {
+        if (name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻")) {
+            return "1-2滴";
+        }
+        if (externalUse(name)) {
+            return "适量";
+        }
+        if (name.contains("口服液") || name.contains("糖浆") || name.contains("合剂") || name.contains("溶液")) {
+            return random.nextBoolean() ? "10ml" : "15ml";
+        }
+        if (name.contains("颗粒") || name.contains("散")) {
+            return "1袋";
+        }
+        if (name.contains("胶囊")) {
+            return random.nextBoolean() ? "1粒" : "2粒";
+        }
+        if (name.contains("丸")) {
+            return "8丸";
+        }
+        if (name.contains("片")) {
+            return random.nextDouble() < 0.75 ? "1片" : "2片";
+        }
+        return "1" + (unit == null || unit.isBlank() ? "次量" : unit);
+    }
+
+    private String frequencyOf(String name) {
+        if (name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻")) {
+            return "一日4次";
+        }
+        if (externalUse(name)) {
+            return "一日2次";
+        }
+        double roll = random.nextDouble();
+        return roll < 0.6 ? "一日3次" : (roll < 0.9 ? "一日2次" : "一日1次");
+    }
+
+    private String routeOf(String name) {
+        return externalUse(name) ? "外用" : "口服";
+    }
+
+    private String quantityOf() {
+        return random.nextDouble() < 0.7 ? "1" : "2";
+    }
+
+    private int durationOf() {
+        double roll = random.nextDouble();
+        return roll < 0.45 ? 3 : (roll < 0.8 ? 5 : 7);
+    }
+
+    private String remarkOf(String name) {
+        if (externalUse(name)) {
+            return "外用，避免接触黏膜";
+        }
+        double roll = random.nextDouble();
+        return roll < 0.5 ? "饭后服用" : (roll < 0.8 ? "遵医嘱服用" : "服药期间忌酒");
+    }
+
+    /** 结诊判库存不足时，把本次处方里每味药都强补一批；返回 null 表示都补成功。 */
+    private String forceRestockAll(RoleSession pharmacist, List<PrescriptionPlan> plans) {
+        for (PrescriptionPlan plan : plans) {
+            for (MasterDataService.Drug d : plan.drugs()) {
+                String err = forceRestock(pharmacist, d);
+                if (err != null) {
+                    return err;
+                }
+            }
+        }
+        return null;
+    }
 
     /** 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。 */
     private String ensureDrugStock(RoleSession pharmacist, MasterDataService.Drug drug) {

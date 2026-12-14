@@ -576,6 +576,31 @@ public class BizSimProperties {
         private java.util.Map<String, Integer> stockWatchLines = new java.util.LinkedHashMap<>();
 
         /**
+         * 采购需求巡检：每天扫一遍在库水位、近期消耗、批次效期与设备状态，
+         * 只有真缺（撑不到覆盖天数 / 远期批次不足 / 报废停用）才下单，替代随机造采购单。
+         */
+        private boolean procurementWatch = true;
+        /** 每天几点跑（HH:mm），默认凌晨药房交接班后。 */
+        private String procurementWatchAt = "00:30";
+        /** 进程刚起来时先等几分钟再跑首轮，避开岗位池还没登录的空窗。 */
+        private int procurementStartupDelayMinutes = 3;
+        /** 覆盖天数：全院可用量撑不到这么多天就触发采购。 */
+        private int procurementCoverDays = 7;
+        /** 消耗速度的统计窗口（天）：按这段时间的发药/领用量算日均。 */
+        private int procurementUsageDays = 7;
+        /** 药品低储量（最低备货量）：补货目标不低于此值，触发仍按可用天数。 */
+        private int procurementDrugSafeLine = 30;
+        /** 一轮最多开几张采购单 / 每张最多几个品种：避免一次刷一屏单子。 */
+        private int procurementMaxOrders = 3;
+        private int procurementMaxLines = 8;
+        /** 一轮最多给几个耗材品种建批入库。 */
+        private int procurementConsumableMax = 6;
+        /** 是否做到货入库：已审批的单隔天按到货处理（审核入库单 → 建批/加量）。 */
+        private boolean procurementReceive = true;
+        /** 同一品种下单/建批后的冷却（小时），防止每天重复开同一张单。 */
+        private int procurementCooldownHours = 20;
+
+        /**
          * 超时催办办理：每轮把池内医生名下「草稿超时」待办捞出来，由医生本人 token 调 HIS 办理接口
          * （门诊病历结诊 / 住院文书提交），办理动作与留痕都走 HIS 真实链路，仿真器只补「人来处理」这一环。
          */
@@ -831,6 +856,50 @@ public class BizSimProperties {
         public void setStockWatchLines(java.util.Map<String, Integer> stockWatchLines) {
             this.stockWatchLines = stockWatchLines;
         }
+
+        public boolean isProcurementWatch() { return procurementWatch; }
+
+        public void setProcurementWatch(boolean procurementWatch) { this.procurementWatch = procurementWatch; }
+
+        public String getProcurementWatchAt() { return procurementWatchAt; }
+
+        public void setProcurementWatchAt(String procurementWatchAt) { this.procurementWatchAt = procurementWatchAt; }
+
+        public int getProcurementStartupDelayMinutes() { return procurementStartupDelayMinutes; }
+
+        public void setProcurementStartupDelayMinutes(int v) { this.procurementStartupDelayMinutes = v; }
+
+        public int getProcurementCoverDays() { return procurementCoverDays; }
+
+        public void setProcurementCoverDays(int procurementCoverDays) { this.procurementCoverDays = procurementCoverDays; }
+
+        public int getProcurementUsageDays() { return procurementUsageDays; }
+
+        public void setProcurementUsageDays(int procurementUsageDays) { this.procurementUsageDays = procurementUsageDays; }
+
+        public int getProcurementDrugSafeLine() { return procurementDrugSafeLine; }
+
+        public void setProcurementDrugSafeLine(int procurementDrugSafeLine) { this.procurementDrugSafeLine = procurementDrugSafeLine; }
+
+        public int getProcurementMaxOrders() { return procurementMaxOrders; }
+
+        public void setProcurementMaxOrders(int procurementMaxOrders) { this.procurementMaxOrders = procurementMaxOrders; }
+
+        public int getProcurementMaxLines() { return procurementMaxLines; }
+
+        public void setProcurementMaxLines(int procurementMaxLines) { this.procurementMaxLines = procurementMaxLines; }
+
+        public int getProcurementConsumableMax() { return procurementConsumableMax; }
+
+        public void setProcurementConsumableMax(int procurementConsumableMax) { this.procurementConsumableMax = procurementConsumableMax; }
+
+        public boolean isProcurementReceive() { return procurementReceive; }
+
+        public void setProcurementReceive(boolean procurementReceive) { this.procurementReceive = procurementReceive; }
+
+        public int getProcurementCooldownHours() { return procurementCooldownHours; }
+
+        public void setProcurementCooldownHours(int procurementCooldownHours) { this.procurementCooldownHours = procurementCooldownHours; }
 
         public boolean isDraftWatch() { return draftWatch; }
 

@@ -8,12 +8,15 @@ HIS 的采购单号、审批人、批次、库存流水、领用台账都是业�
 这里所有动作都用真实岗位账号走真实接口：药库管理员（10047）下单/审批/收货，
 物资库管员（10048）建批入库与发料，单号、审批痕迹、库存与流水全部由 HIS 自己落账。
 
+日常采购不由本脚本负责：simlab 的「采购需求巡检」每天扫一遍库存水位、近期消耗、
+批次效期与设备状态，只有真撑不到覆盖天数才下单（药品走采购单、耗材到货即建批）。
+本脚本的订单只用于**历史铺底**，默认 0 张；要回填旧单时显式传 --orders。
+
 用法：
     py tools/supply_seed.py --dry-run                 # 只看计划，不写数据
-    py tools/supply_seed.py                           # 默认：近 21 天 48 张采购单 + 全量耗材批次 + 80 条领用
-    py tools/supply_seed.py --orders 80 --days 30 --consumes 150
+    py tools/supply_seed.py                           # 默认：只铺耗材批次/领用，不造采购单
+    py tools/supply_seed.py --orders 48 --days 21     # 仅历史回填：近 21 天 48 张旧采购单
     py tools/supply_seed.py --only supplies           # 只造物资耗材
-    py tools/supply_seed.py --only orders --no-inbound
 
 前置：HIS 已启动（默认 http://localhost:8080/api），账号口令 123456，本机有 gmssl/requests。
 """
@@ -514,13 +517,14 @@ def main():
     ap = argparse.ArgumentParser(description="供应链造数（走 HIS 真实接口）")
     ap.add_argument("--base-url", default="http://localhost:8080/api")
     ap.add_argument("--only", choices=["all", "orders", "supplies"], default="all")
-    ap.add_argument("--orders", type=int, default=48, help="采购订单张数")
+    ap.add_argument("--orders", type=int, default=0,
+                    help="历史回填的采购订单张数；默认 0，日常采购交给 simlab 采购需求巡检")
     ap.add_argument("--days", type=int, default=21, help="订单回填到最近多少天")
     ap.add_argument("--inbound-ratio", type=float, default=0.45, help="已通过订单里转成入库单的比例")
     ap.add_argument("--no-inbound", action="store_true", help="只下单不生成入库单")
     ap.add_argument("--consumes", type=int, default=80, help="科室领用条数")
     ap.add_argument("--near-expiry", type=int, default=8, help="额外造几个近效期批次")
-    ap.add_argument("--cancel-inbound", type=int, default=2, help="补几张已取消入库单")
+    ap.add_argument("--cancel-inbound", type=int, default=0, help="补几张已取消入库单（改旧单用，默认不动）")
     ap.add_argument("--outbounds", type=int, default=5, help="其他出库条数")
     ap.add_argument("--seed", type=int, default=0, help="随机种子，固定后可复现同一批数据")
     ap.add_argument("--dry-run", action="store_true")
@@ -539,14 +543,18 @@ def main():
     supplies = HisClient(args.base_url, SUPPLIES_USER, role_code="10048")
 
     if args.only in ("all", "orders"):
-        suppliers = fetch_suppliers(admin)
-        drugs = fetch_drugs(pharmacy)
-        log(f"主数据：药品供应商 {len(suppliers)} 家，西药品种 {len(drugs)} 个")
-        seed_orders(pharmacy, suppliers, drugs, args, stats)
-        seed_cancelled_inbounds(pharmacy, args, stats)
-        log(f"采购：{stats['orders']} 张单（通过 {stats['approved']} / 驳回 {stats['rejected']} / 待审其余），"
-            f"入库单 {stats['inbounds']}（已入库 {stats['stocked_in']}、已审核 {stats['inbound_audited']}、"
-            f"取消 {stats['inbound_cancelled']}）")
+        if args.orders <= 0:
+            log("采购：跳过建单（日常采购由 simlab 采购需求巡检按库存/消耗/效期触发）")
+        else:
+            suppliers = fetch_suppliers(admin)
+            drugs = fetch_drugs(pharmacy)
+            log(f"主数据：药品供应商 {len(suppliers)} 家，西药品种 {len(drugs)} 个")
+            seed_orders(pharmacy, suppliers, drugs, args, stats)
+            if args.cancel_inbound > 0:
+                seed_cancelled_inbounds(pharmacy, args, stats)
+            log(f"采购：{stats['orders']} 张单（通过 {stats['approved']} / 驳回 {stats['rejected']} / 待审其余），"
+                f"入库单 {stats['inbounds']}（已入库 {stats['stocked_in']}、已审核 {stats['inbound_audited']}、"
+                f"取消 {stats['inbound_cancelled']}）")
 
     if args.only in ("all", "supplies"):
         consumables = fetch_consumables(supplies)

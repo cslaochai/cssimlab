@@ -30,6 +30,7 @@ export const BIZ_TYPE_LABEL = {
   SETTLEMENT: '财务结算',
   MEDPAY: 'DRG/医保结算',
   PHARMACY_STOCK: '药房库存巡检',
+  PROCUREMENT: '采购需求巡检',
 }
 
 // 留痕实例状态

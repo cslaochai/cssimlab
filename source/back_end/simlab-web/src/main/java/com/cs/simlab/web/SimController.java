@@ -449,6 +449,23 @@ public class SimController {
     }
 
     /**
+     * 采购需求巡检：立即扫一轮（药库水位 + 发药消耗 + 批次效期 + 耗材安全线 + 设备状态），
+     * 只有真撑不到覆盖天数才下单。平时每天 00:30 由节拍自己跑，这个口子只给联调时立刻看结果。
+     */
+    @PostMapping("/journey/procurement/sweep")
+    public Map<String, Object> procurementSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.sweepProcurement());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
      * 急诊动线：立即巡检一轮（按配额登记 + 在途推进复评/接诊/结局）。
      * 平时由定时节拍自己跑，这个口子用于联调时立刻看到变化。
      */

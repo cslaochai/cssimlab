@@ -440,6 +440,21 @@ public class SimPersistService {
     // 查询（只读追溯）
     // ------------------------------------------------------------------
 
+    /** 某类链路最近一次实例的开始日期；给「每天只跑一次」的节拍做跨进程重启判重。 */
+    public LocalDate lastInstanceDate(String bizType) {
+        try {
+            QueryWrapper<SimRunInstance> qw = new QueryWrapper<SimRunInstance>()
+                    .eq("biz_type", bizType)
+                    .orderByDesc("start_time")
+                    .last("limit 1");
+            SimRunInstance inst = instanceMapper.selectOne(qw);
+            return inst == null || inst.getStartTime() == null ? null : inst.getStartTime().toLocalDate();
+        } catch (Exception e) {
+            log.warn("查询最近一次 {} 实例日期失败: {}", bizType, e.getMessage());
+            return null;
+        }
+    }
+
     public List<SimRunInstance> listInstances(String bizType, String status, int limit) {
         try {
             QueryWrapper<SimRunInstance> qw = new QueryWrapper<>();

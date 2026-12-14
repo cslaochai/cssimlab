@@ -32,6 +32,9 @@ public final class MasterDataService {
     /** 排班窗口（今日起 N 天）是否已铺过：装配后只铺一次，补号轮次不再重复查排班。 */
     private volatile boolean windowSeeded;
     private volatile Drug drug;
+    /** 西药目录 / 中成药目录：开方按真实目录随机取，不再全院共用一味维生素C。 */
+    private volatile List<Drug> westernCatalog;
+    private volatile List<Drug> patentCatalog;
     private volatile Item labItem;
     private volatile Item inspectionItem;
 
@@ -362,6 +365,53 @@ public final class MasterDataService {
             drug = new Drug(wantId, "", name, "", "盒", "盒");
         }
         return drug;
+    }
+
+    /** 西药目录（drugType=1），拉取失败只缓存空表由调用方退回 {@link #drug}。 */
+    public List<Drug> westernCatalog(RoleSession admin) {
+        List<Drug> cached = westernCatalog;
+        if (cached != null) {
+            return cached;
+        }
+        List<Drug> loaded = loadCatalog(admin, 1);
+        if (!loaded.isEmpty()) {
+            westernCatalog = loaded;
+        }
+        return loaded;
+    }
+
+    /** 中成药目录（drugType=2）。 */
+    public List<Drug> patentCatalog(RoleSession admin) {
+        List<Drug> cached = patentCatalog;
+        if (cached != null) {
+            return cached;
+        }
+        List<Drug> loaded = loadCatalog(admin, 2);
+        if (!loaded.isEmpty()) {
+            patentCatalog = loaded;
+        }
+        return loaded;
+    }
+
+    private List<Drug> loadCatalog(RoleSession admin, int drugType) {
+        CallResult r = http.get("/system/drug/selectList?drugType=" + drugType, admin == null ? null : admin.token());
+        List<Drug> out = new ArrayList<>();
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            log.warn("药品目录(drugType={})拉取失败：{} {}", drugType, r.bizCode(), r.message());
+            return out;
+        }
+        for (JsonNode n : r.data()) {
+            long id = n.path("id").asLong();
+            String name = n.path("drugName").asText("");
+            if (id <= 0 || name.isBlank()) {
+                continue;
+            }
+            String unit = n.path("unit").asText("盒");
+            out.add(new Drug(id, n.path("drugCode").asText(""), name,
+                    n.path("specification").asText(""), unit, unit));
+        }
+        log.info("药品目录就绪：drugType={}，{} 味", drugType, out.size());
+        return out;
     }
 
     public Item labItem(RoleSession admin) {

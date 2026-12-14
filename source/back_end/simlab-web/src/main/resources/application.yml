@@ -663,6 +663,22 @@ cs-sim:
     # stock-watch-lines:
     #   维生素C片: 50
 
+    # 采购需求巡检：每天扫一遍「在库水位 + 近期消耗 + 批次效期 + 设备状态」，
+    # 只有真撑不到覆盖天数、远期批次不足、耗材低于安全线、设备报废/长期停用时才下单，
+    # 不再随机造采购单。药品走采购单（下单→当日审批→次日到货入库），
+    # 耗材到货即建批（HIS 耗材没有采购单），设备只产出采购建议写留痕。
+    procurement-watch: true
+    procurement-watch-at: "00:30"
+    procurement-startup-delay-minutes: 3
+    procurement-cover-days: 7          # 可用量撑不到 7 天就触发
+    procurement-usage-days: 7          # 按近 7 天发药/领用算日均
+    procurement-drug-safe-line: 30     # 低储量（最低备货量）：补货目标不低于此值
+    procurement-max-orders: 3          # 一轮最多开 3 张采购单
+    procurement-max-lines: 8           # 每轮最多 8 个品种
+    procurement-consumable-max: 6      # 一轮最多给 6 个耗材品种建批
+    procurement-receive: true          # 已审批的单次日做到货入库
+    procurement-cooldown-hours: 20     # 同品种下单后 20 小时内不再重复买
+
     # 超时催办办理：HIS 定时任务只发催办站内信，草稿仍挂在书写人名下；这里每 N 分钟把
     # 池内医生名下的草稿超时待办捞出来，用医生本人 token 真实调 HIS 结诊/提交接口办理，
     # 病历日志、签名锚点、待办闭环都由 HIS 落账，仿真侧只留办理环节痕迹。

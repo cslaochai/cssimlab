@@ -37,6 +37,8 @@ public final class RolePool {
             Map.entry("respdoc", "10013"),
             Map.entry("pharmacist", "10016"),
             Map.entry("warehouse", "10047"),
+            // 物资库管员(10048)：耗材建批、补货、科室领用，采购巡检的耗材到货走这个岗位
+            Map.entry("supplies", "10048"),
             Map.entry("clinical", "10024"),
             Map.entry("itadmin", "10043"),
             Map.entry("hr", "10045"),

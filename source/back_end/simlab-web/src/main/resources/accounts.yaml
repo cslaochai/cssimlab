@@ -23,6 +23,8 @@ cs-sim:
       username: yangsufen      # 门诊西药房 药剂师
     - role: warehouse
       username: qujianguo      # 药库 药库管理员（建调拨单/建库存批，收发仍由药剂师确认）
+    - role: supplies
+      username: heleiqi        # 物资库管员（耗材建批入库/补货/科室领用；采购巡检的耗材到货走这里）
     - role: respdoc
       username: luoherui       # 呼吸内科 医生（死亡登记页按科室数据范围取数用）
     - role: clinical

@@ -305,7 +305,7 @@ public final class JourneyRunner {
             // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
             // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
             // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
-            String forced = forceRestockAll(pharmacist, plans);
+            String forced = forceRestockAll(pharmacist, admin, plans);
             if (forced == null) {
                 submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
             } else {
@@ -1117,7 +1117,7 @@ public final class JourneyRunner {
         for (PrescriptionPlan plan : plans) {
             List<MasterDataService.Drug> ok = new ArrayList<>();
             for (MasterDataService.Drug d : plan.drugs()) {
-                String err = ensureDrugStock(pharmacist, d);
+                String err = ensureDrugStock(pharmacist, admin, d);
                 if (err != null) {
                     // 补货接口没权限/失败，但药房还有现成可用量时不该把药摘掉
                     StockPick pick = validStock(pharmacist, d);
@@ -1225,10 +1225,10 @@ public final class JourneyRunner {
     }
 
     /** 结诊判库存不足时，把本次处方里每味药都强补一批；返回 null 表示都补成功。 */
-    private String forceRestockAll(RoleSession pharmacist, List<PrescriptionPlan> plans) {
+    private String forceRestockAll(RoleSession reader, RoleSession writer, List<PrescriptionPlan> plans) {
         for (PrescriptionPlan plan : plans) {
             for (MasterDataService.Drug d : plan.drugs()) {
-                String err = forceRestock(pharmacist, d);
+                String err = forceRestock(reader, writer, d);
                 if (err != null) {
                     return err;
                 }
@@ -1298,15 +1298,19 @@ public final class JourneyRunner {
         return out.isEmpty() ? catalog : out;
     }
 
-    /** 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。 */
-    private String ensureDrugStock(RoleSession pharmacist, MasterDataService.Drug drug) {
-        if (pharmacist == null || drug == null) {
+    /**
+     * 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。
+     * 查库存用药师号；建批/入库用 admin——药房岗对 stockUpsert 是 403，
+     * 拿药师号补货只会把药品一个个剔掉，最后变成「有病历没处方」。
+     */
+    private String ensureDrugStock(RoleSession reader, RoleSession writer, MasterDataService.Drug drug) {
+        if (reader == null || drug == null) {
             return null;
         }
-        StockPick pick = validStock(pharmacist, drug);
+        StockPick pick = validStock(reader, drug);
         if (pick == null) {
             // 一条在架有效批次都没有（常见于只铺了过期批次的老库）：直接建一条仿真批次
-            return createValidBatch(pharmacist, drug);
+            return createValidBatch(writer, drug);
         }
         if (pick.available() >= props.getJourney().getStockMin()) {
             return null;
@@ -1317,32 +1321,32 @@ public final class JourneyRunner {
             ObjectNode in = http.mapper().createObjectNode();
             in.put("stockId", pick.id());
             in.put("quantity", props.getJourney().getRestockQuantity());
-            CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
+            CallResult inbound = call("药房补货", "/pharmacy/stockInbound", writer, in);
             return ok(inbound) ? null : inbound.message();
         }
-        return createValidBatch(pharmacist, drug);
+        return createValidBatch(writer, drug);
     }
 
     /**
      * 强补库存：开方已被判「可用 0」时，按库存批次直接入库一批。
      * 与 ensureDrugStock 的区别是不再看「看起来够不够」——已经不够了，补就完了。
      */
-    private String forceRestock(RoleSession pharmacist, MasterDataService.Drug drug) {
-        if (pharmacist == null || drug == null) {
+    private String forceRestock(RoleSession reader, RoleSession writer, MasterDataService.Drug drug) {
+        if (reader == null || drug == null) {
             return "缺药剂师账号";
         }
-        StockPick pick = validStock(pharmacist, drug);
+        StockPick pick = validStock(reader, drug);
         if (pick == null) {
             return "药房没有 " + drug.name() + " 的在架有效批次";
         }
         if (pick.id() <= 0) {
-            return createValidBatch(pharmacist, drug);
+            return createValidBatch(writer, drug);
         }
         ObjectNode in = http.mapper().createObjectNode();
         in.put("stockId", pick.id());
         // 强补一次要够跑一阵：6 并发 × 每人 2 片 ≈ 每分钟十几片，200 只能撑几分钟
         in.put("quantity", Math.max(1000, props.getJourney().getRestockQuantity()));
-        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", pharmacist, in);
+        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", writer, in);
         return ok(inbound) ? null : inbound.message();
     }
 
@@ -1387,7 +1391,10 @@ public final class JourneyRunner {
     }
 
     /** 没有可用批次（或全过期）时按药品字典建一条仿真批次，效期给两年。 */
-    private String createValidBatch(RoleSession pharmacist, MasterDataService.Drug drug) {
+    private String createValidBatch(RoleSession writer, MasterDataService.Drug drug) {
+        if (writer == null) {
+            return "缺建批账号";
+        }
         String batchNo = "SIM-" + java.time.LocalDate.now() + "-A";
         ObjectNode b = http.mapper().createObjectNode();
         b.put("drugId", drug.id());
@@ -1398,7 +1405,7 @@ public final class JourneyRunner {
         b.put("costPrice", "1.00");
         b.put("stockRoom", 2);
         b.put("stockStatus", 1);
-        CallResult created = call("药房建批", "/pharmacy/stockUpsert", pharmacist, b);
+        CallResult created = call("药房建批", "/pharmacy/stockUpsert", writer, b);
         return ok(created) ? null : created.message();
     }
 

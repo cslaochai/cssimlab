@@ -57,81 +57,85 @@ public class OperationTheatreService {
      */
     private static final List<Template> TEMPLATES = List.of(
             // ── 普通外科 ──
-            new Template("腹腔镜胆囊切除术", 3, 2, 1, 80, "胆囊结石伴慢性胆囊炎反复右上腹痛，结石直径>2cm，择期手术"),
-            new Template("腹股沟疝无张力修补术", 2, 1, 2, 55, "右侧腹股沟斜疝，站立时包块坠入阴囊，影响日常活动"),
-            new Template("阑尾切除术", 2, 2, 2, 50, "急性阑尾炎，右下腹压痛反跳痛，白细胞升高"),
-            new Template("甲状腺次全切除术", 3, 1, 1, 100, "结节性甲状腺肿伴气管受压移位，保守观察无缩小"),
-            new Template("大隐静脉高位结扎剥脱术", 2, 1, 2, 65, "左下肢大隐静脉曲张伴色素沉着，CEAP 分级 C4"),
-            new Template("体表肿物切除术", 1, 1, 4, 40, "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
-            new Template("体表脓肿切开引流术", 1, 2, 4, 30, "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
-            new Template("清创缝合术", 1, 2, 4, 35, "皮肤软组织裂伤，需清创缝合，避免继发感染"),
-            new Template("腱鞘囊肿切除术", 1, 1, 4, 35, "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
+            new Template("腹腔镜胆囊切除术", 3, 2, 1, 80, 0, "胆囊结石伴慢性胆囊炎反复右上腹痛，结石直径>2cm，择期手术"),
+            new Template("腹股沟疝无张力修补术", 2, 1, 2, 55, 0, "右侧腹股沟斜疝，站立时包块坠入阴囊，影响日常活动"),
+            new Template("阑尾切除术", 2, 2, 2, 50, 0, "急性阑尾炎，右下腹压痛反跳痛，白细胞升高"),
+            new Template("甲状腺次全切除术", 3, 1, 1, 100, 0, "结节性甲状腺肿伴气管受压移位，保守观察无缩小"),
+            new Template("大隐静脉高位结扎剥脱术", 2, 1, 2, 65, 0, "左下肢大隐静脉曲张伴色素沉着，CEAP 分级 C4"),
+            new Template("体表肿物切除术", 1, 1, 4, 40, 0, "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
+            new Template("体表脓肿切开引流术", 1, 2, 4, 30, 0, "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
+            new Template("清创缝合术", 1, 2, 4, 35, 0, "皮肤软组织裂伤，需清创缝合，避免继发感染"),
+            new Template("腱鞘囊肿切除术", 1, 1, 4, 35, 0, "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
             // ── 骨科 ──
-            new Template("股骨颈骨折闭合复位内固定术", 3, 2, 1, 90, "右股骨颈骨折 Garden Ⅲ 型，伤前可独立行走"),
-            new Template("膝关节镜下半月板部分切除术", 3, 0, 2, 70, "右膝内侧半月板撕裂，反复交锁，保守治疗无效"),
-            new Template("桡骨远端骨折切开复位内固定术", 2, 2, 3, 65, "左桡骨远端粉碎性骨折，闭合复位后位置丢失"),
-            new Template("腰椎间盘髓核摘除术", 3, 1, 1, 110, "L4/5 椎间盘突出，规范保守 6 周无效，下肢放射痛"),
-            new Template("人工全髋关节置换术", 4, 1, 1, 120, "右髋骨关节炎Ⅳ期，静息痛影响睡眠，活动受限"),
-            new Template("拔甲术", 1, 1, 3, 25, "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
+            new Template("股骨颈骨折闭合复位内固定术", 3, 2, 1, 90, 0, "右股骨颈骨折 Garden Ⅲ 型，伤前可独立行走"),
+            new Template("膝关节镜下半月板部分切除术", 3, 0, 2, 70, 0, "右膝内侧半月板撕裂，反复交锁，保守治疗无效"),
+            new Template("桡骨远端骨折切开复位内固定术", 2, 2, 3, 65, 0, "左桡骨远端粉碎性骨折，闭合复位后位置丢失"),
+            new Template("腰椎间盘髓核摘除术", 3, 1, 1, 110, 0, "L4/5 椎间盘突出，规范保守 6 周无效，下肢放射痛"),
+            new Template("人工全髋关节置换术", 4, 1, 1, 120, 0, "右髋骨关节炎Ⅳ期，静息痛影响睡眠，活动受限"),
+            new Template("拔甲术", 1, 1, 3, 25, 0, "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
             // ── 肝胆外科 ──
-            new Template("胆总管切开取石＋T 管引流术", 4, 2, 1, 140, "胆总管结石伴梗阻性黄疸，MRCP 证实结石嵌顿"),
-            new Template("肝囊肿开窗引流术", 3, 2, 1, 85, "肝右叶巨大囊肿压迫邻近脏器，腹胀明显"),
-            new Template("经皮肝穿刺胆道引流术", 2, 1, 4, 45, "梗阻性黄疸合并胆道感染，先行减黄控制感染"),
-            new Template("腹腔镜肝部分切除术", 4, 2, 1, 180, "肝左外叶占位，影像提示恶性可能，需手术切除"),
-            new Template("深静脉穿刺置管术", 1, 1, 4, 25, "长期静脉治疗，外周血管条件差，需中心静脉通路"),
+            new Template("胆总管切开取石＋T 管引流术", 4, 2, 1, 140, 0, "胆总管结石伴梗阻性黄疸，MRCP 证实结石嵌顿"),
+            new Template("肝囊肿开窗引流术", 3, 2, 1, 85, 0, "肝右叶巨大囊肿压迫邻近脏器，腹胀明显"),
+            new Template("经皮肝穿刺胆道引流术", 2, 1, 4, 45, 0, "梗阻性黄疸合并胆道感染，先行减黄控制感染"),
+            new Template("腹腔镜肝部分切除术", 4, 2, 1, 180, 0, "肝左外叶占位，影像提示恶性可能，需手术切除"),
+            new Template("深静脉穿刺置管术", 1, 1, 4, 25, 0, "长期静脉治疗，外周血管条件差，需中心静脉通路"),
             // ── 泌尿外科 ──
-            new Template("经尿道前列腺电切术", 3, 0, 2, 90, "前列腺增生伴反复尿潴留，药物控制不佳"),
-            new Template("输尿管镜下钬激光碎石取石术", 3, 0, 2, 60, "左输尿管上段结石 1.2cm，伴肾积水"),
-            new Template("腹腔镜肾囊肿去顶减压术", 3, 1, 1, 75, "右肾下极囊肿直径 8cm，腰部胀痛"),
-            new Template("睾丸鞘膜翻转术", 2, 1, 2, 45, "左侧睾丸鞘膜积液进行性增大，坠胀不适"),
-            new Template("膀胱镜检查＋活检术", 2, 0, 4, 30, "无痛性肉眼血尿待查，超声提示膀胱占位"),
-            new Template("包皮环切术", 1, 1, 1, 30, "包茎反复感染，影响排尿与清洁，择期手术"),
+            new Template("经尿道前列腺电切术", 3, 0, 2, 90, 1, "前列腺增生伴反复尿潴留，药物控制不佳"),
+            new Template("输尿管镜下钬激光碎石取石术", 3, 0, 2, 60, 0, "左输尿管上段结石 1.2cm，伴肾积水"),
+            new Template("腹腔镜肾囊肿去顶减压术", 3, 1, 1, 75, 0, "右肾下极囊肿直径 8cm，腰部胀痛"),
+            new Template("睾丸鞘膜翻转术", 2, 1, 2, 45, 1, "左侧睾丸鞘膜积液进行性增大，坠胀不适"),
+            new Template("膀胱镜检查＋活检术", 2, 0, 4, 30, 0, "无痛性肉眼血尿待查，超声提示膀胱占位"),
+            new Template("包皮环切术", 1, 1, 1, 30, 1, "包茎反复感染，影响排尿与清洁，择期手术"),
             // ── 甲乳外科 ──
-            new Template("乳腺癌改良根治术", 4, 2, 1, 150, "右乳浸润性癌，穿刺病理证实，临床分期ⅡA"),
-            new Template("甲状腺全切除＋中央区淋巴结清扫术", 4, 1, 1, 120, "甲状腺乳头状癌，BRAF 突变阳性，需根治性切除"),
-            new Template("乳腺区段切除＋冰冻活检术", 2, 1, 1, 60, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
-            new Template("超声引导下乳腺旋切活检术", 2, 0, 4, 40, "左乳多发小结节，最大 1.5cm，需微创活检"),
-            new Template("甲状腺腺叶切除＋喉返神经探查术", 3, 1, 1, 95, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
+            new Template("乳腺癌改良根治术", 4, 2, 1, 150, 0, "右乳浸润性癌，穿刺病理证实，临床分期ⅡA"),
+            new Template("甲状腺全切除＋中央区淋巴结清扫术", 4, 1, 1, 120, 0, "甲状腺乳头状癌，BRAF 突变阳性，需根治性切除"),
+            new Template("乳腺区段切除＋冰冻活检术", 2, 1, 1, 60, 0, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
+            new Template("超声引导下乳腺旋切活检术", 2, 0, 4, 40, 0, "左乳多发小结节，最大 1.5cm，需微创活检"),
+            new Template("甲状腺腺叶切除＋喉返神经探查术", 3, 1, 1, 95, 0, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
             // ── 心胸外科 ──
-            new Template("胸腔镜下肺大疱切除术", 3, 1, 1, 95, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
-            new Template("胸腔镜下纵隔肿瘤切除术", 4, 1, 1, 150, "前纵隔占位 4cm，考虑胸腺瘤，需手术切除"),
-            new Template("冠状动脉旁路移植术", 4, 1, 1, 210, "三支病变，左主干狭窄 70%，药物与介入均不适合"),
-            new Template("心包穿刺置管引流术", 2, 1, 4, 40, "中等量心包积液伴心包填塞先兆，需引流缓解"),
-            new Template("胸腔闭式引流术", 1, 2, 4, 50, "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
+            new Template("胸腔镜下肺大疱切除术", 3, 1, 1, 95, 0, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
+            new Template("胸腔镜下纵隔肿瘤切除术", 4, 1, 1, 150, 0, "前纵隔占位 4cm，考虑胸腺瘤，需手术切除"),
+            new Template("冠状动脉旁路移植术", 4, 1, 1, 210, 0, "三支病变，左主干狭窄 70%，药物与介入均不适合"),
+            new Template("心包穿刺置管引流术", 2, 1, 4, 40, 0, "中等量心包积液伴心包填塞先兆，需引流缓解"),
+            new Template("胸腔闭式引流术", 1, 2, 4, 50, 0, "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
             // ── 肛肠外科 ──
-            new Template("痔上黏膜环切钉合术", 2, 2, 2, 55, "Ⅲ度内痔反复脱出需手托回纳，保守治疗无效"),
-            new Template("肛周脓肿切开引流术", 2, 2, 2, 40, "肛周红肿热痛伴波动感，坐立不安，需急诊切开"),
-            new Template("肛瘘切开挂线术", 2, 2, 2, 50, "低位单纯性肛瘘反复溢脓，括约肌功能良好"),
-            new Template("混合痔外剥内扎术", 2, 2, 2, 60, "混合痔反复出血伴脱出，保守治疗半年无效"),
+            new Template("痔上黏膜环切钉合术", 2, 2, 2, 55, 0, "Ⅲ度内痔反复脱出需手托回纳，保守治疗无效"),
+            new Template("肛周脓肿切开引流术", 2, 2, 2, 40, 0, "肛周红肿热痛伴波动感，坐立不安，需急诊切开"),
+            new Template("肛瘘切开挂线术", 2, 2, 2, 50, 0, "低位单纯性肛瘘反复溢脓，括约肌功能良好"),
+            new Template("混合痔外剥内扎术", 2, 2, 2, 60, 0, "混合痔反复出血伴脱出，保守治疗半年无效"),
             // ── 神经外科 ──
-            new Template("开颅血肿清除＋去骨瓣减压术", 4, 1, 1, 180, "高血压脑出血 45ml，意识障碍进行性加重"),
-            new Template("慢性硬膜下血肿钻孔引流术", 3, 1, 4, 70, "双侧慢性硬膜下血肿，头痛伴对侧肢体乏力"),
-            new Template("腰椎管减压＋内固定术", 4, 1, 1, 200, "腰椎管狭窄伴间歇性跛行 200 米，影像证实压迫"),
-            new Template("脑室－腹腔分流术", 3, 1, 1, 90, "交通性脑积水，进行性认知下降伴步态不稳"),
-            new Template("颅内动脉瘤夹闭术", 4, 1, 1, 220, "前交通动脉瘤 6mm，形态不规则，破裂风险高"),
+            new Template("开颅血肿清除＋去骨瓣减压术", 4, 1, 1, 180, 0, "高血压脑出血 45ml，意识障碍进行性加重"),
+            new Template("慢性硬膜下血肿钻孔引流术", 3, 1, 4, 70, 0, "双侧慢性硬膜下血肿，头痛伴对侧肢体乏力"),
+            new Template("腰椎管减压＋内固定术", 4, 1, 1, 200, 0, "腰椎管狭窄伴间歇性跛行 200 米，影像证实压迫"),
+            new Template("脑室－腹腔分流术", 3, 1, 1, 90, 0, "交通性脑积水，进行性认知下降伴步态不稳"),
+            new Template("颅内动脉瘤夹闭术", 4, 1, 1, 220, 0, "前交通动脉瘤 6mm，形态不规则，破裂风险高"),
             // ── 烧伤整形外科 ──
-            new Template("游离皮片移植术", 3, 2, 1, 110, "右小腿深度烧伤创面 6%TBSA，肉芽创面需植皮"),
-            new Template("瘢痕切除＋局部皮瓣转移术", 3, 1, 1, 100, "面部烧伤后瘢痕挛缩致下睑外翻，影响闭眼"),
-            new Template("皮肤软组织扩张器置入术", 2, 1, 1, 70, "头皮瘢痕性秃发，需扩张正常头皮后修复"),
-            new Template("清创＋负压封闭引流术", 2, 2, 1, 60, "左足糖尿病足溃疡深达肌腱，感染已控制需清创"),
+            new Template("游离皮片移植术", 3, 2, 1, 110, 0, "右小腿深度烧伤创面 6%TBSA，肉芽创面需植皮"),
+            new Template("瘢痕切除＋局部皮瓣转移术", 3, 1, 1, 100, 0, "面部烧伤后瘢痕挛缩致下睑外翻，影响闭眼"),
+            new Template("皮肤软组织扩张器置入术", 2, 1, 1, 70, 0, "头皮瘢痕性秃发，需扩张正常头皮后修复"),
+            new Template("清创＋负压封闭引流术", 2, 2, 1, 60, 0, "左足糖尿病足溃疡深达肌腱，感染已控制需清创"),
             // ── 血管外科 ──
-            new Template("下腔静脉滤器置入术", 3, 0, 4, 50, "下肢深静脉血栓合并肺栓塞风险，抗凝禁忌"),
-            new Template("下肢动脉球囊扩张＋支架置入术", 4, 0, 4, 90, "右下肢动脉硬化闭塞，间歇性跛行 100 米，ABI 0.45"),
-            new Template("大隐静脉曲张腔内激光闭合术", 2, 1, 4, 55, "双下肢静脉曲张伴淤积性皮炎，微创闭合"),
-            new Template("动静脉内瘘成形术", 2, 1, 4, 60, "慢性肾衰需长期血透，前臂血管条件可"),
+            new Template("下腔静脉滤器置入术", 3, 0, 4, 50, 0, "下肢深静脉血栓合并肺栓塞风险，抗凝禁忌"),
+            new Template("下肢动脉球囊扩张＋支架置入术", 4, 0, 4, 90, 0, "右下肢动脉硬化闭塞，间歇性跛行 100 米，ABI 0.45"),
+            new Template("大隐静脉曲张腔内激光闭合术", 2, 1, 4, 55, 0, "双下肢静脉曲张伴淤积性皮炎，微创闭合"),
+            new Template("动静脉内瘘成形术", 2, 1, 4, 60, 0, "慢性肾衰需长期血透，前臂血管条件可"),
             // ── 肿瘤外科 ──
-            new Template("胃癌根治术", 4, 2, 1, 200, "胃窦腺癌，术前分期 T3N1M0，需根治性切除"),
-            new Template("腹腔镜结肠癌根治术", 4, 2, 1, 190, "升结肠腺癌，肠镜活检证实，无远处转移"),
-            new Template("腹腔镜直肠癌根治术", 4, 2, 1, 210, "直肠上段腺癌，距肛缘 10cm，需保肛根治"),
-            new Template("腹腔镜探查＋腹膜活检术", 2, 1, 1, 60, "不明原因腹水，影像提示腹膜增厚，需病理明确"),
+            new Template("胃癌根治术", 4, 2, 1, 200, 0, "胃窦腺癌，术前分期 T3N1M0，需根治性切除"),
+            new Template("腹腔镜结肠癌根治术", 4, 2, 1, 190, 0, "升结肠腺癌，肠镜活检证实，无远处转移"),
+            new Template("腹腔镜直肠癌根治术", 4, 2, 1, 210, 0, "直肠上段腺癌，距肛缘 10cm，需保肛根治"),
+            new Template("腹腔镜探查＋腹膜活检术", 2, 1, 1, 60, 0, "不明原因腹水，影像提示腹膜增厚，需病理明确"),
             // ── 小儿外科 ──
-            new Template("小儿疝囊高位结扎术", 2, 1, 1, 40, "右侧腹股沟斜疝反复嵌顿，1 岁 3 月，需手术"),
-            new Template("小儿阑尾切除术", 2, 2, 1, 50, "小儿急性阑尾炎，发热伴右下腹压痛"),
-            new Template("隐睾下降固定术", 2, 1, 1, 55, "左侧隐睾，2 岁仍未下降至阴囊"),
-            new Template("小儿清创缝合术", 1, 2, 1, 35, "额部裂伤 3cm，需全麻下清创缝合")
+            new Template("小儿疝囊高位结扎术", 2, 1, 1, 40, 0, "右侧腹股沟斜疝反复嵌顿，1 岁 3 月，需手术"),
+            new Template("小儿阑尾切除术", 2, 2, 1, 50, 0, "小儿急性阑尾炎，发热伴右下腹压痛"),
+            new Template("隐睾下降固定术", 2, 1, 1, 55, 1, "左侧隐睾，2 岁仍未下降至阴囊"),
+            new Template("小儿清创缝合术", 1, 2, 1, 35, 0, "额部裂伤 3cm，需全麻下清创缝合")
     );
 
-    private record Template(String name, int level, int incision, int anesthesia, int minutes, String reason) {
+    /**
+     * @param gender 性别适配：0-不限 / 1-仅男 / 2-仅女（男性专属术式前列腺、包皮、睾丸等标 1，
+     *               排台时按患者性别过滤，避免女性患者排上男性专属术式）
+     */
+    private record Template(String name, int level, int incision, int anesthesia, int minutes, int gender, String reason) {
     }
 
     private final BizSimProperties props;
@@ -371,7 +375,7 @@ public class OperationTheatreService {
                 notes.add("外科各科在院名单里没有可排台的患者");
                 break;
             }
-            Template t = templateFor(cand.team(), today.size());
+            Template t = templateFor(cand.team(), today.size(), genderOf(cand.admission()));
             boolean emergency = night
                     || java.util.concurrent.ThreadLocalRandom.current().nextDouble() < c.getEmergencyRate();
             Slot slot = pickSlot(occ, cand, t, now, night, emergency, anesLoad);
@@ -430,7 +434,7 @@ public class OperationTheatreService {
                 break;
             }
             used.put(cand.admission().path("admissionId").asLong(), true);
-            Template t = templateFor(cand.team(), i);
+            Template t = templateFor(cand.team(), i, genderOf(cand.admission()));
             LocalDateTime s = now.plusMinutes(offsets[i][0]);
             LocalDateTime e = now.plusMinutes(offsets[i][1]);
             Slot slot = new Slot(rooms.get(i), s, e, false, anesthes.get(i % anesthes.size()));
@@ -486,7 +490,7 @@ public class OperationTheatreService {
                 notes.add("在院名单不够，历史台补到 " + today.size() + " 台为止");
                 break;
             }
-            Template t = templateFor(cand.team(), today.size());
+            Template t = templateFor(cand.team(), today.size(), genderOf(cand.admission()));
             Slot slot = pickSlotBetween(occ, cand, t, dayStart, cut, rooms, gap, anesLoad);
             if (slot == null) {
                 break;     // 今天的间位已经排满
@@ -1519,20 +1523,35 @@ public class OperationTheatreService {
         return cfg().anesthetistList();
     }
 
-    /** 术式按科室挑：普外做切开引流，心胸外科做胸腔引流——同一个科别里乱开会被查。 */
-    private Template templateFor(BizSimProperties.Operation.Team team, int index) {
+    /**
+     * 术式按科室挑：普外做切开引流，心胸外科做胸腔引流——同一个科别里乱开会被查。
+     * 同时按患者性别过滤：男性专属术式（前列腺、包皮、睾丸等）不排给女性患者，反之亦然；
+     * 性别未知（0/9）时不限。
+     *
+     * @param gender 患者性别（1-男 2-女，其余按不限处理）
+     */
+    private Template templateFor(BizSimProperties.Operation.Team team, int index, int gender) {
         List<String> ops = team.opList();
-        if (ops.isEmpty()) {
-            return TEMPLATES.get(index % TEMPLATES.size());
+        List<Template> matched = TEMPLATES.stream()
+                .filter(t -> ops.isEmpty() || ops.contains(t.name()))
+                .filter(t -> t.gender() == 0 || t.gender() == gender)
+                .toList();
+        if (!matched.isEmpty()) {
+            return matched.get(index % matched.size());
         }
-        String name = ops.get(index % ops.size());
-        for (Template t : TEMPLATES) {
-            if (t.name().equals(name)) {
-                return t;
-            }
+        // 团队术式全是与患者性别相悖的专属术式（如女性患者分到全男专属的团队）：退回不限性别术式
+        List<Template> neutral = TEMPLATES.stream().filter(t -> t.gender() == 0).toList();
+        if (!neutral.isEmpty()) {
+            return neutral.get(index % neutral.size());
         }
-        log.warn("团队术式「{}」不在目录里，按全局目录轮转（{}）", name, team.getDeptName());
+        log.warn("团队术式与性别都不匹配，按全局目录轮转（{}）", team.getDeptName());
         return TEMPLATES.get(index % TEMPLATES.size());
+    }
+
+    /** 患者性别码值（1-男 2-女）；节点缺失或未知（0/9）时按 0 不限处理，不把专属术式硬筛掉。 */
+    private int genderOf(JsonNode admission) {
+        int g = admission.path("gender").asInt(0);
+        return g == 1 || g == 2 ? g : 0;
     }
 
     private List<JsonNode> records(JsonNode page) {

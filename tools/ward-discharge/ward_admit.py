@@ -4,8 +4,8 @@
 每个床位一套完整动作（全部走 HIS 业务接口）：
   入院登记 → 入院记录 + 首次病程 → 住院日床位费/护理费 → 每日三测(体温单批量录入)
 
-医嘱默认不开：HIS 对医嘱开立强制"医生本人软签 PIN"，演示账号仍是系统下发的初始
-口令且被服务端拒绝，代签需先改医生签名 PIN（属账号凭据动作），加 --with-orders 才尝试。
+医嘱默认不开：医嘱开立强制"医生本人软签 PIN"，PIN 统一为 his_env.SIGN_PIN（246813），
+护士校对还需本人持有签名证书，故只在 --with-orders 时尝试。
 
 入院时间落在最近若干天的 8:00-17:00，不集中到今天，避免"一天收 300 人"的假象。
 
@@ -28,9 +28,10 @@ import ward_sweep as sw  # noqa: E402
 q = sw.q
 his = sw.his_call
 db = sw.db
+import his_env  # noqa: E402
 
 WITH_ORDERS = False   # 医嘱需医生本人签名 PIN（--with-orders 开启）
-SIGN_PIN = "123456"   # 系统下发的初始签名 PIN
+SIGN_PIN = his_env.SIGN_PIN   # 全库统一 246813，见 his_env.py
 
 # 各科室常见入院诊断（按科室名兜底，真实数据优先取该科室历史诊断）
 DX_FALLBACK = {
@@ -257,9 +258,8 @@ def admit_one(patient, bed, doctor, nurse, dept_name_, days_back):
         return False, "入院记录失败：" + str(r1.get("message")), None, None, None
     save_record(dict(rec, recordType=2, recordTitle="首次病程记录",
                      recordTime=(admit_time + dt.timedelta(hours=2)).isoformat(timespec="seconds")), toks)
-    # 医嘱：HIS 软签要求医生本人签名 PIN，且初始 PIN 被强制改密，演示账号无法代签，
-    # 因此默认不开医嘱（--with-orders 可试，失败会被记录但不影响入院）。
-    order_note = "无医嘱(签名PIN未改密)"
+    # 医嘱：软签用 his_env.SIGN_PIN（246813），护士校对要求本人持证，故默认不开。
+    order_note = "无医嘱(默认不开)"
     if WITH_ORDERS:
         for items, otype in ((LONG_ORDERS, 1), (random.sample(TEMP_ORDERS, 2), 2)):
             ob = dict(admissionId=admission_id, orderType=otype, source=1, pin=SIGN_PIN,

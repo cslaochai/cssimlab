@@ -37,7 +37,10 @@ snowflake.seq = 0
 
 
 def archive(rows, reason, way=4, max_days=12):
-    """把一批在院记录按"出院"归档（写出院登记、回写住院日、退床），保留全部历史行。"""
+    """把一批在院记录按"出院"归档（写出院登记、回写住院日、退床），保留全部历史行。
+
+    单号用 DAR（Archive）前缀，避开 HIS 自己按 DIS+日期+序号 生成的号段，防止撞唯一键。
+    """
     if not rows:
         return 0
     con = sw.db()
@@ -52,7 +55,7 @@ def archive(rows, reason, way=4, max_days=12):
                         discharge_doctor_id, discharge_diagnosis, discharge_status, discharge_way, death_flag,
                         discharge_summary, create_by, create_time)
                        values(%s,%s,%s,%s,%s,%s,%s,1,%s,0,%s,'超级管理员',now())""",
-                    (snowflake(), f"DIS{dt.date.today():%Y%m%d}{seq:03d}", r["admission_id"], r["patient_id"], out,
+                    (snowflake(), f"DAR{dt.date.today():%Y%m%d}{seq:03d}", r["admission_id"], r["patient_id"], out,
                      r["admit_doctor_id"], r["dx"] or "症状好转", way, reason))
         cur.execute("update biz_admission set admit_status=0, discharge_time=%s where admission_id=%s",
                     (out, r["admission_id"]))

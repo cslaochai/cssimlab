@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
 """床位一致性修复：出院不回床、在院不占床这两类脏状态，按 releaseBed/占用口径对齐。"""
+import os
+import sys
+
 import pymysql
 
-c = pymysql.connect(host='192.168.88.132', port=3306, user='xz_feng', password='Feng123456!',
-                    database='hn_biz_his', charset='utf8mb4', cursorclass=pymysql.cursors.DictCursor)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import his_env  # noqa: E402
+
+c = pymysql.connect(**dict(his_env.DB, cursorclass=pymysql.cursors.DictCursor))
 cur = c.cursor()
 
 # 1) 床位仍挂着已出院患者 -> 释放

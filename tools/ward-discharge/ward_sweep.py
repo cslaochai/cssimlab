@@ -28,11 +28,13 @@ import pymysql
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "edge-data-seeder"))
 import sessions  # noqa: E402
+import his_env  # noqa: E402
 
-DB = dict(host="192.168.88.132", port=3306, user="xz_feng", password="Feng123456!",
-          database="hn_biz_his", charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor)
+# 库地址/口令/签名 PIN 全部来自 his_env.py，本文件不再出现字面量
+DB = dict(his_env.DB, cursorclass=pymysql.cursors.DictCursor)
 
 # 科室标准住院日（三级医院平均住院日管理口径，非临床判决）
 STD_DAYS = {
@@ -66,7 +68,9 @@ def db():
 
 
 def q(sql, args=None):
-    cur = db().cursor()
+    con = db()
+    con.rollback()   # 刷新只读快照，否则看不到 HIS 刚写入的数据（RR 隔离）
+    cur = con.cursor()
     cur.execute(sql, args)
     return cur.fetchall()
 

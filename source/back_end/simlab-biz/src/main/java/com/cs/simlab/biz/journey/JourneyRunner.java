@@ -19,7 +19,9 @@ import org.slf4j.LoggerFactory;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -43,6 +45,10 @@ public final class JourneyRunner {
     /** chaipay 网关（扫码收款）；关掉或没配就是纯现金收费。 */
     private final JsonHttp chaipay;
     private final java.util.Random random = new java.util.Random();
+
+    /** 药房在架可用药品集合，5 分钟复用一次，避免每开一张方都翻一遍库存。 */
+    private volatile Set<Long> stockedDrugIds;
+    private volatile long stockedDrugIdsAt;
 
     public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
                          RolePool pool, MetricsRegistry metrics, MssInsuranceClient insurance) {
@@ -1076,6 +1082,11 @@ public final class JourneyRunner {
         }
         List<MasterDataService.Drug> western = dispensible(master.westernCatalog(admin));
         List<MasterDataService.Drug> patent = dispensible(master.patentCatalog(admin));
+        // 只开药房真有在架批次的药：建批接口对药房岗是 403，随机到没铺库存的药只会被剔掉，
+        // 表现就是"病历写了但没处方"。先按库存收口，再让 ensureDrugStock 管补货。
+        Set<Long> stocked = stockedDrugIds(pharmacist);
+        western = filterStocked(western, stocked);
+        patent = filterStocked(patent, stocked);
         if (western.isEmpty() && patent.isEmpty()) {
             // 目录接口不可用：退回 yml 配置的单味药，别把整条动线停掉
             MasterDataService.Drug fallback = master.drug(admin);
@@ -1108,8 +1119,13 @@ public final class JourneyRunner {
             for (MasterDataService.Drug d : plan.drugs()) {
                 String err = ensureDrugStock(pharmacist, d);
                 if (err != null) {
-                    log.warn("备药失败，放弃 {}：{}", d.name(), err);
-                    continue;
+                    // 补货接口没权限/失败，但药房还有现成可用量时不该把药摘掉
+                    StockPick pick = validStock(pharmacist, d);
+                    if (pick == null || pick.available() <= 0) {
+                        log.warn("备药失败，放弃 {}：{}", d.name(), err);
+                        continue;
+                    }
+                    log.warn("补货失败但仍有在架库存，继续开 {}：{}", d.name(), err);
                 }
                 ok.add(d);
             }
@@ -1219,6 +1235,67 @@ public final class JourneyRunner {
             }
         }
         return null;
+    }
+
+    /** 药房当前有在架可用量的药品 id 集合；接口失败时返回空集合（调用方保留全目录兜底）。 */
+    private Set<Long> stockedDrugIds(RoleSession pharmacist) {
+        if (pharmacist == null) {
+            return Set.of();
+        }
+        if (stockedDrugIds != null && System.currentTimeMillis() - stockedDrugIdsAt < 5 * 60_000L) {
+            return stockedDrugIds;
+        }
+        Set<Long> ids = new HashSet<>();
+        java.time.LocalDate today = java.time.LocalDate.now();
+        for (int page = 1; page <= 5; page++) {
+            ObjectNode q = http.mapper().createObjectNode();
+            q.put("stockRoom", 2);
+            q.put("pageNum", page);
+            q.put("pageSize", 200);
+            CallResult list = call("查库存", "/pharmacy/stockListPage", pharmacist, q);
+            if (!ok(list)) {
+                break;
+            }
+            JsonNode records = list.data().path("records");
+            int seen = 0;
+            for (JsonNode r : records) {
+                seen++;
+                if (r.path("stockStatus").asInt(1) != 1 || r.path("availableQuantity").asDouble(0) <= 0) {
+                    continue;
+                }
+                String expiry = r.path("expiryDate").asText("");
+                if (expiry.length() >= 10
+                        && java.time.LocalDate.parse(expiry.substring(0, 10)).isBefore(today)) {
+                    continue;
+                }
+                long id = r.path("drugId").asLong();
+                if (id > 0) {
+                    ids.add(id);
+                }
+            }
+            if (seen < 200) {
+                break;
+            }
+        }
+        if (!ids.isEmpty()) {
+            stockedDrugIds = ids;
+            stockedDrugIdsAt = System.currentTimeMillis();
+        }
+        return stockedDrugIds == null ? ids : stockedDrugIds;
+    }
+
+    private List<MasterDataService.Drug> filterStocked(List<MasterDataService.Drug> catalog, Set<Long> stocked) {
+        if (catalog.isEmpty() || stocked == null || stocked.isEmpty()) {
+            return catalog;
+        }
+        List<MasterDataService.Drug> out = new ArrayList<>();
+        for (MasterDataService.Drug d : catalog) {
+            if (stocked.contains(d.id())) {
+                out.add(d);
+            }
+        }
+        // 库存口径对不上时不要把处方池清空，宁可退回全目录
+        return out.isEmpty() ? catalog : out;
     }
 
     /** 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。 */

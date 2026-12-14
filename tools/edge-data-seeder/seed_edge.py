@@ -18,7 +18,7 @@ SIG_FILE = os.path.join(W, "signature.txt")
 if not os.path.exists(SIG_FILE):
     open(SIG_FILE, "w").write(png_signature())
 SIG = open(SIG_FILE).read().strip()
-PIN = "246813"
+PIN = os.environ.get("HIS_SIGN_PIN", "246813")   # 全库统一签名 PIN，与 ward-discharge/his_env.py 同源
 
 DB = dict(host=os.environ.get("CS_SIM_DB_HOST", "192.168.88.132"),
           port=int(os.environ.get("CS_SIM_DB_PORT", "3306")),

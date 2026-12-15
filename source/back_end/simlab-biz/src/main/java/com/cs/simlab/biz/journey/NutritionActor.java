@@ -258,7 +258,7 @@ public final class NutritionActor {
         ObjectNode b = OM.createObjectNode();
         b.put("consultationId", consultationId);
         b.put("conclusion", conclusion);
-        b.put("consultTime", LocalDateTime.now().format(TS));
+        // consultTime 不传：DTO 是 LocalDateTime，HIS 侧没填就取当前时间，自己拼字符串反而过不了反序列化。
         return act("CONSULT_FINISH", "/patient/inpatient/nutrition/consultFinish", token, b);
     }
 

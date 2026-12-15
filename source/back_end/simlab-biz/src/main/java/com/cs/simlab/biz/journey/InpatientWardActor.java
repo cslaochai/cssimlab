@@ -293,7 +293,11 @@ public final class InpatientWardActor {
         standing.put("remark", "入院长期医嘱：护理级别、饮食、吸氧");
         ArrayNode si = standing.putArray("items");
         si.add(item(5, "NUR-L1", "一级护理", "日", 1, "40.00", "qd", "其他"));
-        si.add(item(9, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
+        // 膳食医嘱按 10（临床营养）开：HIS 在校对通过时才把营养医嘱派生为膳食方案，
+        // 营养科工作台上的「待接收」就是这么来的。挂成 9（其他）只会产生一条计费项，
+        // 营养科永远收不到单——这正是之前膳食医嘱执行页只有存量、没有在途单据的原因。
+        String[] diet = dietOrderOf(ctx.diagnosisName);
+        si.add(item(10, diet[0], diet[1], "日", 1, "12.00", "qd", "口服"));
         si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
 
         ObjectNode temp = http.mapper().createObjectNode();
@@ -546,7 +550,12 @@ public final class InpatientWardActor {
      * 列表受科室数据范围约束，查不到时返回 NOT_FOUND，由状态机按连续失败次数兜底，不单次判死。
      */
     public HisState fetchHisState(WardContext ctx) {
-        RoleSession nurse = pool.one("nurse");
+        // 必须用该住院所在科室的护士：住院列表按「本科室」数据范围过滤，轮转取到的别科护士
+        // 只会看到本科室的单子，回读永远是「未查到住院单」。
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
+        if (nurse == null) {
+            nurse = pool.one("nurse");
+        }
         if (nurse == null) {
             return HisState.UNKNOWN;
         }
@@ -789,6 +798,32 @@ public final class InpatientWardActor {
     }
 
     // ── 小工具 ──────────────────────────────────────────────
+
+    /**
+     * 按诊断挑一条膳食医嘱：{医嘱项编码, 医嘱项名称}。
+     *
+     * <p>名称要能被 HIS 的 {@code NutritionRules.guessDietCode} 认出来（按名称关键字识别饮食类型），
+     * 否则派生出来的方案会落到「待指定饮食」，营养科收不了单——所以这里只用能识别的标准叫法。
+     */
+    private static String[] dietOrderOf(String diagnosis) {
+        String dx = diagnosis == null ? "" : diagnosis;
+        if (dx.contains("糖尿") || dx.contains("血糖")) {
+            return new String[]{"DIET-DM", "糖尿病饮食"};
+        }
+        if (dx.contains("肾") || dx.contains("尿毒症")) {
+            return new String[]{"DIET-KID", "肾病低蛋白饮食"};
+        }
+        if (dx.contains("痛风") || dx.contains("尿酸")) {
+            return new String[]{"DIET-GOUT", "痛风饮食"};
+        }
+        if (dx.contains("胃") || dx.contains("食管") || dx.contains("胰腺")) {
+            return new String[]{"DIET-SFT", "软食"};
+        }
+        if (dx.contains("心") || dx.contains("冠") || dx.contains("高血压")) {
+            return new String[]{"DIET-LS", "低盐低脂饮食"};
+        }
+        return new String[]{"DIET-NM", "普通饮食"};
+    }
 
     private static int shiftOf(LocalDateTime at) {
         int hour = at.getHour();

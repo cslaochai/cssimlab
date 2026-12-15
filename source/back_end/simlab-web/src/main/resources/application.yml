@@ -299,6 +299,30 @@ cs-sim:
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
 
+  # ───────────── 营养科链路：筛查 → 膳食医嘱 → 营养科接收 → 订餐 → 配餐/配送/签收 → 会诊 → 月报 ─────────────
+  # 患者来源只有一处：住院状态机落库的在途实例。护士入院 24 小时内做 NRS2002 筛查，护士长
+  # 对高风险患者发起营养会诊，营养师接诊给结论；膳食方案由护士登记、营养科接收后才配餐。
+  # 双向转诊归门诊办管理员（10035）：本院只授给它，医生连登记按钮都没有。
+  nutrition:
+    enabled: true                 # 总开关
+    auto: true                    # 开机自动巡检
+    tick-minutes: 3               # 巡检间隔：一轮只推进一档
+    nutrition-dept-id: 19580093   # 营养科
+    max-patients-per-round: 3     # 每轮最多处理几位在院患者
+    consult-extra-ratio: 0.15     # 低风险患者里也造几单会诊的比例
+    diet-accept-ratio: 0.85       # 膳食方案被营养科接收的比例，其余按类型不符退回
+    meal-generate-hour: 5         # 每天几点之后才生成当日餐单
+    meal-advance-per-round: 60    # 单轮最多推进多少条餐单状态
+    stats-hour: 6                 # 每天几点之后生成当月营养指标
+    stop-on-discharge: true       # 患者出院后营养科停餐
+    referral-enabled: true        # 双向转诊开关
+    referral-per-round-ratio: 0.45  # 每轮新开一单的概率
+    referral-up-ratio: 0.6        # 上转（转上级医院）占比，其余下转社区
+    referral-audit-minutes: 3     # 登记后多久由门诊办确认
+    referral-finish-minutes: 8    # 确认后多久完成
+    referral-cancel-ratio: 0.12   # 取消比例（家属放弃 / 对方无床）
+    cooldown-minutes: 15          # 单步失败冷却
+
   # ───────────── 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡 ─────────────
   # 急诊不是一口气跑完的门诊：登记完要候诊，候诊期间可能复评上调分级，接诊后分四条出口，
   # 留观还要跨小时占床。所以按 tick 轮次推进，临床事实以 HIS 为准，仿真侧只存编排上下文。

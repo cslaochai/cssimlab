@@ -138,6 +138,35 @@ public final class InpatientDayScenarios {
         long bedId = bed.path("bedId").asLong();
         String bedNo = bed.path("bedNo").asText("");
 
+        // 本科室没床、床位退到别的科室时，护士/医生一并切到该科室。
+        // HIS 的住院单、医嘱、护理文书都按「本科室」数据范围过滤，拿原科室的 token 去查，单据一律看不见。
+        RoleSession deptNurse = pool.wardNurseFor(deptId);
+        RoleSession deptDoctor = pool.doctorByDept(deptId);
+        if (deptNurse != null || deptDoctor != null) {
+            if (deptNurse != null) {
+                nurse = deptNurse;
+                registrar = nurse;
+            }
+            if (deptDoctor != null) {
+                doctor = deptDoctor;
+            }
+            if (certSeeder != null && itadmin != null) {
+                try {
+                    doctorCert = certSeeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(),
+                            doctor.deptId(), "");
+                    nurseCert = certSeeder.ensureIssued(itadmin, nurse.employeeId(), nurse.realName(),
+                            nurse.deptId(), "");
+                    cert.put("doctor", doctor.realName());
+                    cert.put("nurse", nurse.realName());
+                    cert.put("doctorCert", doctorCert);
+                    cert.put("nurseCert", nurseCert);
+                    cert.put("status", doctorCert && nurseCert ? "OK" : "WARN");
+                } catch (Exception e) {
+                    cert.put("error", e.getMessage());
+                }
+            }
+        }
+
         // ── 2. 建档 → 入院 ──
         PersonaCard persona = createPatient(cashier, steps);
         if (persona == null) {
@@ -308,6 +337,34 @@ public final class InpatientDayScenarios {
         out.put("wardName", wardName);
         out.put("bedNo", bedNo);
 
+        // 本科室没床、床位退到别的科室时，护士/医生一并切到该科室：
+        // 医嘱校对、护理文书都按「本科室」数据范围过滤，拿原科室的 token 查不到该住院的单据。
+        RoleSession deptNurse = pool.wardNurseFor(deptId);
+        RoleSession deptDoctor = pool.doctorByDept(deptId);
+        if (deptNurse != null || deptDoctor != null) {
+            if (deptNurse != null) {
+                nurse = deptNurse;
+            }
+            if (deptDoctor != null) {
+                doctor = deptDoctor;
+            }
+            if (certSeeder != null && itadmin != null) {
+                try {
+                    doctorCert = certSeeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(),
+                            doctor.deptId(), "");
+                    nurseCert = certSeeder.ensureIssued(itadmin, nurse.employeeId(), nurse.realName(),
+                            nurse.deptId(), "");
+                    cert.put("doctor", doctor.realName());
+                    cert.put("nurse", nurse.realName());
+                    cert.put("doctorCert", doctorCert);
+                    cert.put("nurseCert", nurseCert);
+                    cert.put("status", doctorCert && nurseCert ? "OK" : "WARN");
+                } catch (Exception e) {
+                    cert.put("error", e.getMessage());
+                }
+            }
+        }
+
         // ── 2. 定诊断（按收治科室）→ 住院天数 → 时间轴 ──
         WardDiagnosis.Case wardDiag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName);
         String icdCode = icdCodeInput == null || icdCodeInput.isBlank() ? wardDiag.icd() : icdCodeInput.trim();
@@ -436,7 +493,7 @@ public final class InpatientDayScenarios {
         standing.put("remark", "住院全程医嘱：护理级别、饮食、吸氧");
         ArrayNode si = standing.putArray("items");
         si.add(item(5, "NUR-L1", "一级护理", "日", 1, "40.00", "qd", "其他"));
-        si.add(item(9, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
+        si.add(item(10, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
         si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
         CallResult s = http.post("/patient/inpatient/order/save", doctor.token(), standing.toString());
         Map<String, Object> sst = step("医生开长期医嘱（护理/饮食/吸氧）",
@@ -818,7 +875,7 @@ public final class InpatientDayScenarios {
         standing.put("remark", "入院长期医嘱：护理级别、饮食、吸氧");
         ArrayNode si = standing.putArray("items");
         si.add(item(5, "NUR-L1", "一级护理", "日", 1, "40.00", "qd", "其他"));
-        si.add(item(9, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
+        si.add(item(10, "DIET-LS", "低盐低脂饮食", "日", 1, "12.00", "qd", "口服"));
         si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
 
         ObjectNode temp = http.mapper().createObjectNode();
@@ -1374,3 +1431,4 @@ public final class InpatientDayScenarios {
         }
     }
 }
+

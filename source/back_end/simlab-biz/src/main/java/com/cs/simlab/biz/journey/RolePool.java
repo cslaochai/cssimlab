@@ -71,7 +71,10 @@ public final class RolePool {
             Map.entry("radioaudit", "10030"),
             Map.entry("outpatient", "10035"),
             // 医保结算员：预结算/正式结算/报盘/撤销都要 finance:insurance:edit|delete，收费员没有这几个码
-            Map.entry("insurance", "10027"));
+            Map.entry("insurance", "10027"),
+            // 营养师：膳食方案接收/退回、订餐生成与配餐签收、营养会诊应答、营养指标生成都只授给 10031，
+            // 而且是全院数据范围——营养科管全院各病区的饭，不能像护士那样限本科室。
+            Map.entry("nutritionist", "10031"));
 
     private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
     private final Map<String, Integer> cursor = new LinkedHashMap<>();
@@ -425,6 +428,49 @@ public final class RolePool {
     public RoleSession registrar() {
         RoleSession s = one("registrar");
         return s != null ? s : one("cashier");
+    }
+
+    /**
+     * 本科室护士长（10021）。
+     *
+     * <p>营养会诊的「发起」只授给护士长：护士能登记筛查，但把患者推到营养科会诊这一步是护士长的活儿，
+     * 拿护士的 token 调 {@code ipd:nutrition:consultApply} 会被 HIS 判 403。缺岗位返回 null，
+     * 由调用方记一条缺岗位，不拿医生或管理员顶。
+     */
+    public RoleSession headNurseFor(long deptId) {
+        if (deptId <= 0) {
+            return null;
+        }
+        for (List<RoleSession> list : byRole.values()) {
+            for (RoleSession s : list) {
+                if (s.deptId() == deptId && "10021".equals(s.roleCode())) {
+                    return s;
+                }
+            }
+        }
+        if (props == null || auth == null) {
+            return null;
+        }
+        synchronized (wardNurseByDept) {
+            String user = props.getNurseRoster().getHeadNurses().get(String.valueOf(deptId));
+            if (user == null || user.isBlank()) {
+                return null;
+            }
+            try {
+                RoleSession s = loginAs(http, auth, user, props.getPassword(), "headnurse", "10021", deptId);
+                byRole.computeIfAbsent("headnurse", k -> new ArrayList<>()).add(s);
+                log.info("护士长岗位已就绪：{}（科室 {}）", s.realName(), deptId);
+                return s;
+            } catch (Exception e) {
+                log.warn("科室 {} 护士长登录/切岗失败：{}", deptId, e.getMessage());
+                return null;
+            }
+        }
+    }
+
+    /** 营养师会话（10031，全院数据范围）：营养科侧所有动作都用它。 */
+    public RoleSession nutritionist() {
+        return one("nutritionist");
     }
 
     /** 所有医生会话（10013）：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */

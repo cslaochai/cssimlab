@@ -76,6 +76,11 @@ cs-sim:
       username: tangshi        # 急诊内科 分诊护士 汤诗（opd:emergency:add/edit/reeval）
     - role: erdoctor
       username: zhouhaiyong    # 急诊内科 医生 周海永（opd:emergencyDoctor:edit，接诊/转归）
+    # 营养科链路：筛查/膳食登记护士与护士长、营养科接收与配餐营养师、双向转诊门诊办。
+    # ipd:diet:confirm / ipd:meal:generate / ipd:meal:status / ipd:nutrition:statGenerate
+    # 在 HIS 里只授给「营养师」（10031，全院数据范围），护士与护士长都点不动，所以单独一个岗位。
+    - role: nutritionist
+      username: leilanju       # 营养科 营养师 雷兰菊（193×10031，全院）
     # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
     # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
     # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，

@@ -616,14 +616,26 @@ public final class NurseRosterService {
      * 「同一个人连排六天」；排不上写休，不为了凑人数突破后端规则。
      */
     private Plan solve(Matrix m, Unit unit, LocalDate weekStart, Map<Long, Seed> seeds) {
+        // 本周库中已排的上班格先作基线：休息间隔、周工时、夜班连击都基于真实已有班避让，
+        // 否则重排时看不到本周已有相邻日班，可能给刚上完班的人再接一班，被后端 overlap 整批拒。
+        Map<Long, Baseline> baseline = baselineOf(m);
         Map<Long, NurseState> states = new LinkedHashMap<>();
         for (Nurse n : m.nurses()) {
             NurseState st = new NurseState(n);
-            Seed seed = seeds == null ? null : seeds.get(n.id());
-            if (seed != null) {
-                st.lastEnd = seed.lastEnd();
-                st.lastNightDate = seed.lastNightDate();
-                st.nightStreak = seed.nightStreak();
+            Baseline b = baseline.get(n.id());
+            if (b != null) {
+                st.lastEnd = b.lastEnd();
+                st.lastNightDate = b.lastNightDate();
+                st.nightStreak = b.nightStreak();
+                st.weekMinutes = b.weekMinutes();
+                st.assignedDays = b.assignedDays();
+            } else {
+                Seed seed = seeds == null ? null : seeds.get(n.id());
+                if (seed != null) {
+                    st.lastEnd = seed.lastEnd();
+                    st.lastNightDate = seed.lastNightDate();
+                    st.nightStreak = seed.nightStreak();
+                }
             }
             states.put(n.id(), st);
         }
@@ -772,6 +784,59 @@ public final class NurseRosterService {
                 last = last.minusDays(1);
             }
             out.put(e.getKey(), new Seed(lastEnd.get(e.getKey()), nightDate, streak));
+        }
+        return out;
+    }
+
+    /**
+     * 本周已有上班格 → 每人避让基线（最后一班结束、夜班连击、累计工时、已排天数）。
+     *
+     * <p>与 {@link #seedsOf} 的区别：seeds 读的是上周本单元的尾巴，用于本周初的避让；
+     * 这里读本周矩阵里已经落库的上班格，重排/补草稿时把这些已有班算进当前状态，
+     * 选员才不会在本周已有相邻日班的基础上再排一班。
+     */
+    private Map<Long, Baseline> baselineOf(Matrix m) {
+        Map<Long, Shift> shiftById = new LinkedHashMap<>();
+        for (Shift s : m.shifts()) {
+            shiftById.put(s.id(), s);
+        }
+        Map<Long, Map<LocalDate, Shift>> worked = new LinkedHashMap<>();
+        for (Cell c : m.cells()) {
+            if (c.status() != 1) {
+                continue;
+            }
+            Shift sh = shiftById.get(c.shiftId());
+            if (sh == null) {
+                continue;
+            }
+            worked.computeIfAbsent(c.employeeId(), k -> new LinkedHashMap<>()).put(c.date(), sh);
+        }
+        Map<Long, Baseline> out = new LinkedHashMap<>();
+        for (Map.Entry<Long, Map<LocalDate, Shift>> e : worked.entrySet()) {
+            LocalDateTime lastEnd = null;
+            int minutes = 0;
+            int days = 0;
+            LocalDate lastNight = null;
+            int streak = 0;
+            List<LocalDate> dates = new ArrayList<>(e.getValue().keySet());
+            dates.sort(LocalDate::compareTo);
+            for (LocalDate d : dates) {
+                Shift sh = e.getValue().get(d);
+                LocalDateTime end = LocalDateTime.of(d, sh.end());
+                if (!sh.end().isAfter(sh.start())) {
+                    end = end.plusDays(1);
+                }
+                if (lastEnd == null || end.isAfter(lastEnd)) {
+                    lastEnd = end;
+                }
+                minutes += sh.minutes();
+                days++;
+                if (sh.night()) {
+                    streak = lastNight != null && lastNight.equals(d.minusDays(1)) ? streak + 1 : 1;
+                    lastNight = d;
+                }
+            }
+            out.put(e.getKey(), new Baseline(lastEnd, lastNight, streak, minutes, days));
         }
         return out;
     }
@@ -1213,6 +1278,11 @@ public final class NurseRosterService {
     }
 
     record Seed(LocalDateTime lastEnd, LocalDate lastNightDate, int nightStreak) {
+    }
+
+    /** 本周已有上班格汇总出的避让基线。 */
+    record Baseline(LocalDateTime lastEnd, LocalDate lastNightDate, int nightStreak,
+                    int weekMinutes, int assignedDays) {
     }
 
     record BatchResult(int created, String error) {

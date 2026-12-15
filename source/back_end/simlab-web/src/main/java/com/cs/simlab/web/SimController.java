@@ -42,6 +42,7 @@ public class SimController {
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
     private final MerchantOnboardService merchantOnboard;
+    private final NutritionService nutrition;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -52,7 +53,7 @@ public class SimController {
                          InpatientWardService wardService, EmergencyService emergencyService,
                          BagNurseService bagNurse,
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
-                         MerchantOnboardService merchantOnboard,
+                         MerchantOnboardService merchantOnboard, NutritionService nutrition,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -67,6 +68,7 @@ public class SimController {
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
         this.merchantOnboard = merchantOnboard;
+        this.nutrition = nutrition;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -481,6 +483,34 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", wardService.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 营养科链路：只读看板（在跑什么、今天产了多少）。 */
+    @GetMapping("/nutrition/status")
+    public Map<String, Object> nutritionStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", nutrition.status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 营养科链路：手动推一轮，仅 IDE/直连联调用——观察台不暴露这个按钮。 */
+    @PostMapping("/nutrition/sweep")
+    public Map<String, Object> nutritionSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", nutrition.sweep());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

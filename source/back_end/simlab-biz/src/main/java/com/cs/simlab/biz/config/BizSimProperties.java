@@ -103,6 +103,9 @@ public class BizSimProperties {
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
+    /** 营养科链路：在院患者的筛查→膳食方案→营养科接收→订餐生成→配餐配送签收→会诊→月报，外加双向转诊。 */
+    private Nutrition nutrition = new Nutrition();
+
     /** 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡，跨轮次推进。 */
     private Emergency emergency = new Emergency();
 
@@ -184,6 +187,14 @@ public class BizSimProperties {
 
     public void setInpatientWard(InpatientWard inpatientWard) {
         this.inpatientWard = inpatientWard;
+    }
+
+    public Nutrition getNutrition() {
+        return nutrition;
+    }
+
+    public void setNutrition(Nutrition nutrition) {
+        this.nutrition = nutrition;
     }
 
     public Emergency getEmergency() {
@@ -2206,6 +2217,91 @@ public class BizSimProperties {
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
         public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
+    }
+
+    /**
+     * 营养科链路参数。
+     *
+     * <p>营养科不自己造病人：源头是病房里在院的人。护士入院 24 小时内做完 NRS2002 筛查，
+     * 高风险的人由护士长发起营养会诊、营养师接诊给结论；同时按病情下达膳食医嘱，营养科接收后
+     * 按餐次生成订餐单，配餐→配送→签收逐级推进，月底出营养指标。双向转诊走门诊办管理员。
+     *
+     * <p>所有状态一律回读 HIS，仿真侧只留「这一轮推了哪一步」的痕迹。
+     */
+    public static class Nutrition {
+        /** 总开关：关掉就不产生任何营养科单据。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：一轮只推一档，跟住院状态机的节奏一致。 */
+        private int tickMinutes = 3;
+        /** 营养科（会诊接收科室）ID。 */
+        private long nutritionDeptId = 19580093L;
+        /** 每轮最多处理几位在院患者。 */
+        private int maxPatientsPerRound = 3;
+        /** 低风险（NRS2002 <3 分）患者里也造几单会诊的比例：临床上会诊不全看评分。 */
+        private double consultExtraRatio = 0.15;
+        /** 膳食方案被营养科接收的比例，其余按「饮食类型与病情不符」退回。 */
+        private double dietAcceptRatio = 0.85;
+        /** 每天几点之后才生成当日餐单（食堂早上开火）。 */
+        private int mealGenerateHour = 5;
+        /** 单轮最多推进多少条餐单状态：一次推太多会把待配餐/已配送的中间态冲掉。 */
+        private int mealAdvancePerRound = 60;
+        /** 每天几点之后生成当月营养指标。 */
+        private int statsHour = 6;
+        /** 患者出院（仿真实例收尾）时停掉膳食方案：人走了还接着送饭是错的。 */
+        private boolean stopOnDischarge = true;
+        /** 双向转诊开关。 */
+        private boolean referralEnabled = true;
+        /** 每轮新开转诊单的概率：转诊是低频事件，不必每轮都有。 */
+        private double referralPerRoundRatio = 0.45;
+        /** 上转（转上级医院）占比，其余按下转社区。 */
+        private double referralUpRatio = 0.6;
+        /** 转诊单登记后多少分钟由门诊办确认。 */
+        private int referralAuditMinutes = 3;
+        /** 确认后多少分钟完成（患者到对方机构接诊）。 */
+        private int referralFinishMinutes = 8;
+        /** 转诊单被取消（家属不去了 / 对方无床）的比例。 */
+        private double referralCancelRatio = 0.12;
+        /** 单步动作失败后的冷却（分钟）：别每轮都撞同一个报错。 */
+        private int cooldownMinutes = 15;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public long getNutritionDeptId() { return nutritionDeptId; }
+        public void setNutritionDeptId(long nutritionDeptId) { this.nutritionDeptId = nutritionDeptId; }
+        public int getMaxPatientsPerRound() { return maxPatientsPerRound; }
+        public void setMaxPatientsPerRound(int maxPatientsPerRound) { this.maxPatientsPerRound = maxPatientsPerRound; }
+        public double getConsultExtraRatio() { return consultExtraRatio; }
+        public void setConsultExtraRatio(double consultExtraRatio) { this.consultExtraRatio = consultExtraRatio; }
+        public double getDietAcceptRatio() { return dietAcceptRatio; }
+        public void setDietAcceptRatio(double dietAcceptRatio) { this.dietAcceptRatio = dietAcceptRatio; }
+        public int getMealGenerateHour() { return mealGenerateHour; }
+        public void setMealGenerateHour(int mealGenerateHour) { this.mealGenerateHour = mealGenerateHour; }
+        public int getMealAdvancePerRound() { return mealAdvancePerRound; }
+        public void setMealAdvancePerRound(int mealAdvancePerRound) { this.mealAdvancePerRound = mealAdvancePerRound; }
+        public int getStatsHour() { return statsHour; }
+        public void setStatsHour(int statsHour) { this.statsHour = statsHour; }
+        public boolean isStopOnDischarge() { return stopOnDischarge; }
+        public void setStopOnDischarge(boolean stopOnDischarge) { this.stopOnDischarge = stopOnDischarge; }
+        public boolean isReferralEnabled() { return referralEnabled; }
+        public void setReferralEnabled(boolean referralEnabled) { this.referralEnabled = referralEnabled; }
+        public double getReferralPerRoundRatio() { return referralPerRoundRatio; }
+        public void setReferralPerRoundRatio(double referralPerRoundRatio) { this.referralPerRoundRatio = referralPerRoundRatio; }
+        public double getReferralUpRatio() { return referralUpRatio; }
+        public void setReferralUpRatio(double referralUpRatio) { this.referralUpRatio = referralUpRatio; }
+        public int getReferralAuditMinutes() { return referralAuditMinutes; }
+        public void setReferralAuditMinutes(int referralAuditMinutes) { this.referralAuditMinutes = referralAuditMinutes; }
+        public int getReferralFinishMinutes() { return referralFinishMinutes; }
+        public void setReferralFinishMinutes(int referralFinishMinutes) { this.referralFinishMinutes = referralFinishMinutes; }
+        public double getReferralCancelRatio() { return referralCancelRatio; }
+        public void setReferralCancelRatio(double referralCancelRatio) { this.referralCancelRatio = referralCancelRatio; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }
 
     /**

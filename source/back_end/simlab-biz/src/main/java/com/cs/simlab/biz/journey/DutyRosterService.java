@@ -73,6 +73,11 @@ public final class DutyRosterService {
         this.wideReader = session;
     }
 
+    /** 读单元规则表（连续夜班上限）用的账号：归口排班人与审核人都不一定有 planRule:list。 */
+    public void setRuleReader(RoleSession session) {
+        this.gate.setRuleReader(session);
+    }
+
     /** 排班账号按「账号 + 角色 + 科室」缓存：一条线的排班与审核共用同一批登录。 */
     private final Map<String, RoleSession> sessions = new HashMap<>();
 

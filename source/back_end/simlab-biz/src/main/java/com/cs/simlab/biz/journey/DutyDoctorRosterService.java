@@ -83,6 +83,11 @@ public final class DutyDoctorRosterService {
 
     // ───────────────────────── 对外入口 ─────────────────────────
 
+    /** 读单元规则表用的账号（科室排班员没有 planRule:list）。 */
+    public void setRuleReader(RoleSession session) {
+        this.gate.setRuleReader(session);
+    }
+
     /** 后台跑：HTTP 触发不能等整周，起一条虚拟线程，进度走 status()。 */
     public Map<String, Object> runAsync() {
         if (!props.getDutyDoctor().isEnabled()) {

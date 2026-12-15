@@ -236,6 +236,40 @@ public class EmergencyService {
                         "对账：HIS 已闭环，实例收尾", null, null));
                 return;
             }
+            // HIS 是唯一事实源：HIS 的状态已经走到前面、本地阶段还落在后面时，直接跟过去。
+            // 会出现这种"本地落后"的情形：人工在 HIS 里接诊了、另一个实例先抢到了、进程重启把上下文丢了。
+            // 不跟的话，本地就会拿旧阶段一直重打接口（接诊被拒"已由 XX 接诊"、留观被拒"已在留观"），
+            // 单子卡在原地，而 HIS 那边其实早就在往下走了。
+            String hisStage = switch (hisStatus) {
+                case 1 -> EmergencyActor.STAGE_WAITING;
+                case 2 -> EmergencyActor.STAGE_ACCEPTED;
+                case 3 -> EmergencyActor.STAGE_OBSERVED;
+                default -> null;
+            };
+            if (hisStage != null && !isTerminal(v.stage) && stageRank(hisStage) > stageRank(v.stage)) {
+                String from = stageText(v.stage);
+                v.stage = hisStage;
+                // 医生姓名也以 HIS 为准：本地记的是"谁去点的按钮"，跟真接诊的大夫不是一回事
+                String hisDoctor = row.path("doctorName").asText("");
+                if (!hisDoctor.isBlank()) {
+                    v.doctorName = hisDoctor;
+                }
+                if (stageRank(hisStage) >= stageRank(EmergencyActor.STAGE_ACCEPTED)
+                        && (v.acceptedAt == null || v.acceptedAt.isBlank())) {
+                    v.acceptedAt = LocalDateTime.now().format(TS);
+                }
+                if (EmergencyActor.STAGE_OBSERVED.equals(hisStage)
+                        && (v.observedAt == null || v.observedAt.isBlank())) {
+                    LocalDateTime obs = parseAnyTs(row.path("observationStartTime").asText(""));
+                    v.observedAt = (obs == null ? LocalDateTime.now() : obs).format(TS);
+                    v.bedNo = row.path("observationBed").asText(v.bedNo == null ? "" : v.bedNo);
+                }
+                persist.updateProgress(inst.getId(), hisStage,
+                        "HIS 状态为准，本地阶段对齐（" + from + " → " + stageText(hisStage) + "）", ctxJson(v));
+                actions.add(action(hisStage, v.patientName, true,
+                        "对账：HIS 已在" + stageText(hisStage) + "，本地跟进", null, null));
+                return;
+            }
         }
 
         // 失败冷却
@@ -1061,6 +1095,37 @@ public class EmergencyService {
             case EmergencyActor.STAGE_ACCEPTED -> "诊治中，等待处置结论";
             case EmergencyActor.STAGE_OBSERVED -> "留观中，等待转住院或离院";
             default -> "待推进";
+        };
+    }
+
+    /** 阶段先后次序：用来判断 HIS 的状态是否已经走到本地前面（只前移，不回退）。 */
+    private static int stageRank(String stage) {
+        if (stage == null) {
+            return 0;
+        }
+        return switch (stage) {
+            case EmergencyActor.STAGE_WAITING -> 1;
+            case EmergencyActor.STAGE_ACCEPTED -> 2;
+            case EmergencyActor.STAGE_OBSERVED -> 3;
+            case EmergencyActor.STAGE_ADMITTED -> 4;
+            case EmergencyActor.STAGE_DISCHARGED -> 5;
+            case EmergencyActor.STAGE_DEAD -> 6;
+            default -> 0;
+        };
+    }
+
+    private static String stageText(String stage) {
+        if (stage == null) {
+            return "未知";
+        }
+        return switch (stage) {
+            case EmergencyActor.STAGE_WAITING -> "候诊";
+            case EmergencyActor.STAGE_ACCEPTED -> "诊治中";
+            case EmergencyActor.STAGE_OBSERVED -> "留观";
+            case EmergencyActor.STAGE_ADMITTED -> "转住院";
+            case EmergencyActor.STAGE_DISCHARGED -> "离院";
+            case EmergencyActor.STAGE_DEAD -> "死亡";
+            default -> stage;
         };
     }
 

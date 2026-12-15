@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 排班闸门：写班之前先看这个人这段时段是不是已经被占走了；写失败之后判断该换账号还是换人。
@@ -46,6 +47,8 @@ public final class RosterGate {
     private static final int ORG_HOSPITAL = 3;
     private static final int PAGE_SIZE = 200;
     private static final int MAX_PAGES = 3;
+    /** 占用快照的天数半径：±3 天足够数清「连续夜班」（上限一般 2~3 天）。 */
+    private static final int WINDOW_DAYS = 3;
     /** 占用快照的新鲜度：同一轮里多个科室/多个日期共用一份读，超过这个时长才重拉。 */
     private static final long TTL_MS = 10 * 60 * 1000L;
     private static final int CACHE_LIMIT = 400;
@@ -54,6 +57,10 @@ public final class RosterGate {
 
     /** 班次目录：夜班标记与岗后休息时长照班次自己的配置算，不去猜「几点算夜班」。 */
     private volatile Map<Long, Shift> shifts;
+
+    /** 单元 → 连续夜班上限：(orgType|orgId|staffType|shiftId) → 天数上限。 */
+    private volatile Map<String, Integer> nightLimits;
+    private final AtomicBoolean rulesQuiet = new AtomicBoolean();
     /** (科室|日期) → 该科室医生 ±1 天已占的时段。 */
     private final Map<String, Day> cache = new LinkedHashMap<>();
     /** 已提示过「读不到」的科室：同一处不重复刷屏。 */
@@ -168,20 +175,22 @@ public final class RosterGate {
         }
     }
 
-    /** 一条已占的时段。 */
+    /** 一条已占的时段。带单元归属：连续夜班上限是按单元规则算的，全院行和科室行不能混着数。 */
     public record Busy(LocalDate date, String label, LocalDateTime from, LocalDateTime to,
-                       boolean night, double restHours) {
+                       boolean night, double restHours, int orgType, long orgId) {
     }
 
     /** 某科室某天前后一天的占用快照。 */
     public final class Day {
 
         private final LocalDate date;
+        private final long deptId;
         private final Map<Long, List<Busy>> byEmployee;
         private final long loadedAt;
 
-        private Day(LocalDate date, Map<Long, List<Busy>> byEmployee) {
+        private Day(LocalDate date, long deptId, Map<Long, List<Busy>> byEmployee) {
             this.date = date;
+            this.deptId = deptId;
             this.byEmployee = byEmployee;
             this.loadedAt = System.currentTimeMillis();
         }
@@ -220,7 +229,45 @@ public final class RosterGate {
                     }
                 }
             }
+            // 连续夜班上限：只有这次排的也是夜班、且本单元配了上限时才判（HIS 口径一致）
+            if (cand.night()) {
+                int limit = nightLimit(ORG_DEPT, deptId, STAFF_DOCTOR, shiftId);
+                if (limit > 0) {
+                    int streak = nightStreak(rows, ORG_DEPT, deptId);
+                    if (streak > limit) {
+                        return "截至 " + date + " 已连续排夜班 " + streak + " 天，超过上限 " + limit
+                                + " 天：这段时间里至少要有一天白班或休息";
+                    }
+                }
+            }
             return null;
+        }
+
+        /**
+         * 这个人在这条单元里，把「本日这次排班」算进去，一共连了几个夜班。
+         *
+         * <p>HIS 的算法就是「本日算 1，往前数连续、再往后数连续」（{@code streakOf}）。
+         * 本日这次还没写进 HIS，所以不能要求快照里已经有今天的夜班。
+         */
+        private int nightStreak(List<Busy> rows, int orgType, long orgId) {
+            Set<LocalDate> nights = new HashSet<>();
+            for (Busy b : rows) {
+                if (b.night() && b.orgType() == orgType && b.orgId() == orgId) {
+                    nights.add(b.date());
+                }
+            }
+            int streak = 1;
+            LocalDate cur = date.minusDays(1);
+            while (nights.contains(cur)) {
+                streak++;
+                cur = cur.minusDays(1);
+            }
+            cur = date.plusDays(1);
+            while (nights.contains(cur)) {
+                streak++;
+                cur = cur.plusDays(1);
+            }
+            return streak;
         }
 
         public boolean fits(long employeeId, long shiftId) {
@@ -239,7 +286,7 @@ public final class RosterGate {
                 return;
             }
             byEmployee.computeIfAbsent(employeeId, k -> new ArrayList<>())
-                    .add(new Busy(date, s.name(), from, to, s.night(), s.restHours()));
+                    .add(new Busy(date, s.name(), from, to, s.night(), s.restHours(), ORG_DEPT, deptId));
         }
     }
 
@@ -283,8 +330,9 @@ public final class RosterGate {
         if (readers == null || readers.isEmpty()) {
             return null;
         }
-        String from = date.minusDays(1).toString();
-        String to = date.plusDays(1).toString();
+        // 窗口往前带 3 天：连续夜班上限要数「前后各几天」，只看 ±1 天数不出第 3 个夜班
+        String from = date.minusDays(WINDOW_DAYS).toString();
+        String to = date.plusDays(WINDOW_DAYS).toString();
         for (RoleSession reader : readers) {
             if (reader == null || reader.token() == null || reader.token().isBlank()) {
                 continue;
@@ -296,7 +344,7 @@ public final class RosterGate {
             }
             // 全院单元的总值班：dept_id=0，按科室查不到
             collect(reader, ORG_HOSPITAL, 0, from, to, byEmployee);
-            return new Day(date, byEmployee);
+            return new Day(date, deptId, byEmployee);
         }
         // 读不动就只提示一次：一个科室几十个日期，逐条 WARN 会把真要看的日志冲掉
         if (warnedDepts.add(deptId + "#" + who(readers))) {
@@ -334,7 +382,7 @@ public final class RosterGate {
                 return true;
             }
             for (JsonNode n : records) {
-                Busy busy = toBusy(n);
+                Busy busy = toBusy(n, orgType, orgId);
                 if (busy != null) {
                     out.computeIfAbsent(n.path("employeeId").asLong(0), k -> new ArrayList<>()).add(busy);
                 }
@@ -346,7 +394,7 @@ public final class RosterGate {
         return true;
     }
 
-    private Busy toBusy(JsonNode n) {
+    private Busy toBusy(JsonNode n, int orgType, long orgId) {
         long employeeId = n.path("employeeId").asLong(0);
         String dateText = n.path("scheduleDate").asText("");
         if (employeeId <= 0 || dateText.isBlank()) {
@@ -381,7 +429,74 @@ public final class RosterGate {
         LocalDateTime to = end.isAfter(start) ? LocalDateTime.of(date, end) : LocalDateTime.of(date.plusDays(1), end);
         boolean night = shift != null ? shift.night() : !end.isAfter(start);
         double rest = shift == null ? 0 : shift.restHours();
-        return new Busy(date, label, from, to, night, rest);
+        return new Busy(date, label, from, to, night, rest, orgType, orgId);
+    }
+
+    /** 连续夜班上限：按「单元 + 岗位类别」拉一次规则表，按班次取（具体班次优先，班次 0 兜底）。 */
+    private int nightLimit(int orgType, long orgId, int staffType, long shiftId) {
+        String base = orgType + "|" + orgId + "|" + staffType + "|";
+        Map<String, Integer> table = nightLimits;
+        if (table == null) {
+            table = loadNightLimitsOnce();
+        }
+        Integer exact = table.get(base + shiftId);
+        if (exact != null) {
+            return exact;
+        }
+        Integer common = table.get(base + 0L);
+        return common == null ? 0 : common;
+    }
+
+    private synchronized Map<String, Integer> loadNightLimitsOnce() {
+        if (nightLimits != null) {
+            return nightLimits;
+        }
+        Map<String, Integer> out = new HashMap<>();
+        // 规则表是静态配置，一次拉全（百来条）。读取人一般只有排班/医务岗能看，
+        // 一个都读不到就当没这条规则：不能因为读不到规则表把排班挡住
+        List<RoleSession> readers = ruleReaders();
+        for (RoleSession reader : readers) {
+            if (reader == null || reader.token() == null || reader.token().isBlank()) {
+                continue;
+            }
+            boolean any = false;
+            for (int page = 1; page <= MAX_PAGES; page++) {
+                ObjectNode q = http.mapper().createObjectNode();
+                q.put("pageNum", page);
+                q.put("pageSize", PAGE_SIZE);
+                CallResult r = http.post("/system/staffPlanRule/listPage", reader.token(), q.toString());
+                if (r.bizCode() != 200) {
+                    break;
+                }
+                any = true;
+                JsonNode records = r.data().path("records");
+                for (JsonNode n : records) {
+                    if (n.path("status").asInt(1) != 1) {
+                        continue;
+                    }
+                    int limit = n.path("maxConsecutiveNightDays").asInt(0);
+                    if (limit <= 0) {
+                        continue;
+                    }
+                    String key = n.path("orgType").asInt(0) + "|" + n.path("orgId").asLong(0)
+                            + "|" + n.path("staffType").asInt(0) + "|" + n.path("shiftId").asLong(0);
+                    out.merge(key, limit, Math::max);
+                }
+                if (!records.isArray() || records.size() < PAGE_SIZE) {
+                    break;
+                }
+            }
+            if (any) {
+                log.info("连续夜班上限：读到 {} 条单元规则", out.size());
+                break;
+            }
+        }
+        if (out.isEmpty() && !readers.isEmpty() && rulesQuiet.compareAndSet(false, true)) {
+            log.info("连续夜班上限：现有读取人（{}）都看不到规则表，这项预判先不做，交给 HIS 判",
+                    who(readers));
+        }
+        nightLimits = out;
+        return out;
     }
 
     /** 班次目录：一次拉全量，之后按 id 取。 */
@@ -400,6 +515,15 @@ public final class RosterGate {
     public void warmUp() {
         if (shifts == null) {
             loadShifts();
+        }
+        if (nightLimits == null) {
+            // 规则表一起预热：第一次撞到夜班再拉，会让那一条排班白等一次 HTTP
+            try {
+                loadNightLimitsOnce();
+            } catch (Exception e) {
+                log.debug("预热单元规则失败：{}", e.getMessage());
+                nightLimits = new HashMap<>();
+            }
         }
     }
 
@@ -460,6 +584,30 @@ public final class RosterGate {
         this.shiftReaders = readers == null ? List.of() : readers.stream()
                 .filter(s -> s != null && s.token() != null && !s.token().isBlank())
                 .toList();
+    }
+
+    /**
+     * 读单元规则表的账号。
+     *
+     * <p>规则表要 staff:planRule:list，科室排班员没有；不单独给一个，连续夜班上限就永远读不到数。
+     */
+    private volatile RoleSession ruleReader;
+
+    public void setRuleReader(RoleSession reader) {
+        this.ruleReader = reader;
+        this.nightLimits = null;
+        this.rulesQuiet.set(false);
+    }
+
+    /** 读规则用的候选账号：专职账号优先，其次排班那批。 */
+    private List<RoleSession> ruleReaders() {
+        List<RoleSession> out = new ArrayList<>(shiftReaders.size() + 1);
+        RoleSession r = ruleReader;
+        if (r != null && r.token() != null && !r.token().isBlank()) {
+            out.add(r);
+        }
+        out.addAll(shiftReaders);
+        return out;
     }
 
     // ───────────────────────── 小工具 ─────────────────────────

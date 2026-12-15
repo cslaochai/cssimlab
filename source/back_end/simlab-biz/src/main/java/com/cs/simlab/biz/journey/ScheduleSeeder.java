@@ -83,6 +83,11 @@ public final class ScheduleSeeder {
         this.hospitalScheduler = session;
     }
 
+    /** 读单元规则表（连续夜班上限）用的账号：科室排班员没有 planRule:list，得单独给一个。 */
+    public void setRuleReader(RoleSession session) {
+        this.gate.setRuleReader(session);
+    }
+
     /**
      * 写排班的候选人：先本科室排班员，再全院排班岗位，最后调用方给的兜底账号。
      *
@@ -299,7 +304,13 @@ public final class ScheduleSeeder {
         RosterGate.Day busy = gate.day(readers, deptId, date);
         int opened = 0;
         int blocked = 0;
+        int covered = 0;
         List<String> blockedWhy = new ArrayList<>();
+        // 这一天已经有人用掉的医生：计划里的、补位的，都不许一天挂两个诊室
+        java.util.Set<Long> used = new java.util.HashSet<>();
+        for (Duty d : duties) {
+            used.add(d.plan().doctorId());
+        }
         for (Duty d : duties) {
             if (rows.stream().anyMatch(r -> r.doctorId() == d.plan().doctorId())) {
                 opened++;
@@ -350,15 +361,110 @@ public final class ScheduleSeeder {
                 if (blockedWhy.size() < 3) {
                     blockedWhy.add(d.plan().doctorName() + "：" + why);
                 }
+                // 真实门诊遇到医生值班，排班员换个人出诊，不会让整个科室当天没号。
+                // 补位只在「这个人今天确实排不进来」之后发生，且一名替补只接一个诊室。
+                if (substitute(scheduler, outpatient, reader, date, deptId, name(duties, deptId), d,
+                        busy, occupied, rooms, used)) {
+                    opened++;
+                    covered++;
+                }
             }
         }
         // 让位不是失败：冲突是 HIS 判的、也是真的，这里只留一句能看懂的汇总，不再逐条刷 WARN
         if (blocked > 0) {
-            log.info("{} {} 铺班：开诊 {} 个，{} 个出诊单元因在岗/休息冲突让位（{}）",
-                    duties.isEmpty() ? deptId : duties.get(0).plan().deptName(), date,
-                    opened, blocked, String.join("；", blockedWhy));
+            log.info("{} {} 铺班：开诊 {} 个（其中补位 {} 个），{} 个出诊单元因在岗/休息冲突让位（{}）",
+                    name(duties, deptId), date, opened, covered, blocked, String.join("；", blockedWhy));
         }
         return opened;
+    }
+
+    private static String name(List<Duty> duties, long deptId) {
+        return duties.isEmpty() || duties.get(0).plan().deptName() == null
+                ? String.valueOf(deptId) : duties.get(0).plan().deptName();
+    }
+
+    /**
+     * 补位：原计划医生当天被人占着（总值班/夜班后休息/门诊已排），换本科室另一名空闲医生出诊。
+     *
+     * <p>不补位的话，一个科的两名计划医生碰巧都值总值班，这天整科开诊 0 个 —— 挂号页上
+     * 该科当天一条号都没有，看着像造数漏了科室，其实是没人愿意换班。
+     */
+    private boolean substitute(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
+                               LocalDate date, long deptId, String deptName, Duty d, RosterGate.Day busy,
+                               List<Existing> occupied, List<Room> rooms, java.util.Set<Long> used) {
+        List<Doc> pool = doctorPool(reader, deptId);
+        if (pool.isEmpty()) {
+            return false;
+        }
+        int tries = 0;
+        for (Doc doc : pool) {
+            if (tries >= 2) {
+                break;
+            }
+            if (doc.id() <= 0 || used.contains(doc.id())) {
+                continue;
+            }
+            tries++;
+            for (Variant v : variantsOf(d)) {
+                if (busy != null && !busy.fits(doc.id(), v.shiftId())) {
+                    continue;
+                }
+                for (Room room : rooms) {
+                    if (roomBusy(occupied, room.id(), v.start(), v.end())) {
+                        continue;
+                    }
+                    Plan p = new Plan(deptId, deptName, doc.id(), doc.name(),
+                            room.id(), room.name(), d.plan().totalSource());
+                    Duty variant = new Duty(p, v.shiftId(), v.start(), v.end(),
+                            v.shiftId() == SHIFT_FULL ? p.totalSource() : Math.max(20, p.totalSource() / 2),
+                            room.id(), room.name());
+                    if (seedOne(scheduler, outpatient, reader, date, variant, busy) == SEED_OK) {
+                        used.add(doc.id());
+                        occupied.add(new Existing(0, doc.id(), room.id(), v.start(), v.end(), 2));
+                        log.debug("补位 {} {}：{} 顶 {} 出诊", deptName, date, doc.name(), d.plan().doctorName());
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 科室在职医生（替补池）：按科室查一次缓存一小时，别每次补位都翻员工档案。 */
+    private record Doc(long id, String name) {
+    }
+
+    private record Pool(long at, List<Doc> docs) {
+    }
+
+    private final Map<Long, Pool> doctorPools = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private List<Doc> doctorPool(RoleSession reader, long deptId) {
+        Pool hit = doctorPools.get(deptId);
+        if (hit != null && System.currentTimeMillis() - hit.at() < 3600_000L) {
+            return hit.docs();
+        }
+        RoleSession cand = reader != null && reader.token() != null && !reader.token().isBlank()
+                ? reader : hospitalScheduler;
+        if (cand == null || cand.token() == null || cand.token().isBlank()) {
+            return List.of();
+        }
+        String url = "/system/employee/listPage?pageNum=1&pageSize=50&status=1&employmentStatus=1"
+                + "&staffType=1&deptId=" + deptId;
+        CallResult r = http.get(url, cand.token());
+        if (r.bizCode() != 200) {
+            return List.of();
+        }
+        List<Doc> docs = new ArrayList<>();
+        for (JsonNode n : r.data().path("records")) {
+            long id = n.path("id").asLong();
+            String empName = n.path("empName").asText("");
+            if (id > 0 && !empName.isBlank()) {
+                docs.add(new Doc(id, empName));
+            }
+        }
+        doctorPools.put(deptId, new Pool(System.currentTimeMillis(), docs));
+        return docs;
     }
 
     /** 一个出诊单元的候选班次（首选班次 + 上午/下午/全天），去重后按顺序试。 */

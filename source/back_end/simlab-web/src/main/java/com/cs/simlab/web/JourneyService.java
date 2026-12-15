@@ -171,6 +171,9 @@ public class JourneyService {
         // 科室排班员 data_scope=3，只能排本科室：用它给全院补班会 41/42 个科被拒，
         // 结果全天的号源、预约、分诊全挤在一个科室。
         master.setHospitalScheduler(pool.one("hr"));
+        // 连续夜班上限要读 /system/staffPlanRule（staff:planRule:list）：全院的排班岗和科室排班员都没这个菜单，
+        // 统一用系统管理员读一次全量规则，按「单元 + 班次」缓存，写班时不再请求
+        master.setRuleReader(pool.one("admin"));
         if (!pool.has("hr")) {
             log.warn("没有配置全院排班岗位（医务调配员 10045）：只能给排班员本科室补班，其余科室当天不开诊");
         }
@@ -1494,6 +1497,7 @@ public class JourneyService {
                     // 总值班的候选人是全院各科的医生，归口排班员只读得到自己科：
                     // 拿医务调配员（全院数据范围）去读「这个人今天有没有空」，读不动再用归口账号
                     dutyRoster.setWideReader(pool.one("hr"));
+                    dutyRoster.setRuleReader(pool.one("admin"));
                 }
                 s = dutyRoster;
             }
@@ -1509,6 +1513,7 @@ public class JourneyService {
                 if (dutyDoctorRoster == null) {
                     JsonHttp http = new JsonHttp(props.getBaseUrl());
                     dutyDoctorRoster = new DutyDoctorRosterService(props, http);
+                    dutyDoctorRoster.setRuleReader(pool.one("admin"));
                 }
                 s = dutyDoctorRoster;
             }

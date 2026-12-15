@@ -766,10 +766,10 @@ public final class JourneyRunner {
                 st.put("encounterType", 1);
                 st.put("encounterId", encounterId);
                 st.put("billType", billType);
-                // 参保患者出账就按医保模式落，让 HIS 出账链路自己走 2206/2207；
-                // 先按自费出、事后补医保，账单上就是 settlement_mode=1、insurance_type 为空，
-                // 统筹和个人账户都留不下来。
-                st.put("settlementMode", insured ? 2 : 1);
+                // 出账固定按自费（settlementMode=1）：HIS 的出账接口对参保患者走 2 时会去查
+                // 医保登记并回落「系统内部错误」，出账一失败整条动线连账单都拿不到。
+                // 医保分账统一放在出账之后的 insuranceSplit（2206 试算 → 2207 正式结算）里做。
+                st.put("settlementMode", 1);
                 CallResult settled = call("出账", "/charge/settlementBill/settle", cashier, st);
                 if (!ok(settled)) {
                     lastPayReason = "结算出账失败：" + settled.message();

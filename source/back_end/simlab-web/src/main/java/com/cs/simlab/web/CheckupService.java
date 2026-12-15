@@ -91,6 +91,8 @@ public class CheckupService {
     private LocalDateTime packageCachedAt;
     /** 第二位检查技师的证书是不是已经补过（补过就别每轮再问一次）。 */
     private boolean tech2CertReady;
+    /** 体检终检医师（签发报告）的证书是不是已经补过。 */
+    private boolean auditCertReady;
     /** 体检检查单的执行科室：检查项目目录里心电、超声、骨密度都挂这个科。 */
     private static final long TECH_DEPT_ID = 19580036L;
     private static final String TECH_DEPT_NAME = "放射科";
@@ -525,6 +527,39 @@ public class CheckupService {
         }
     }
 
+    /**
+     * 体检终检医师的签名证书：终检签发要对报告 PDF 电子签名，没有证书 HIS 会拒签。
+     * 走 HIS 正规发证流程（生成密钥对 → 提交 CA 申请 → CA 签发回填），与检查技师补证同一套。
+     */
+    private void ensureAuditCert(RolePool pool) {
+        if (auditCertReady) {
+            return;
+        }
+        RoleSession audit = pool.one("checkupaudit");
+        if (audit == null) {
+            return;
+        }
+        RoleSession itadmin = pool.one("itadmin");
+        if (itadmin == null) {
+            return;
+        }
+        try {
+            BizSimProperties.Journey jc = props.getJourney();
+            CaApprover caApprover = jc.isCaAutoApprove()
+                    ? new CaApprover(jc.getCaBaseUrl(), jc.getCaApprovers(), jc.getCaOperator(),
+                            jc.getCaIssueIntervalMs())
+                    : null;
+            CertSeeder seeder = new CertSeeder(new JsonHttp(props.getBaseUrl()), jc.getSignPin(), caApprover);
+            boolean ok = seeder.ensureIssued(itadmin, audit.employeeId(), audit.realName(), audit.deptId(), "");
+            auditCertReady = ok;
+            if (!ok) {
+                log.debug("终检医师 {} 的签名证书尚未就绪，本轮报告签发将被签名域拒绝", audit.realName());
+            }
+        } catch (Exception e) {
+            log.debug("补终检医师签名证书失败：{}", e.getMessage());
+        }
+    }
+
     /** 这一行挂的医技单是否已经审核完：检验 6、检查 5 起算，取消的单不参与。 */
     private boolean techAudited(JsonNode row) {
         long techId = row.path("techRecordId").asLong(0);
@@ -580,6 +615,7 @@ public class CheckupService {
         if (audit == null) {
             return 0;
         }
+        ensureAuditCert(pool);
         CallResult list = actor.records(clerk.token(), null, null, REPORT_PENDING_AUDIT);
         for (JsonNode rec : oldestFirst(withinBackfill(CheckupActor.records(list)))) {
             if (done >= cfg().getAdvancePerRound()) {
@@ -753,7 +789,14 @@ public class CheckupService {
      * 收口范围由 {@code cs-sim.checkup.backfill-days} 控制，更早的体检档案不翻。
      */
     private List<JsonNode> openByStatus(RoleSession clerk, int status) {
-        return oldestFirst(withinBackfill(CheckupActor.records(actor.records(clerk.token(), status, null, null))));
+        CallResult raw = actor.records(clerk.token(), status, null, null);
+        if (raw == null || raw.bizCode() != 200) {
+            // 拉不到单子要留痕：静默返回空列表时，页面上就是「一堆单子永远不动」而日志干净得像没问题
+            log.warn("拉体检单失败（{}，状态 {}）：{}", clerk.realName(), status,
+                    raw == null ? "无响应" : raw.bizCode() + " " + raw.message());
+            return List.of();
+        }
+        return oldestFirst(withinBackfill(CheckupActor.records(raw)));
     }
 
     /** 只留最近 backfill-days 天内的单；日期读不出来就照常推进，宁可多跑一遍也别漏。 */

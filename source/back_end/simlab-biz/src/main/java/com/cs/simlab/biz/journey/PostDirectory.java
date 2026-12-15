@@ -34,11 +34,26 @@ public final class PostDirectory {
 
     /** admin 令牌：第一次要用的时候才登录，跟主流程的会话分开，互不影响。 */
     private String token;
-    /** 查询接口不可用（没这个接口、没这个权限、HIS 没起来）时直接停用，别每个岗位都去撞一次。 */
-    private boolean broken;
+    /**
+     * 目录查询失败后暂停自动补位的截止时刻。
+     *
+     * <p>早先是一失败就永久停用（broken=true），HIS 起晚了几分钟，整个进程剩下的时间都不再补位，
+     * 人手不够的单子只能干等重启。改成按 TTL 恢复：HIS 缓过来就继续用。
+     */
+    private long brokenUntil;
+
+    /**
+     * 员工/账号目录的缓存有效期。
+     *
+     * <p>这两份数据是 HIS 的人事数据，仿真只借来登录，不该在自己的内存里当成永久事实：
+     * 医生离职、调科、新入职，HIS 一改，这里最迟 10 分钟跟上，不用重启仿真。
+     */
+    private static final long TTL_MS = 10 * 60 * 1000L;
 
     private final Map<String, List<Emp>> employees = new HashMap<>();
     private final Map<Long, Map<String, String>> usersByDept = new HashMap<>();
+    private final Map<String, Long> employeesAt = new HashMap<>();
+    private final Map<Long, Long> usersAt = new HashMap<>();
 
     public PostDirectory(JsonHttp http, AuthClient auth, String username, String password) {
         this.http = http;
@@ -55,7 +70,7 @@ public final class PostDirectory {
      * @return 查不到返回 null
      */
     public String findUsername(String roleCode, Long deptId, String exclude) {
-        if (broken || roleCode == null || roleCode.isBlank()) {
+        if (System.currentTimeMillis() < brokenUntil || roleCode == null || roleCode.isBlank()) {
             return null;
         }
         try {
@@ -66,8 +81,8 @@ public final class PostDirectory {
                 }
             }
         } catch (RuntimeException e) {
-            broken = true;
-            log.warn("岗位目录查询不可用，本次运行不再自动补位：{}", e.getMessage());
+            brokenUntil = System.currentTimeMillis() + TTL_MS;
+            log.warn("岗位目录查询不可用，{} 分钟内不再自动补位：{}", TTL_MS / 60000, e.getMessage());
         }
         return null;
     }
@@ -75,7 +90,8 @@ public final class PostDirectory {
     private List<Emp> employees(String roleCode, Long deptId) {
         String key = roleCode + "@" + (deptId == null ? "" : deptId);
         List<Emp> cached = employees.get(key);
-        if (cached != null) {
+        Long at = employeesAt.get(key);
+        if (cached != null && at != null && System.currentTimeMillis() - at < TTL_MS) {
             return cached;
         }
         StringBuilder path = new StringBuilder("/system/employee/listPage")
@@ -96,13 +112,15 @@ public final class PostDirectory {
             }
         }
         employees.put(key, out);
+        employeesAt.put(key, System.currentTimeMillis());
         return out;
     }
 
-    /** 科室下的登录账号：姓名 → 账号。 */
+    /** 科室下的登录账号：姓名 → 账号。同样按 TTL 过期，HIS 里新增账号能跟上。 */
     private Map<String, String> usersOf(long deptId) {
         Map<String, String> cached = usersByDept.get(deptId);
-        if (cached != null) {
+        Long at = usersAt.get(deptId);
+        if (cached != null && at != null && System.currentTimeMillis() - at < TTL_MS) {
             return cached;
         }
         ObjectNode body = http.mapper().createObjectNode();
@@ -123,6 +141,7 @@ public final class PostDirectory {
             }
         }
         usersByDept.put(deptId, out);
+        usersAt.put(deptId, System.currentTimeMillis());
         return out;
     }
 

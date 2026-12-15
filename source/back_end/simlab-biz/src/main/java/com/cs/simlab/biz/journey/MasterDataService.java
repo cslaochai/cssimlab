@@ -72,6 +72,11 @@ public final class MasterDataService {
         seeder.setDeptScheduler(deptScheduler);
     }
 
+    /** 读单元规则表（连续夜班上限）用的账号，一般给系统管理员。 */
+    public void setRuleReader(RoleSession session) {
+        seeder.setRuleReader(session);
+    }
+
     /**
      * 刷一遍当日号源；不足低水位时补排班并重新取。多科室时按科室各自判断低水位。
      *

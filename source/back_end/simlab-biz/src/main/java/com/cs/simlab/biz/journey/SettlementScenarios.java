@@ -34,6 +34,11 @@ public final class SettlementScenarios {
     private static final int BED_FREE = 1;
     private static final int ADMIT_IN_HOSPITAL = 1;
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    /**
+     * 护理文书的 measureTime 是 LocalDateTime，Jackson 只认 ISO 的「T」分隔，
+     * 用上面的 TS（空格分隔）会被挡成 400 JSON parse error——三测一条都进不去。
+     */
+    private static final DateTimeFormatter ISO_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
     private final BizSimProperties props;
     private final JsonHttp http;
@@ -525,10 +530,7 @@ public final class SettlementScenarios {
     private String daySettlement() {
         RoleSession who = pool.one("cashier");
         if (who == null) {
-            who = pool.one("admin");
-        }
-        if (who == null) {
-            return "FAIL:缺收费员/管理员账号";
+            return "FAIL:缺收费员账号（日结是收费窗口的活，管理员不代做）";
         }
         String lastErr = "近三个账期都已日结，没有新账可结";
         // 账期可能已经被前次跑批结过：往前找第一个还没归档的自然日
@@ -594,14 +596,16 @@ public final class SettlementScenarios {
     // ── DRG ───────────────────────────────────────────────
 
     private String drgSimulate() {
-        RoleSession admin = pool.one("admin");
-        if (admin == null) {
-            return "FAIL:缺管理员账号";
+        // 入组是医保经办岗的活：437 号变更把 9072（report:drg:sim）收到医保结算员(10027)，
+        // 系统管理员只留查看页签——拿 admin 跑模拟会直接 403。
+        RoleSession settler = pool.one("insurance");
+        if (settler == null) {
+            return "FAIL:缺医保结算员账号（入组模拟要 report:drg:sim，管理员只有查看权）";
         }
         // HIS 的批量入组不传 ids 时按 s.id DESC 取 50 条；种子首页的 id 是 897…（8.9e18），
         // 比新造首页的雪花 id（2.1e18）大，新首页永远挤不进这 50 条 —— 看板上 DRG 结果
         // 一直停在老数据，就是这么来的。所以这里显式把「还没入组」的首页 id 带上。
-        List<Long> ids = ungroupedSummaryIds(admin);
+        List<Long> ids = ungroupedSummaryIds(settler);
         ObjectNode batch = http.mapper().createObjectNode();
         batch.put("version", "3.0");
         if (!ids.isEmpty()) {
@@ -610,12 +614,12 @@ public final class SettlementScenarios {
                 arr.add(id);
             }
         }
-        CallResult r = http.post("/report/drg/simulateBatch", admin.token(), batch.toString());
+        CallResult r = http.post("/report/drg/simulateBatch", settler.token(), batch.toString());
         if (r.bizCode() != 200) {
             return "FAIL:DRG 批量模拟失败：" + r.message();
         }
         if (!ids.isEmpty()) {
-            CallResult proof = http.post("/report/drg/result/listPage", admin.token(), pageQuery(200).toString());
+            CallResult proof = http.post("/report/drg/result/listPage", settler.token(), pageQuery(200).toString());
             boolean covered = false;
             for (var n : proof.data().path("records")) {
                 if (ids.contains(n.path("summaryId").asLong())) {
@@ -627,17 +631,17 @@ public final class SettlementScenarios {
                 return "FAIL:显式送进去的 " + ids.size() + " 份首页一份都没落结果";
             }
         }
-        CallResult list = http.post("/report/drg/result/listPage", admin.token(), pageQuery(20).toString());
+        CallResult list = http.post("/report/drg/result/listPage", settler.token(), pageQuery(20).toString());
         if (list.bizCode() != 200 || list.data().path("records").isEmpty()) {
             return "FAIL:模拟结果没有落库（" + list.message() + "）";
         }
         int before = list.data().path("records").size();
         // 同一版重跑：upsert 覆盖，不新增结果行
-        CallResult repeat = http.post("/report/drg/simulateBatch", admin.token(), batch.toString());
+        CallResult repeat = http.post("/report/drg/simulateBatch", settler.token(), batch.toString());
         if (repeat.bizCode() != 200) {
             return "FAIL:重跑 DRG 批量模拟失败：" + repeat.message();
         }
-        CallResult after = http.post("/report/drg/result/listPage", admin.token(), pageQuery(20).toString());
+        CallResult after = http.post("/report/drg/result/listPage", settler.token(), pageQuery(20).toString());
         if (after.data().path("total").asLong() > list.data().path("total").asLong()) {
             return "FAIL:重跑新增了结果行（" + before + " → " + after.data().path("records").size() + "）";
         }
@@ -656,9 +660,9 @@ public final class SettlementScenarios {
      * 还没入过组的病案首页 id：列表接口按 id 倒序返回，只取前 200 条，
      * 只挑 simDrgCode 为空的行，最多 60 条，避免一次把上百份首页塞进同步事务。
      */
-    private List<Long> ungroupedSummaryIds(RoleSession admin) {
+    private List<Long> ungroupedSummaryIds(RoleSession settler) {
         List<Long> ids = new ArrayList<>();
-        CallResult sl = http.get("/report/drg/summary/list?limit=200&version=3.0", admin.token());
+        CallResult sl = http.get("/report/drg/summary/list?limit=200&version=3.0", settler.token());
         if (sl.bizCode() != 200) {
             return ids;
         }
@@ -678,18 +682,22 @@ public final class SettlementScenarios {
     }
 
     private String medpaySettle() {
-        RoleSession admin = pool.one("admin");
-        if (admin == null) {
-            return "FAIL:缺管理员账号";
+        // 医保结算/特例单议归医保结算员(10027)：管理员在医保付费页只剩查看权（437 号变更）
+        RoleSession settler = pool.one("insurance");
+        if (settler == null) {
+            return "FAIL:缺医保结算员账号（医保结算要 medpay:settle:list，管理员只有查看权）";
         }
         long billId = lastDischargeBillId;
         if (billId <= 0) {
-            billId = recentDischargeBill(admin);
+            // 账单列表挂的是收费窗口权限，医保结算员查不到（403 被当成「没有账单」）；
+            // 查单用收费员，结算本身仍用医保结算员
+            RoleSession reader = pool.one("cashier");
+            billId = recentDischargeBill(reader != null ? reader : settler);
         }
         if (billId <= 0) {
             return "SKIP:没有出院结算账单，按病种付费无单可算";
         }
-        CallResult r = http.post("/report/medpay/settle?billId=" + billId, admin.token(), "");
+        CallResult r = http.post("/report/medpay/settle?billId=" + billId, settler.token(), "");
         if (r.bizCode() != 200) {
             return "FAIL:按病种付费结算失败：" + r.message();
         }
@@ -700,7 +708,7 @@ public final class SettlementScenarios {
         ObjectNode page = http.mapper().createObjectNode();
         page.put("pageNum", 1);
         page.put("pageSize", 10);
-        CallResult list = http.post("/report/medpay/result/listPage", admin.token(), page.toString());
+        CallResult list = http.post("/report/medpay/result/listPage", settler.token(), page.toString());
         if (list.bizCode() != 200 || list.data().path("records").isEmpty()) {
             return "FAIL:按病种付费结算结果没有落库";
         }
@@ -708,7 +716,7 @@ public final class SettlementScenarios {
         appeal.put("settleId", settleId);
         appeal.put("reasonType", 1);
         appeal.put("reasonDesc", "仿真：DRG 结算差异申诉");
-        CallResult created = http.post("/report/medpay/appeal/create", admin.token(), appeal.toString());
+        CallResult created = http.post("/report/medpay/appeal/create", settler.token(), appeal.toString());
         if (created.bizCode() != 200) {
             return "FAIL:特例单议创建失败：" + created.message();
         }
@@ -716,7 +724,7 @@ public final class SettlementScenarios {
         if (appealId <= 0) {
             return "FAIL:特例单议没有返回申请ID";
         }
-        CallResult submitted = http.post("/report/medpay/appeal/submit?id=" + appealId, admin.token(), "");
+        CallResult submitted = http.post("/report/medpay/appeal/submit?id=" + appealId, settler.token(), "");
         if (submitted.bizCode() != 200) {
             return "FAIL:特例单议提交失败：" + submitted.message();
         }
@@ -724,11 +732,11 @@ public final class SettlementScenarios {
         review.put("id", appealId);
         review.put("approved", true);
         review.put("reviewRemark", "仿真：医保办审核通过");
-        CallResult reviewed = http.post("/report/medpay/appeal/review", admin.token(), review.toString());
+        CallResult reviewed = http.post("/report/medpay/appeal/review", settler.token(), review.toString());
         if (reviewed.bizCode() != 200) {
             return "FAIL:特例单议审核失败：" + reviewed.message();
         }
-        CallResult withdraw = http.post("/report/medpay/appeal/withdraw?id=" + appealId, admin.token(), "");
+        CallResult withdraw = http.post("/report/medpay/appeal/withdraw?id=" + appealId, settler.token(), "");
         if (withdraw.bizCode() == 200) {
             return "FAIL:已审核的特例单议还能撤回";
         }
@@ -743,26 +751,48 @@ public final class SettlementScenarios {
             lastReason = "缺住院医生岗位账号（respdoc/doctor）";
             return null;
         }
-        // 入院/出院权限只授给了系统管理员、护士、护士长，病区医生号自己办不了入院
-        RoleSession actor = pool.one("admin");
-        String actorToken = actor != null ? actor.token() : doctor.token();
-        CallResult wards = http.get("/patient/inpatient/ward/list", actorToken);
+        // 查病区/床位、翻患者档案都是只读，管理员身份可以看；但入院登记是业务写操作，
+        // ipd:inpatient:edit 只授给护士/护士长，必须落到该病区的本科室护理岗上。
+        RoleSession reader = pool.one("admin");
+        String readToken = reader != null ? reader.token() : doctor.token();
+        CallResult wards = http.get("/patient/inpatient/ward/list", readToken);
         if (wards.bizCode() != 200) {
             lastReason = "病区列表取不到（" + wards.bizCode() + " " + wards.message() + "）";
             return null;
         }
         JsonNode ward = null;
+        JsonNode anyWard = null;
         for (JsonNode w : wards.data()) {
-            if (w.path("freeBeds").asInt(0) > 0) {
+            if (w.path("freeBeds").asInt(0) <= 0) {
+                continue;
+            }
+            if (anyWard == null) {
+                anyWard = w;
+            }
+            // 出院评估要按病种查标准：目前 HIS 只配了 I50/J18/S72 三套，
+            // 收治方向优先落在有心衰/肺炎/股骨颈骨折标准的病区，评估单才签得下来
+            String dn = w.path("deptName").asText("");
+            if (dn.contains("心血管内科") || dn.contains("呼吸内科") || dn.contains("骨科")) {
                 ward = w;
                 break;
             }
+        }
+        if (ward == null) {
+            ward = anyWard;
         }
         if (ward == null) {
             lastReason = "没有空床的病区";
             return null;
         }
         long wardId = ward.path("wardId").asLong();
+        long wardDeptId = ward.path("deptId").asLong();
+        RoleSession wardNurse = pool.wardNurseFor(wardDeptId);
+        if (wardNurse == null) {
+            lastReason = "病区 " + wardId + " 所属科室（" + wardDeptId
+                    + "）缺护士/护士长岗位：入院登记要 ipd:inpatient:edit，不拿管理员代做";
+            return null;
+        }
+        String actorToken = wardNurse.token();
         CallResult beds = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE,
                 actorToken);
         JsonNode bed = null;
@@ -778,10 +808,10 @@ public final class SettlementScenarios {
             lastReason = "病区 " + wardId + " 没有空闲床位";
             return null;
         }
-        Set<Long> inHospital = inHospitalPatients(actor != null ? actor : doctor);
+        Set<Long> inHospital = inHospitalPatients(reader != null ? reader : doctor);
         List<Object[]> candidates = new ArrayList<>();
         outer:
-        for (String role : new String[]{"admin", "cashier", "doctor"}) {
+        for (String role : new String[]{"cashier", "doctor"}) {
             RoleSession rs = "doctor".equals(role) ? doctor : pool.one(role);
             if (rs == null) {
                 continue;
@@ -819,8 +849,11 @@ public final class SettlementScenarios {
         }
         long deptId = ward.path("deptId").asLong();
         long bedId = bed.path("bedId").asLong();
-        // 主要诊断跟收治科室走，不能所有病区都造肺炎
-        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
+        // 入院时间往前放 3 天：出院标准里「生命体征稳定 2 天」「复查化验」是按真实住院日判的，
+        // 刚收进来两分钟的患者，评估单必然缺数据
+        LocalDateTime admitAt = LocalDateTime.now().minusDays(3).withMinute(20).withSecond(0).withNano(0);
+        // 主要诊断跟收治科室走，不能所有病区都造肺炎；挑有出院标准的病种
+        WardDiagnosis.Case diag = dischargeableDiagnosis(ward.path("deptName").asText(""),
                 ward.path("wardName").asText(""));
         String fail = "";
         // 在院名单偶尔取不到（列表字段口径不一致），那就靠 HIS 的二次校验兜底：撞上了换下一位
@@ -832,12 +865,21 @@ public final class SettlementScenarios {
             body.put("bedId", bedId);
             body.put("deptId", deptId);
             body.put("admitDoctorId", doctor.employeeId());
-            body.put("admitTime", LocalDateTime.now().minusMinutes(2).format(TS));
+            body.put("admitTime", admitAt.format(TS));
             body.put("admitWay", 1);
             body.put("admitDiagnosisName", diag.name());
             body.put("admitDiagnosisCode", diag.icd());
             body.put("diagnosis", diag.name());
             CallResult admitted = http.post("/patient/inpatient/admit", actorToken, body.toString());
+            if (admitted.bizCode() != 200 && admitted.message() != null && admitted.message().contains("床位")) {
+                // 床位是抢手资源：巡检/别的剧本可能刚占了刚查到的那张，换一张再试
+                JsonNode retry = firstFreeBed(actorToken, wardId);
+                if (retry != null) {
+                    bedId = retry.path("bedId").asLong();
+                    body.put("bedId", bedId);
+                    admitted = http.post("/patient/inpatient/admit", actorToken, body.toString());
+                }
+            }
             if (admitted.bizCode() != 200) {
                 usedPatients.add(patientId);
                 fail = admitted.bizCode() + " " + admitted.message();
@@ -850,10 +892,12 @@ public final class SettlementScenarios {
             p.admissionId = parseLong(admitted.data().asText("0"));
             p.wardId = wardId;
             p.bedId = bedId;
+            p.admitTime = admitAt;
             p.deptId = deptId;
             p.diagnosisName = diag.name();
             p.doctorId = doctor.employeeId();
-            p.doctorToken = actorToken;
+            p.doctorToken = doctor.token();
+            p.doctor = doctor;
             usedPatients.add(patientId);
             if (p.admissionId <= 0) {
                 lastReason = "入院接口没有返回入院ID";
@@ -862,6 +906,38 @@ public final class SettlementScenarios {
             return p;
         }
         lastReason = "入院办理失败 " + fail;
+        return null;
+    }
+
+    /**
+     * 出院评估要按病种查标准（biz_discharge_criteria 目前只配了 I50 / J18 / S72 三套），
+     * 结算剧本挑得到标准的那三种诊断；其余科室仍按 WardDiagnosis 取，评估走不通就如实报缺口。
+     */
+    private static WardDiagnosis.Case dischargeableDiagnosis(String deptName, String wardName) {
+        String key = deptName == null ? "" : deptName;
+        if (key.contains("心血管内科")) {
+            return new WardDiagnosis.Case("慢性心力衰竭急性加重", "I50.900");
+        }
+        if (key.contains("呼吸内科")) {
+            return new WardDiagnosis.Case("社区获得性肺炎", "J18.900");
+        }
+        if (key.contains("骨科")) {
+            return new WardDiagnosis.Case("股骨颈骨折", "S72.001");
+        }
+        return WardDiagnosis.pick(deptName, wardName);
+    }
+
+    /** 病区里第一张空闲床位；入院撞床位时换一张再试，取不到返回 null。 */
+    private JsonNode firstFreeBed(String token, long wardId) {
+        CallResult r = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE, token);
+        if (r.bizCode() != 200) {
+            return null;
+        }
+        for (JsonNode b : r.data()) {
+            if (b.path("bedStatus").asInt(0) == BED_FREE) {
+                return b;
+            }
+        }
         return null;
     }
 
@@ -1022,7 +1098,9 @@ public final class SettlementScenarios {
     }
 
     private String discharge(Placement p) {
-        RoleSession doctor = doc();
+        // 出院评估只能由「患者主管医生」签，主管医生就是当初收他入院的那位；
+        // 另抓一个医生会撞 500「只有患者主管医生或科主任可以签出院评估」
+        RoleSession doctor = p.doctor != null ? p.doctor : doc();
         if (doctor == null) {
             return "缺医生账号，办不了解除";
         }
@@ -1048,8 +1126,11 @@ public final class SettlementScenarios {
         // main_diagnosis_code 就是空，DRG 会整行跳过。所以再保存一次走更新路径，
         // 更新路径按 diagType=1 的诊断回写主诊断编码/名称。
         // 病案首页保存挂的是 ipd:inpatient:add，只授给护士/护士长（连超管都没有）；
-        // 病区医生和管理员一律 403，所以首页用护士长账号写，出院仍由医生办。
-        RoleSession head = pool.one("headnurse");
+        // 病区医生和管理员一律 403，所以首页用本科室护理岗写，出院仍由医生办。
+        RoleSession head = pool.wardNurseFor(p.deptId);
+        if (head == null) {
+            head = pool.one("headnurse");
+        }
         if (head == null) {
             head = pool.one("nurse");
         }
@@ -1057,6 +1138,18 @@ public final class SettlementScenarios {
         CallResult s1 = http.post("/patient/inpatient/summary/save", summaryToken, sum.toString());
         String summaryErr = s1.bizCode() == 200 ? null : "病案首页保存失败 " + s1.bizCode() + " " + s1.message();
         http.post("/patient/inpatient/summary/save", summaryToken, sum.toString());
+        // 出院前先把三测补齐：评估标准要「生命体征稳定 2 天」，没有记录医生签不下来
+        if (head != null && p.admitTime != null) {
+            String vitalErr = fillVitals(head, p.admissionId, p.admitTime);
+            if (vitalErr != null) {
+                return vitalErr;
+            }
+        }
+        // 出院前先签评估单：HIS 只认医生签过字的那张，护理岗和管理员都绕不过去
+        String assessErr = signDischargeAssessment(doctor, p.admissionId);
+        if (assessErr != null) {
+            return assessErr;
+        }
         ObjectNode dis = http.mapper().createObjectNode();
         dis.put("admissionId", p.admissionId);
         dis.put("dischargeTime", LocalDateTime.now().format(TS));
@@ -1069,6 +1162,78 @@ public final class SettlementScenarios {
             return "出院失败 " + d.bizCode() + " " + d.message();
         }
         return summaryErr;
+    }
+
+    /**
+     * 三测单：入院当天起每天 08/14/20 各一次，体温、脉搏、血压、血氧都落在正常区间。
+     * 出院评估按这些点判「生命体征稳定」，缺记录就会被挡在签字前。
+     */
+    private String fillVitals(RoleSession nurse, long admissionId, LocalDateTime admitAt) {
+        LocalDateTime now = LocalDateTime.now();
+        for (int d = 0; d < 3; d++) {
+            for (int s = 0; s < 3; s++) {
+                LocalDateTime at = admitAt.toLocalDate().plusDays(d).atTime(8 + s * 6, 10);
+                if (at.isBefore(admitAt) || at.isAfter(now)) {
+                    continue;
+                }
+                ObjectNode body = http.mapper().createObjectNode();
+                body.put("admissionId", admissionId);
+                body.put("nursingType", 1);
+                body.put("measureTime", at.format(ISO_TS));
+                body.put("shift", s + 1);
+                body.put("temperature", 36.5 + (s == 1 ? 0.3 : 0.0));
+                body.put("pulse", 76 + s);
+                body.put("respiration", 18);
+                body.put("systolicPressure", 118 + s);
+                body.put("diastolicPressure", 74 + s);
+                body.put("spo2", 98);
+                body.put("remark", "仿真：三测单");
+                CallResult r = http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
+                if (r.bizCode() == 200 || (r.message() != null && r.message().contains("已存在"))) {
+                    continue;
+                }
+                // 落不了三测 = 出院标准永远差一天，原因要带出去，不能静默吞掉
+                return "三测单录入失败 " + r.bizCode() + " " + r.message();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 出院评估单：草稿 → 医生确认标准项 → 签名。
+     *
+     * <p>HIS 办理出院前会查这张已签的评估单，没有就 500——“主治说可以出院”不算数。
+     * 这一步只能由医生做，护理岗和管理员都签不了，所以放在出院之前。
+     */
+    private String signDischargeAssessment(RoleSession doctor, long admissionId) {
+        CallResult draft = http.post(
+                "/patient/inpatient/discharge/assessment/draft?admissionId=" + admissionId,
+                doctor.token(), "{}");
+        if (draft.bizCode() != 200) {
+            return "出院评估草稿取不到 " + draft.bizCode() + " " + draft.message();
+        }
+        ArrayNode items = http.mapper().createArrayNode();
+        for (JsonNode it : draft.data().path("items")) {
+            ObjectNode copy = it.deepCopy();
+            if (!copy.has("met") || copy.path("met").isNull()) {
+                copy.put("met", true);
+                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+            }
+            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                return "出院标准未达标：" + copy.path("name").asText("");
+            }
+            items.add(copy);
+        }
+        ObjectNode save = http.mapper().createObjectNode();
+        save.put("admissionId", admissionId);
+        save.put("conclusion", 1);
+        save.put("conclusionNote", "症状缓解、体征平稳，符合出院标准");
+        save.put("itemsJson", items.toString());
+        // HIS 只认「签名 = 当前登录医师姓名」，带仿真前缀或时间戳一律 500
+        save.put("signature", doctor.realName());
+        CallResult sign = http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
+        return sign.bizCode() == 200 ? null
+                : "出院评估签署失败 " + sign.bizCode() + " " + sign.message();
     }
 
     private RoleSession doc() {
@@ -1123,9 +1288,15 @@ public final class SettlementScenarios {
         long admissionId;
         long wardId;
         long bedId;
+        LocalDateTime admitTime;
         String diagnosisName = "";
         long deptId;
         long doctorId;
         String doctorToken = "";
+        /**
+         * 收治本人的医生会话。出院评估只许主管医生签，签名还得等于登录人姓名，
+         * 所以出院必须落回这位，不能另抓一个医生顶签。
+         */
+        RoleSession doctor;
     }
 }

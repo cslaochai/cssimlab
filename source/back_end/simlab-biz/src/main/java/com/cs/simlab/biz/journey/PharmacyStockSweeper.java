@@ -211,28 +211,28 @@ public final class PharmacyStockSweeper {
         body.put("reason", "库存水位巡检：药房可用 " + fmt(need.available) + " 低于安全线 " + need.line);
         body.set("items", items);
 
-        Call created = postWithFallback(issuer(pharmacist), "/pharmacy/drugTransfer/upsert", body.toString());
-        if (created.result().bizCode() != 200) {
+        CallResult created = http.post("/pharmacy/drugTransfer/upsert", issuer(pharmacist).token(), body.toString());
+        if (created.bizCode() != 200) {
             return new Action(need.name, need.available, need.line, want,
-                    created.hint() + "建调拨单失败：" + created.result().message(), false);
+                    "建调拨单失败：" + created.message(), false);
         }
-        long transferId = created.result().data().path("id").asLong(0);
+        long transferId = created.data().path("id").asLong(0);
         if (transferId <= 0) {
             return new Action(need.name, need.available, need.line, want,
-                    created.hint() + "建单成功但没拿到调拨单号", false);
+                    "建单成功但没拿到调拨单号", false);
         }
         CallResult out = http.post("/pharmacy/drugTransfer/confirmOut", pharmacist.token(),
                 http.mapper().createObjectNode().put("id", transferId).toString());
         if (out.bizCode() != 200) {
             return new Action(need.name, need.available, need.line, want,
-                    created.hint() + "确认发出失败（单 " + transferId + "）：" + out.message(), false);
+                    "确认发出失败（单 " + transferId + "）：" + out.message(), false);
         }
         CallResult in = http.post("/pharmacy/drugTransfer/confirmIn", pharmacist.token(),
                 http.mapper().createObjectNode().put("id", transferId).toString());
         if (in.bizCode() != 200) {
             // 发出已扣药库，单子停在「待接收」，这里必须写明白，否则账面会像凭空少了货
             return new Action(need.name, need.available, need.line, want,
-                    created.hint() + "确认接收失败（单 " + transferId + "，药库已扣、单据停在待接收）：" + in.message(), false);
+                    "确认接收失败（单 " + transferId + "，药库已扣、单据停在待接收）：" + in.message(), false);
         }
 
         // 账不是看返回值就算平的：回读药房可用量，确认真的补上去了
@@ -240,40 +240,17 @@ public final class PharmacyStockSweeper {
         double nowAvailable = after == null ? 0 : after.available();
         boolean raised = nowAvailable > need.available;
         return new Action(need.name, need.available, need.line, want,
-                created.hint() + "调拨单 " + transferId + " 已收：" + fmt(need.available) + " → " + fmt(nowAvailable), raised);
+                "调拨单 " + transferId + " 已收：" + fmt(need.available) + " → " + fmt(nowAvailable), raised);
     }
 
     /**
      * 建单走「药库管理员」：HIS 里 pharmacy:drugTransfer:add 只给了这个角色，
-     * 药剂师手上只有发出/接收（drugTransfer:edit）。没有该岗位时退回药剂师，失败了再降级管理员。
+     * 药剂师手上只有发出/接收（drugTransfer:edit）。没有该岗位时退回药剂师，
+     * 仍被 403 就照实记一条失败——调拨单落在谁名下必须是真实岗位，管理员只读不代建。
      */
     private RoleSession issuer(RoleSession pharmacist) {
         RoleSession warehouse = pool.one("warehouse");
         return warehouse != null ? warehouse : pharmacist;
-    }
-
-    /**
-     * HIS 里建调拨单的 authority 只给了「药库管理员」，药剂师只有发出/接收（edit）。
-     * 仿真没有药库管理员账号时，建单会 403——这里降级用管理员代建，并在留痕里写明白，
-     * 免得自动补货悄悄停摆、还让人以为是没巡检到。
-     */
-    private record Call(CallResult result, boolean viaAdmin) {
-        String hint() {
-            return viaAdmin ? "【药剂师无建单权限（pharmacy:drugTransfer:add），管理员代建】" : "";
-        }
-    }
-
-    private Call postWithFallback(RoleSession user, String path, String body) {
-        CallResult direct = http.post(path, user.token(), body);
-        if (direct.bizCode() != 403) {
-            return new Call(direct, false);
-        }
-        RoleSession admin = pool.one("admin");
-        if (admin == null) {
-            return new Call(direct, false);
-        }
-        log.warn("药剂师建单被拒（{}），改用管理员代建 {}", path, direct.message());
-        return new Call(http.post(path, admin.token(), body), true);
     }
 
     /** 整库位扫一遍：药库和药房都按「品种 → 未过期批次」收成一张表。 */

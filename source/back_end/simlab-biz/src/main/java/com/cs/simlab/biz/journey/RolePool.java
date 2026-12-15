@@ -18,14 +18,20 @@ import java.util.Map;
  * <p>全链路一次就诊要跨五个岗位，靠一个 admin 账号走不完——权限是按岗位发下去的，
  * 收费员没有医生站的 edit，护士也没有药房的 dispensing。所以这里按配置逐个账号登录、
  * 在自己名下的岗位清单里挑中对应角色，切好之后整轮复用，不再重复登录。
+ *
+ * <p>系统管理员（10012）是只读身份：登录即到岗，没有可切的岗位，也不接业务写操作。
+ * 造数里出现的「登记/开单/入库」一律落到真实岗位，缺岗位就空着让 403 暴露，不拿管理员代做。
  */
 public final class RolePool {
 
     private static final Logger log = LoggerFactory.getLogger(RolePool.class);
 
+    /** 系统管理员角色码：只读身份，登录即到岗，不参与岗位切换与业务写操作。 */
+    public static final String ADMIN_ROLE_CODE = "10012";
+
     /** 别名 → 角色码。收费员 10015（挂号收费同窗）、前台导诊 10018（只建档指引）、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
     public static final Map<String, String> ROLE_CODES = Map.ofEntries(
-            Map.entry("admin", "10012"),
+            Map.entry("admin", ADMIN_ROLE_CODE),
             Map.entry("cashier", "10015"),
             // 挂号写权限 opd:appointments:add 只授给了收费员；前台导诊(10018) 明确「不挂号、不收费」
             Map.entry("registrar", "10015"),
@@ -73,6 +79,15 @@ public final class RolePool {
     private final Map<Long, RoleSession> triageByDept = new LinkedHashMap<>();
     /** 科室 → 本科室排班员会话；排班员是 data_scope=3，只能给本科室开班。 */
     private final Map<Long, RoleSession> schedulerByDept = new LinkedHashMap<>();
+    /** 科室 → 本科室护理会话（护士/护士长），登记入院、写病案首页这些要用。 */
+    private final Map<Long, RoleSession> wardNurseByDept = new LinkedHashMap<>();
+    /** 补登失败过的科室：HIS 不认这个账号就别每个病区都去撞一次。 */
+    private final java.util.Set<Long> wardNurseMissed = new java.util.LinkedHashSet<>();
+    /** 建池时留一份引用：病区护理会话是后面按科室才补登的，不能在 build 里一次性全登一遍。 */
+    private BizSimProperties props;
+    private JsonHttp http;
+    private AuthClient auth;
+    private PostDirectory directory;
 
     public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth,
                                  List<BizSimProperties.Journey.Dept> rosterDepts) {
@@ -86,6 +101,10 @@ public final class RolePool {
         // 配置里的账号是快照：人调岗、离职之后就对不上了，登录失败时回 HIS 查一次当前在岗的人
         PostDirectory dir = props.isDirectoryFill()
                 ? new PostDirectory(http, auth, props.getUsername(), props.getPassword()) : null;
+        pool.props = props;
+        pool.http = http;
+        pool.auth = auth;
+        pool.directory = dir;
         for (BizSimProperties.Account acc : accounts) {
             String role = acc.getRole() == null ? "admin" : acc.getRole();
             String roleCode = acc.getRoleCode() == null ? ROLE_CODES.get(role) : acc.getRoleCode();
@@ -212,6 +231,25 @@ public final class RolePool {
         if (info.bizCode() == 200) {
             name = info.data().path("realName").asText("");
         }
+        // 系统管理员只有 10012 一个岗位：登录即到岗，没有可切的岗位。
+        // 拿 admin 去 postList/switchPost 只会造出一串没有业务含义的切岗记录。
+        if (ADMIN_ROLE_CODE.equals(roleCode)) {
+            long dept = deptId == null ? -1 : deptId;
+            if (dept <= 0) {
+                dept = base.deptId() > 0 ? base.deptId()
+                        : (info.bizCode() == 200 ? info.data().path("deptId").asLong(0) : 0);
+            }
+            long emp = 0;
+            CallResult cur = http.get("/system/employee/current", base.token());
+            if (cur.bizCode() == 200) {
+                emp = cur.data().path("id").asLong(0);
+                String empName = cur.data().path("empName").asText("");
+                if (!empName.isBlank()) {
+                    name = empName;
+                }
+            }
+            return new RoleSession(role, base.token(), ADMIN_ROLE_CODE, dept, emp, name);
+        }
         long targetDept = deptId == null ? -1 : deptId;
         if (targetDept <= 0) {
             for (AuthClient.PostRef ref : auth.postList(base.token())) {
@@ -323,6 +361,64 @@ public final class RolePool {
             }
         }
         return null;
+    }
+
+    /**
+     * 病区经办人：本科室的护士（10014）或护士长（10021）。
+     *
+     * <p>入院/出院/病案首页这些写接口挂的是护理岗的权限码（护士站办入出院），系统管理员不承担业务操作，
+     * 拿 admin 代做只会把「谁办的入院」记错人。池里没有本科室护理会话时，按 nurse-roster 配的
+     * 本科室护士长账号补登一个；补不上返回 null，由调用方记「缺岗位」，不拿管理员或别科护士顶。
+     */
+    public RoleSession wardNurseFor(long deptId) {
+        if (deptId <= 0) {
+            return null;
+        }
+        for (List<RoleSession> list : byRole.values()) {
+            for (RoleSession s : list) {
+                if (s.deptId() == deptId
+                        && ("10014".equals(s.roleCode()) || "10021".equals(s.roleCode()))) {
+                    return s;
+                }
+            }
+        }
+        if (props == null || auth == null) {
+            return null;
+        }
+        synchronized (wardNurseByDept) {
+            RoleSession cached = wardNurseByDept.get(deptId);
+            if (cached != null) {
+                return cached;
+            }
+            if (wardNurseMissed.contains(deptId)) {
+                return null;
+            }
+            String user = props.getNurseRoster().getHeadNurses().get(String.valueOf(deptId));
+            try {
+                RoleSession s = null;
+                if (user != null && !user.isBlank()) {
+                    s = loginAs(http, auth, user, props.getPassword(), "headnurse", "10021", deptId);
+                } else if (directory != null) {
+                    String filled = directory.findUsername("10014", deptId, null);
+                    if (filled != null && !filled.isBlank()) {
+                        s = loginAs(http, auth, filled, props.getPassword(), "nurse", "10014", deptId);
+                    }
+                }
+                if (s == null) {
+                    wardNurseMissed.add(deptId);
+                    log.warn("科室 {} 没有可用的护士/护士长账号，该科室的住院造数跳过", deptId);
+                    return null;
+                }
+                byRole.computeIfAbsent(s.role(), k -> new ArrayList<>()).add(s);
+                wardNurseByDept.put(deptId, s);
+                log.info("病区护理岗位已就绪：{}（科室 {}，角色 {}）", s.realName(), deptId, s.roleCode());
+                return s;
+            } catch (Exception e) {
+                wardNurseMissed.add(deptId);
+                log.warn("科室 {} 护理岗位登录/切岗失败：{}", deptId, e.getMessage());
+                return null;
+            }
+        }
     }
 
     /** 挂号台：收费员（10015，data_scope=1 全院，挂号与收费同窗），与分诊护士分开配。 */

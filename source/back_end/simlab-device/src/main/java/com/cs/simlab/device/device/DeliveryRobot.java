@@ -429,6 +429,8 @@ public class DeliveryRobot extends DeviceRuntime {
         cp.put("stageDeadline", stageDeadline);
         cp.put("nextHopAt", nextHopAt);
         cp.put("boxClock", boxClock);
+        cp.put("chargeStartAt", chargeStartAt);
+        cp.put("lowBatteryReported", lowBatteryReported);
         if (pendingOrder != null) {
             cp.put("pendingOrder", pendingOrder.toString());
         }
@@ -437,7 +439,9 @@ public class DeliveryRobot extends DeviceRuntime {
 
     /**
      * 按检查点续跑：装货装到一半接着装、在梯厅排队接着等、签收签一半接着签。
-     * 空闲/已收车的不恢复——上一趟的尾巴不该被带进新进程。
+     * <p>
+     * 物理量（电量、里程）无论是否续跑任务都先回填——重启不能把今天掉过的电、跑过的里程归零重来；
+     * 只有在途任务的单据/节点/载重随阶段恢复，待命/在桩的车不带上一趟的任务尾巴。
      */
     @Override
     public boolean restoreCheckpoint(Map<String, Object> cp) {
@@ -446,10 +450,28 @@ public class DeliveryRobot extends DeviceRuntime {
         }
         try {
             String phase = str(cp.get("phase"));
+            long now = System.currentTimeMillis();
+
+            // 物理量先回填：电量、里程不随任务态一起重置。
+            this.odometer = dbl(cp.get("odometer"), 0);
+            Object bat = cp.get("battery");
+            if (bat instanceof Number n) {
+                this.battery = n.doubleValue();
+            }
+            this.chargeStartAt = longOf(cp.get("chargeStartAt"), 0);
+            this.lowBatteryReported = cpBool(cp, "lowBatteryReported", false);
+
+            // 待命/在桩不续跑上一趟的任务尾巴：清空在途货物与挂单，按待命上线；电量里程已恢复。
             if (phase == null || "IDLE".equals(phase) || "CHARGING".equals(phase)) {
+                this.taskState = "CHARGING".equals(phase) ? "CHARGING" : "IDLE";
+                this.loadKg = 0;
+                this.boxesOnboard = 0;
+                this.boxCount = 0;
+                this.tripLoadKg = 0;
+                this.pendingOrder = null;
                 return false;
             }
-            long now = System.currentTimeMillis();
+
             this.taskState = phase;
             this.node = intOf(cp.get("node"), 0);
             String routeText = str(cp.get("route"));
@@ -473,7 +495,6 @@ public class DeliveryRobot extends DeviceRuntime {
             this.boxKg = dbl(cp.get("boxKg"), 0);
             this.taskStartAt = longOf(cp.get("taskStartAt"), now);
             this.odometerAtStart = dbl(cp.get("odometerAtStart"), 0);
-            this.odometer = dbl(cp.get("odometer"), 0);
             this.elevatorWaitedMs = longOf(cp.get("elevatorWaitedMs"), 0);
             this.elevatorQueueMs = longOf(cp.get("elevatorQueueMs"), 0);
             this.elevatorRideMs = longOf(cp.get("elevatorRideMs"), 0);
@@ -484,10 +505,6 @@ public class DeliveryRobot extends DeviceRuntime {
             String pending = str(cp.get("pendingOrder"));
             if (pending != null && !pending.isBlank()) {
                 this.pendingOrder = json.readTree(pending);
-            }
-            Object bat = cp.get("battery");
-            if (bat instanceof Number n) {
-                this.battery = n.doubleValue();
             }
             publishStatus("RUNNING");
             publishEvent("TASK_RESUME", String.format(

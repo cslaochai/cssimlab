@@ -36,21 +36,27 @@ public class BizAutoStarter implements ApplicationRunner {
     private final RobotDispatchDemandService robotDispatch;
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
+    private final MerchantOnboardService merchantOnboard;
     private ScheduledExecutorService retry;
     /** 护理排班补铺：独立节拍，不受门诊链路「启动成功就停重试」影响。 */
     private ScheduledExecutorService rosterTick;
     /** 总值班补铺：医疗/护理/行政/院领导带班四条线，按天往前滚。 */
     private ScheduledExecutorService dutyTick;
+    /** 科室医生值班在岗补铺：急诊/住院科室按定额补医生在岗班，独立节拍。 */
+    private ScheduledExecutorService dutyDoctorTick;
     /** 手术室巡检：铺台/开台/收台，同样独立于门诊链路。 */
     private ScheduledExecutorService operationTick;
     /** 收单流量：直接调 chaipay 下单，跨境这部分 HIS 造不出来。 */
     private ScheduledExecutorService payFlowTick;
     /** 结算跑批：把这段时间新收的钱滚进当天清算批，出款和账单页才有数据。 */
     private ScheduledExecutorService settleTick;
+    /** 商户准入：按小时往 chaipay 进件，商户管理里持续有新商户。 */
+    private ScheduledExecutorService merchantTick;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
                           InfusionService infusion, RobotDispatchDemandService robotDispatch,
-                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow) {
+                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
+                          MerchantOnboardService merchantOnboard) {
         this.engine = engine;
         this.props = props;
         this.journey = journey;
@@ -58,15 +64,18 @@ public class BizAutoStarter implements ApplicationRunner {
         this.robotDispatch = robotDispatch;
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
+        this.merchantOnboard = merchantOnboard;
     }
 
     @Override
     public void run(ApplicationArguments args) {
         startNurseRoster();
         startDutyRoster();
+        startDutyDoctor();
         startOperationTheatre();
         startPayFlow();
         startSettlement();
+        startMerchantOnboard();
         // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
         // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
         boolean anyAuto = props.isAutoStart()
@@ -192,6 +201,33 @@ public class BizAutoStarter implements ApplicationRunner {
         }, 120, tick * 60L, TimeUnit.SECONDS);
     }
 
+    /**
+     * 科室医生值班在岗补铺。
+     *
+     * <p>跟护理排班同构：按本周 + 未来周给急诊/住院科室补医生在岗班，幂等（已有在岗行跳过）。
+     * 写班走医务调配员(10045)，整周审核发布走管理员(10012)。
+     * 关掉：{@code cs-sim.duty-doctor.auto=false}。
+     */
+    private void startDutyDoctor() {
+        BizSimProperties.DutyDoctor cfg = props.getDutyDoctor();
+        if (!cfg.isEnabled() || !cfg.isAuto()) {
+            return;
+        }
+        dutyDoctorTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-duty-doctor"));
+        dutyDoctorTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = journey.dutyDoctorRoster().runAsync();
+                if (r.get("code") instanceof Integer code && code == 200) {
+                    log.info("医生值班在岗巡检已触发（本周 + 未来周）");
+                } else {
+                    log.info("医生值班在岗巡检跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("医生值班在岗巡检未成功：{}", e.getMessage());
+            }
+        }, 90, 60 * 60, TimeUnit.SECONDS);
+    }
+
     @PreDestroy
     public void close() {
         shutdown();
@@ -201,6 +237,9 @@ public class BizAutoStarter implements ApplicationRunner {
         if (dutyTick != null) {
             dutyTick.shutdownNow();
         }
+        if (dutyDoctorTick != null) {
+            dutyDoctorTick.shutdownNow();
+        }
         if (operationTick != null) {
             operationTick.shutdownNow();
         }
@@ -209,6 +248,9 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         if (settleTick != null) {
             settleTick.shutdownNow();
+        }
+        if (merchantTick != null) {
+            merchantTick.shutdownNow();
         }
     }
 
@@ -266,6 +308,34 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.warn("清算批未成功：{}", e.getMessage());
             }
         }, 120, settleSeconds, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 商户准入。
+     *
+     * <p>独立节拍，跟收单、清算互不依赖：平台重启、商户被冻结都不影响新进件。
+     * 间隔由 {@code cs-sim.merchant-onboard.per-hour} 折算（10 家/小时 ≈ 6 分钟一家），
+     * 均匀撒点而不是整点批量进，商户管理首屏的时间戳才像真的有人在办业务。
+     * 首次延迟 30 秒，等 chaipay 与运营账号先就绪。
+     */
+    private void startMerchantOnboard() {
+        BizSimProperties.MerchantOnboard cfg = props.getMerchantOnboard();
+        if (!merchantOnboard.enabled() || !cfg.isAuto()) {
+            return;
+        }
+        int perHour = Math.max(1, cfg.getPerHour());
+        long interval = Math.max(30, 3600L / perHour);
+        merchantTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-merchant"));
+        merchantTick.scheduleWithFixedDelay(() -> {
+            try {
+                Map<String, Object> r = merchantOnboard.onboardOnce();
+                if (!Integer.valueOf(200).equals(r.get("code"))) {
+                    log.info("商户进件跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("商户进件未成功：{}", e.getMessage());
+            }
+        }, 30, interval, TimeUnit.SECONDS);
     }
 
     /**

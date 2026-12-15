@@ -1,0 +1,280 @@
+
+== biz_checkup_record ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键ID
+record_no | varchar(32) | NO | null | 体检编号
+dept_id | bigint | YES | null | 归属科室ID（登记人当前岗位科室；列表按授权科室收口）
+patient_id | bigint | NO | 0 | 体检人ID
+patient_name | varchar(50) | NO |  | 体检人姓名（快照）
+gender | tinyint | YES | null | 性别（2-女 9-未知）
+age | int | YES | null | 年龄
+phone | varchar(20) | YES | null | 联系电话（快照）
+person_type | tinyint | NO | 1 | 体检对象（1-个人 2-团体）
+package_id | bigint | NO | 0 | 套餐ID
+package_name | varchar(100) | NO |  | 套餐名称（快照）
+total_amount | decimal(10,2) | NO | 0.00 | 应收金额
+checkup_date | date | NO | curdate() | 体检日期
+record_status | tinyint | NO | 1 | 状态（1-已登记 2-检查中 3-已完成 4-已出报告）
+conclusion | varchar(1000) | YES | null | 总检结论
+doctor_name | varchar(50) | YES | null | 总检医师
+report_time | datetime | YES | null | 报告时间
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 创建时间
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 更新时间
+del_flag | tinyint | NO | 0 | 删除标志（0-正常 1-删除）
+remark | varchar(500) | YES | null | 备注
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== biz_checkup_result ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键ID
+record_id | bigint | NO | 0 | 体检登记ID
+item_source | tinyint | YES | null | 项目来源（1-检验项目 2-检查项目 3-一般检查）
+item_id | bigint | YES | null | 来源目录项目ID
+item_code | varchar(32) | YES | null | 来源目录项目编码
+item_name | varchar(100) | NO |  | 项目名称
+group_name | varchar(100) | YES | null | 组合/项目组名称（血常规、肝功能九项等）
+item_type | tinyint | NO | 1 | 项目类别（1-检验 2-检查 3-一般）
+ref_standard | varchar(200) | YES | null | 参考范围
+unit | varchar(50) | YES | null | 计量单位
+result_value | varchar(500) | YES | null | 结果值/所见
+abnormal_flag | tinyint | NO | 0 | 异常标志（0-正常 1-异常 2-待查）
+summary_text | varchar(500) | YES | null | 单项小结/建议
+checker_name | varchar(50) | YES | null | 检查/检验医师
+result_time | datetime | YES | null | 结果录入时间
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 创建时间
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 更新时间
+del_flag | tinyint | NO | 0 | 删除标志（0-正常 1-删除）
+remark | varchar(500) | YES | null | 备注
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== biz_inspection_record ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键ID
+record_no | varchar(32) | NO | null | 检查记录号（唯一）
+apply_id | bigint | NO | 0 | 申请单ID
+apply_no | varchar(32) | NO |  | 申请单号
+patient_id | bigint | NO | 0 | 患者ID
+patient_no | varchar(32) | NO |  | 患者号
+patient_name | varchar(50) | NO |  | 患者姓名
+gender | tinyint | YES | null | 性别（1-男 2-女）
+age | int | YES | null | 年龄
+phone | varchar(20) | YES | null | 手机号码
+visit_date | date | YES | null | 就诊日期
+apply_dept_id | bigint | YES | null | 申请科室ID
+apply_dept_name | varchar(100) | YES | null | 申请科室
+apply_doctor_id | bigint | YES | null | 申请医生ID
+apply_doctor_name | varchar(50) | YES | null | 申请医生
+inspection_item_id | bigint | NO | 0 | 检查项目ID
+inspection_item_code | varchar(32) | NO |  | 检查项目编码
+inspection_item_name | varchar(200) | NO |  | 检查项目名称
+inspection_dept_id | bigint | YES | null | 检查科室ID
+inspection_dept_name | varchar(100) | YES | null | 检查科室名称
+body_part | varchar(200) | YES | null | 检查部位
+inspection_purpose | varchar(500) | YES | null | 检查目的
+clinical_diagnosis | varchar(500) | YES | null | 临床诊断
+price | decimal(10,2) | YES | null | 检查费用
+appointment_time | datetime | YES | null | 预约时间
+check_in_time | datetime | YES | null | 签到时间
+execute_time | datetime | YES | null | 执行时间
+execute_by | varchar(64) | YES | null | 执行人
+result_description | text | YES | null | 检查描述
+result_conclusion | text | YES | null | 检查结论
+report_sign_id | bigint | YES | null | 报告医师签名ID
+report_signed_time | datetime | YES | null | 报告签名时刻
+result_image | varchar(500) | YES | null | 检查影像路径
+record_status | tinyint | YES | null | 记录状态（1-已登记 2-已签到 3-检查中 4-已出结果 5-已审核 6-已发布 7-已取消）
+audit_by | varchar(64) | YES | null | 审核人（初审）
+audit_sign_id | bigint | YES | null | 审核医师签名ID
+audit_sign_image | longtext | YES | null | 审核医师签名笔迹（base64 PNG）
+audit_signed_time | datetime | YES | null | 审核签名时刻
+report_pdf_path | varchar(300) | YES | null | 签名报告PDF路径（审核通过时生成）
+report_pdf_hash | varchar(64) | YES | null | 报告PDF文件SHA-256
+report_pdf_sign | text | YES | null | 报告PDF文件签名值（Base64）
+report_pdf_cert_id | bigint | YES | null | 报告PDF签名证书ID
+report_pdf_signed_time | datetime | YES | null | 报告PDF签名时刻
+audit_time | datetime | YES | null | 审核时间
+audit2_by | varchar(64) | YES | null | 复审人
+audit2_time | datetime | YES | null | 复审时间
+report_time | datetime | YES | null | 报告发布时间
+report_by | varchar(64) | YES | null | 报告发布人
+cancel_time | datetime | YES | null | 取消时间
+cancel_reason | varchar(200) | YES | null | 取消原因
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 创建时间
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 更新时间
+del_flag | tinyint | NO | 0 | 删除标志（0-正常 1-删除）
+remark | varchar(500) | YES | null | 备注
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== biz_laboratory_record ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键ID
+record_no | varchar(32) | NO | null | 检验记录号（唯一）
+apply_id | bigint | NO | 0 | 申请单ID
+apply_no | varchar(32) | NO |  | 申请单号
+patient_id | bigint | NO | 0 | 患者ID
+patient_no | varchar(32) | NO |  | 患者号
+patient_name | varchar(50) | NO |  | 患者姓名
+gender | tinyint | YES | null | 性别（1-男 2-女）
+age | int | YES | null | 年龄
+phone | varchar(20) | YES | null | 手机号码
+visit_date | date | YES | null | 就诊日期
+apply_dept_id | bigint | YES | null | 申请科室ID
+apply_dept_name | varchar(100) | YES | null | 申请科室
+apply_doctor_id | bigint | YES | null | 申请医生ID
+apply_doctor_name | varchar(50) | YES | null | 申请医生
+laboratory_item_id | bigint | NO | 0 | 检验项目ID
+laboratory_item_code | varchar(32) | NO |  | 检验项目编码
+laboratory_item_name | varchar(200) | NO |  | 检验项目名称
+laboratory_dept_id | bigint | YES | null | 检验科室ID
+laboratory_dept_name | varchar(100) | YES | null | 检验科室名称
+specimen_type | varchar(50) | NO |  | 标本类型（血液、尿液、粪便等）
+specimen_no | varchar(50) | YES | null | 标本编号
+specimen_status | tinyint | YES | null | 标本状态（1-待采集 2-已采集 3-已接收 4-检测中 5-已完成 6-已退回）
+sample_time | datetime | YES | null | 采样时间
+sample_by | varchar(64) | YES | null | 采样人
+receive_time | datetime | YES | null | 接收时间
+receive_by | varchar(64) | YES | null | 接收人
+execute_time | datetime | YES | null | 检测时间
+execute_by | varchar(64) | YES | null | 检测人
+price | decimal(10,2) | YES | null | 检验费用
+diagnosis | text | YES | null | 检验结论/诊断
+report_sign_id | bigint | YES | null | 报告医师签名ID
+report_signed_time | datetime | YES | null | 报告签名时刻
+suggestions | text | YES | null | 建议
+record_status | tinyint | YES | null | 记录状态（1-已登记 2-已采样 3-已接收 4-检测中 5-已出结果 6-已审核 7-已发布 8-已取消）
+audit_by | varchar(64) | YES | null | 审核人（初审）
+audit_sign_id | bigint | YES | null | 审核医师签名ID
+audit_sign_image | longtext | YES | null | 审核医师签名笔迹（base64 PNG）
+audit_signed_time | datetime | YES | null | 审核签名时刻
+report_pdf_path | varchar(300) | YES | null | 签名报告PDF路径（审核通过时生成）
+report_pdf_hash | varchar(64) | YES | null | 报告PDF文件SHA-256
+report_pdf_sign | text | YES | null | 报告PDF文件签名值（Base64）
+report_pdf_cert_id | bigint | YES | null | 报告PDF签名证书ID
+report_pdf_signed_time | datetime | YES | null | 报告PDF签名时刻
+audit_time | datetime | YES | null | 审核时间
+audit2_by | varchar(64) | YES | null | 复审人
+audit2_time | datetime | YES | null | 复审时间
+report_time | datetime | YES | null | 报告发布时间
+report_by | varchar(64) | YES | null | 报告发布人
+cancel_time | datetime | YES | null | 取消时间
+cancel_reason | varchar(200) | YES | null | 取消原因
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 创建时间
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 更新时间
+del_flag | tinyint | NO | 0 | 删除标志（0-正常 1-删除）
+remark | varchar(500) | YES | null | 备注
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== biz_infectious_report ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键
+report_no | varchar(32) | NO | null | 报卡编号
+patient_id | bigint | NO | 0 | 患者ID
+patient_no | varchar(32) | NO |  | 患者编号（快照）
+patient_name | varchar(50) | NO |  | 患者姓名（快照）
+gender | tinyint | YES | null | 性别
+age | int | YES | null | 年龄（快照）
+regist_id | bigint | YES | null | 门诊就诊ID
+inp_id | bigint | YES | null | 住院记录ID
+visit_dept_id | bigint | YES | null | 发现/就诊科室ID（快照）
+visit_dept_name | varchar(100) | YES | null | 发现/就诊科室（快照）
+disease_id | bigint | NO | 0 | 病种ID
+disease_code | varchar(16) | NO |  | 病种编码（快照）
+disease_name | varchar(50) | NO |  | 病种名称（快照）
+infectious_class | tinyint | NO | 0 | 传染病类别（快照，1甲/2乙/3丙）
+icd10 | varchar(16) | YES | null | ICD-10（快照）
+report_deadline | datetime | NO | now() | 报卡时限
+clinical_desc | varchar(500) | YES | null | 临床摘要
+report_status | tinyint | NO | 1 | 状态
+report_count | int | NO | 1 | 报卡次数
+report_by | bigint | NO | 0 | 填卡医生ID
+report_by_name | varchar(50) | NO |  | 填卡医生姓名（快照）
+report_time | datetime | NO | now() | 填卡时间
+audit_by_name | varchar(50) | YES | null | 审核人姓名
+audit_time | datetime | YES | null | 审核时间
+audit_opinion | varchar(200) | YES | null | 审核意见
+return_reason | varchar(200) | YES | null | 退报原因
+notify_time | datetime | YES | null | 最近一次超时催报时间
+direct_time | datetime | YES | null | 直报时间
+direct_payload | text | YES | null | 直报报文
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 
+del_flag | tinyint | NO | 0 | 删除标记
+remark | varchar(255) | YES | null | 
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== biz_report ==
+COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | COLUMN_COMMENT
+id | bigint | NO | null | 主键ID
+report_no | varchar(32) | NO | null | 报告编号（唯一）
+report_type | tinyint | NO | 0 | 报告类型（1-检查报告 2-检验报告）
+record_id | bigint | NO | 0 | 检查/检验记录ID
+record_no | varchar(32) | NO |  | 检查/检验记录号
+patient_id | bigint | NO | 0 | 患者ID
+patient_no | varchar(32) | NO |  | 患者号
+patient_name | varchar(50) | NO |  | 患者姓名
+gender | tinyint | YES | null | 性别（1-男 2-女）
+age | int | YES | null | 年龄
+visit_date | date | YES | null | 就诊日期
+item_name | varchar(200) | NO |  | 项目名称
+exam_method | varchar(200) | YES | null | 检查方法
+exam_dept_name | varchar(100) | YES | null | 检查/检验科室
+apply_dept_name | varchar(100) | YES | null | 申请科室
+apply_doctor_id | bigint | YES | null | 申请医生ID
+apply_doctor_name | varchar(50) | YES | null | 申请医生
+clinical_diagnosis | varchar(500) | YES | null | 临床诊断
+report_content | text | YES | null | 报告内容
+conclusion | text | YES | null | 报告结论
+positive_flag | tinyint | YES | null | 阴阳性（0-未判定 1-阴性 2-阳性 3-未见异常）
+is_critical | tinyint | NO | 0 | 是否危急（0-否 1-是）
+write_by | varchar(64) | YES | null | 报告书写人
+write_by_id | bigint | YES | null | 报告书写人员工ID
+write_time | datetime | YES | null | 报告书写时间
+template_id | bigint | YES | null | 使用的报告模板ID
+reject_reason | varchar(500) | YES | null | 退回原因
+report_version | int | NO | 1 | 报告版本号
+film_count | int | NO | 0 | 已登记胶片张数
+suggestions | text | YES | null | 建议
+report_status | tinyint | YES | null | 报告状态（1-待审核 2-初审通过 3-已审核 4-已发布 5-已作废）
+audit_by | varchar(64) | YES | null | 审核人（初审）
+audit_time | datetime | YES | null | 审核时间
+audit2_by | varchar(64) | YES | null | 复审人
+audit2_time | datetime | YES | null | 复审时间
+publish_time | datetime | YES | null | 发布时间
+publish_by | varchar(64) | YES | null | 发布人
+is_urgent | tinyint | YES | null | 是否加急（0-否 1-是）
+report_file_path | varchar(500) | YES | null | 报告文件路径
+create_by | varchar(64) | NO |  | 创建人
+create_time | datetime | NO | now() | 创建时间
+update_by | varchar(64) | NO |  | 更新人
+update_time | datetime | NO | now() | 更新时间
+del_flag | tinyint | NO | 0 | 删除标志（0-正常 1-删除）
+remark | varchar(500) | YES | null | 备注
+create_by_id | bigint | NO | 0 | 创建人ID
+update_by_id | bigint | NO | 0 | 更新人ID
+
+== dict checkup ==
+dict_type | dict_value | dict_label
+his_checkup_person_type | 1 | 个人
+his_checkup_person_type | 2 | 团体
+his_checkup_record_status | 1 | 已登记
+his_checkup_record_status | 2 | 检查中
+his_checkup_record_status | 3 | 已完成
+his_checkup_record_status | 4 | 已出报告
+his_checkup_result_flag | 0 | 正常
+his_checkup_result_flag | 1 | 异常
+his_checkup_result_flag | 2 | 待查

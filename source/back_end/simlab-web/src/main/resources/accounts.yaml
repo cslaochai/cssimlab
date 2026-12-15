@@ -8,9 +8,10 @@
 # 外部同名文件优先：把 accounts.yaml 放到启动目录（跑 jar 时所在目录）就会盖掉 jar 里这份。
 cs-sim:
   # 门诊链路要跨五个岗位，一个账号走不完：各个角色一个账号，同一口令
+  # admin 只用于只读查询（主数据、看板、对账），不办业务、不切岗——登记/开单/结算一律落到下面的真实岗位
   accounts:
     - role: admin
-      username: admin          # 补号/审核排班要管理员角色
+      username: admin          # 系统管理员：只读身份，登录即到岗，没有可切的岗位
     - role: cashier
       username: fengxuejing    # 财务科 收费员
     - role: insurance

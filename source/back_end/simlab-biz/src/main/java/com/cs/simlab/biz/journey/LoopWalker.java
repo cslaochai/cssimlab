@@ -136,7 +136,12 @@ public final class LoopWalker {
             row.put("detail", "缺前置变量：" + node.requires());
             return BLOCKED;
         }
-        RoleSession session = node.role().isBlank() ? pool.one("admin") : pool.one(node.role());
+        if (node.role().isBlank()) {
+            // 以前没写 role 就拿管理员顶上：结果是管理员在办业务，权限和留痕都是错的
+            row.put("detail", "节点没写执行岗位：管理员只读，不代做业务步骤");
+            return SKIP;
+        }
+        RoleSession session = pool.one(node.role());
         if (session == null) {
             row.put("detail", "缺岗位账号：" + node.role());
             return SKIP;

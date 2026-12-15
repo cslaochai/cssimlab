@@ -97,6 +97,9 @@ public class BizSimProperties {
     /** 全院总值班：医疗/护理/行政/院领导带班四条线，各归口科室用自己的账号排、另一个账号审。 */
     private DutyRoster dutyRoster = new DutyRoster();
 
+    /** 科室医生值班在岗：急诊/住院科室按定额补医生在岗班（岗位出勤通道），消除人力缺口对照。 */
+    private DutyDoctor dutyDoctor = new DutyDoctor();
+
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
@@ -117,6 +120,23 @@ public class BizSimProperties {
      * HIS 只能走国内本币，跨境这部分只能由仿真器自己扮演商户侧来造。
      */
     private PayFlow payFlow = new PayFlow();
+
+    /**
+     * 商户准入：仿真器扮演运营专员，按小时往 chaipay 进件。
+     *
+     * <p>走运营台的 {@code POST /api/merchants}，和人工在商户管理页点「新增商户」同一条链路：
+     * 发号、落库都由平台自己完成，商户管理首屏按创建时间倒序，新进件立刻能看见。
+     * 平台准入放在仿真里跑，而不是拿批量脚本往库里塞——准入本身就是运营动作。
+     */
+    private MerchantOnboard merchantOnboard = new MerchantOnboard();
+
+    public MerchantOnboard getMerchantOnboard() {
+        return merchantOnboard;
+    }
+
+    public void setMerchantOnboard(MerchantOnboard merchantOnboard) {
+        this.merchantOnboard = merchantOnboard;
+    }
 
     public PayFlow getPayFlow() {
         return payFlow;
@@ -140,6 +160,14 @@ public class BizSimProperties {
 
     public void setNurseRoster(NurseRoster nurseRoster) {
         this.nurseRoster = nurseRoster;
+    }
+
+    public DutyDoctor getDutyDoctor() {
+        return dutyDoctor;
+    }
+
+    public void setDutyDoctor(DutyDoctor dutyDoctor) {
+        this.dutyDoctor = dutyDoctor;
     }
 
     public DutyRoster getDutyRoster() {
@@ -283,6 +311,77 @@ public class BizSimProperties {
      * <p>链路是「商户下单 → 渠道路由 → 授权 → 请款」，走的是平台真实收单接口，
      * 落 PaymentIntent 表，和手工点的用例完全同一条路，不是往库里塞假数据。
      */
+    /**
+     * 商户准入仿真：把「今天又有新商户进件」这件事按真实节奏跑出来。
+     *
+     * <p>默认 10 家/小时，节奏是均匀撒点而不是整点批量进——真实进件是一条一条来的，
+     * 集中进 10 家会让商户管理首屏的时间戳挤在同一秒。
+     */
+    public static class MerchantOnboard {
+        /** 关掉就完全不进件。 */
+        private boolean enabled = true;
+        /** 进程起来后自动按节奏进件。 */
+        private boolean auto = true;
+        /** 每小时进件家数：10 家/小时约等于 6 分钟一家。 */
+        private int perHour = 10;
+        /** chaipay 平台根地址（不带 /api）。 */
+        private String baseUrl = "http://localhost:8099";
+        /**
+         * 进件账号：要 merchant:create，归运营专员(10002)。
+         * 平台管理员 10001 只有 merchant:view，拿它进件一律 403。
+         */
+        private String username = "lichengyu";
+        private String password = "admin123";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isAuto() {
+            return auto;
+        }
+
+        public void setAuto(boolean auto) {
+            this.auto = auto;
+        }
+
+        public int getPerHour() {
+            return perHour;
+        }
+
+        public void setPerHour(int perHour) {
+            this.perHour = perHour;
+        }
+
+        public String getBaseUrl() {
+            return baseUrl;
+        }
+
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+
+        public String getPassword() {
+            return password;
+        }
+
+        public void setPassword(String password) {
+            this.password = password;
+        }
+    }
+
     public static class PayFlow {
         /** 关掉就完全不下收单流量，资金流向图只能是 HIS 那一侧。 */
         private boolean enabled = true;
@@ -1634,12 +1733,25 @@ public class BizSimProperties {
          */
         private Map<String, Integer> posts = new LinkedHashMap<>();
 
+        /** 是否同时排门诊科室护理（unitType=2）。病区护理不受此开关影响。 */
+        private boolean clinicEnabled = true;
+
+        /** 门诊护理科室清单（空=不自动枚举，仅排下列科室）；科室ID 即 sys_department.id。 */
+        private List<Long> clinicDeptIds = new ArrayList<>();
+
+        /**
+         * 门诊科室班次定额：门诊不排夜班，只排白班类。键名同 {@link #posts}，缺省主班 1、白班 1。
+         */
+        private Map<String, Integer> clinicPosts = new LinkedHashMap<>();
+
         public NurseRoster() {
             posts.put("护理主班", 1);
             posts.put("护理白班", 2);
             posts.put("护理帮班", 1);
             posts.put("护理前夜班", 1);
             posts.put("护理后夜班", 1);
+            clinicPosts.put("护理主班", 1);
+            clinicPosts.put("护理白班", 1);
         }
 
         public boolean isEnabled() {
@@ -1733,6 +1845,166 @@ public class BizSimProperties {
 
         public void setPosts(Map<String, Integer> posts) {
             this.posts = posts;
+        }
+
+        public boolean isClinicEnabled() {
+            return clinicEnabled;
+        }
+
+        public void setClinicEnabled(boolean clinicEnabled) {
+            this.clinicEnabled = clinicEnabled;
+        }
+
+        public List<Long> getClinicDeptIds() {
+            return clinicDeptIds;
+        }
+
+        public void setClinicDeptIds(List<Long> clinicDeptIds) {
+            this.clinicDeptIds = clinicDeptIds;
+        }
+
+        public Map<String, Integer> getClinicPosts() {
+            return clinicPosts;
+        }
+
+        public void setClinicPosts(Map<String, Integer> clinicPosts) {
+            this.clinicPosts = clinicPosts;
+        }
+    }
+
+    /**
+     * 科室医生值班在岗参数：给急诊/住院科室补医生在岗班，走岗位出勤通道
+     * （{@code /system/staffSchedule/staffScheduleUpsert}），不挂门诊号源、不占诊室。
+     *
+     * <p>缺口对照读的是核心出勤表 biz_staff_schedule（staff_type=1、duty_status=1、
+     * publish_status ∈ {2,4}），号源池班和值班班在这张表上是同一行。这里只补在岗事实，
+     * 门诊出诊号源仍由 {@code ScheduleSeeder} 那条链路铺。
+     */
+    public static class DutyDoctor {
+
+        /** 总开关。 */
+        private boolean enabled = true;
+
+        /** 进程起来先续排本周窗口，之后按周期补。 */
+        private boolean auto = true;
+
+        /** 首次铺几周（含本周）。 */
+        private int weeks = 2;
+
+        /** 写班账号：医务调配员(10045，data_scope=1 全院)，带 staff:schedule:add。 */
+        private String writerUsername = "tanxiangli";
+
+        /** 审核账号：系统管理员(10012)，岗位排班审核全局豁免。 */
+        private String auditorUsername = "admin";
+
+        /** 待补在岗的科室清单。医生从科室员工清单动态拉取，这里只配单元与班次定额。 */
+        private List<Dept> depts = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isAuto() {
+            return auto;
+        }
+
+        public void setAuto(boolean auto) {
+            this.auto = auto;
+        }
+
+        public int getWeeks() {
+            return weeks;
+        }
+
+        public void setWeeks(int weeks) {
+            this.weeks = weeks;
+        }
+
+        public String getWriterUsername() {
+            return writerUsername;
+        }
+
+        public void setWriterUsername(String writerUsername) {
+            this.writerUsername = writerUsername;
+        }
+
+        public String getAuditorUsername() {
+            return auditorUsername;
+        }
+
+        public void setAuditorUsername(String auditorUsername) {
+            this.auditorUsername = auditorUsername;
+        }
+
+        public List<Dept> getDepts() {
+            return depts;
+        }
+
+        public void setDepts(List<Dept> depts) {
+            this.depts = depts;
+        }
+
+        /** 单个待补科室：排班域与班次按科室性质定。 */
+        public static class Dept {
+
+            /** 科室ID。 */
+            private Long deptId;
+
+            /** 科室名（读不到时回填，仅展示用）。 */
+            private String deptName;
+
+            /** 排班域：ER=急诊值班(scope 2)，OPD=门诊/住院岗位出勤(scope 3)。 */
+            private String scope = "OPD";
+
+            /** 值班班次ID（biz_shift）：急诊白班 / 医师值班白班。 */
+            private Long shiftId;
+
+            /** 每天在岗定额（规则表 min_staff）。 */
+            private int minStaff = 1;
+
+            public Long getDeptId() {
+                return deptId;
+            }
+
+            public void setDeptId(Long deptId) {
+                this.deptId = deptId;
+            }
+
+            public String getDeptName() {
+                return deptName;
+            }
+
+            public void setDeptName(String deptName) {
+                this.deptName = deptName;
+            }
+
+            public String getScope() {
+                return scope;
+            }
+
+            public void setScope(String scope) {
+                this.scope = scope;
+            }
+
+            public Long getShiftId() {
+                return shiftId;
+            }
+
+            public void setShiftId(Long shiftId) {
+                this.shiftId = shiftId;
+            }
+
+            public int getMinStaff() {
+                return minStaff;
+            }
+
+            public void setMinStaff(int minStaff) {
+                this.minStaff = minStaff;
+            }
         }
     }
 

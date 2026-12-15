@@ -80,9 +80,6 @@ public class BagNurseService {
     private int bagMinMl;
     @Value("${cs-sim.bag-nurse.bag-max-ml:500}")
     private int bagMaxMl;
-    /** 护理岗位都没配到泵所在科室时的兜底：用管理员会话全院查（演示环境要能看到闭环跑完）。 */
-    @Value("${cs-sim.bag-nurse.admin-fallback:true}")
-    private boolean adminFallback;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -173,16 +170,9 @@ public class BagNurseService {
         for (RoleSession s : sessions) {
             collect(s, tasks);
         }
-        if (tasks.isEmpty() && adminFallback) {
-            RoleSession admin = adminSession();
-            if (admin != null) {
-                collect(admin, tasks);
-                if (!tasks.isEmpty()) {
-                    lastPickRole = "admin(全院兜底)";
-                }
-            }
-        }
         if (tasks.isEmpty()) {
+            // 护理岗位没配到泵所在科室时就是没人接，不再拿管理员全院长查兜底：
+            // 换瓶完成是护理操作，落到只读账号名下等于伪造执行人。
             return;
         }
         for (Task t : tasks.values()) {
@@ -306,11 +296,6 @@ public class BagNurseService {
             }
         }
         return out;
-    }
-
-    private RoleSession adminSession() {
-        RolePool pool = journey.pool();
-        return pool == null ? null : pool.one("admin");
     }
 
     private void addFailure(String who, String step, String message) {

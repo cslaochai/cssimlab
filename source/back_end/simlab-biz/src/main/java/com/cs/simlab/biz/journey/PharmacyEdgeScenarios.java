@@ -62,7 +62,13 @@ public final class PharmacyEdgeScenarios {
             return "SKIP:主数据没有可用药品";
         }
         String batchNo = "EXP" + System.currentTimeMillis() % 100000;
-        CallResult created = addBatch(admin, drug.id(), batchNo, LocalDate.now().minusDays(1), 10);
+        // 建批次挂的是 pharmacy:stock:add，只有药库管理员(10047)有，药剂师是 stock:edit；
+        // 拿药剂师建批必然 403——所以建批走药库岗，发药/报损仍走药剂师
+        RoleSession keeper = stockKeeper(admin);
+        if (keeper == null) {
+            return "SKIP:缺药库管理员岗位，建不了过期批次";
+        }
+        CallResult created = addBatch(keeper, drug.id(), batchNo, LocalDate.now().minusDays(1), 10);
         if (created.bizCode() != 200) {
             return "SKIP:过期批次造不出来：" + created.message();
         }
@@ -201,7 +207,11 @@ public final class PharmacyEdgeScenarios {
         ObjectNode item = body.putArray("items").addObject();
         item.put("stockId", stockId);
         item.put("applyQuantity", new BigDecimal("2"));
-        CallResult created = http.post("/pharmacy/drugTransfer/upsert", admin.token(), body.toString());
+        RoleSession keeper = stockKeeper(admin);
+        if (keeper == null) {
+            return "SKIP:缺药库管理员岗位，建不了调拨单";
+        }
+        CallResult created = http.post("/pharmacy/drugTransfer/upsert", keeper.token(), body.toString());
         if (created.bizCode() != 200) {
             return "FAIL:建调拨单失败：" + created.message();
         }
@@ -412,6 +422,12 @@ public final class PharmacyEdgeScenarios {
     }
 
     // ── 脚手架 ─────────────────────────────────────────────
+
+    /** 建批次/建调拨单要用药库管理员（唯一有 stock:add、drugTransfer:add 的岗位），缺岗就返回 null 让用例如实跳过。 */
+    private RoleSession stockKeeper(RoleSession pharmacist) {
+        RoleSession warehouse = pool.one("warehouse");
+        return warehouse != null ? warehouse : null;
+    }
 
     private CallResult addBatch(RoleSession admin, long drugId, String batchNo, LocalDate expiry, int quantity) {
         ObjectNode b = http.mapper().createObjectNode();

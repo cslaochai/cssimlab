@@ -67,7 +67,7 @@ public final class DeathRegisterScenarios {
         RoleSession op = null;
         JsonNode arr = null;
         List<String> probes = new ArrayList<>();
-        for (String role : List.of("respdoc", "doctor", "doctor2", "doctor3", "doctor4", "admin")) {
+        for (String role : List.of("respdoc", "doctor", "doctor2", "doctor3", "doctor4")) {
             RoleSession s = pool.one(role);
             if (s == null) {
                 continue;

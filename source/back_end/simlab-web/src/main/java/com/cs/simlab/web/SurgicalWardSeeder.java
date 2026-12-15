@@ -32,7 +32,8 @@ import java.util.Map;
  * 主诉诊断按科室给（骨科是股骨颈骨折，不是肺炎）。入院时间往前放是关键，排台侧有一条
  * 「入院不足 2 小时不排」的硬规则，写此刻就等于造完还是排不上。
  *
- * <p>权限口径不绕过：建档走收费员（门诊建档窗口），入院登记走管理员（{@code ipd:inpatient:edit}），
+ * <p>权限口径不绕过：建档走收费员（门诊建档窗口），入院登记走本科室护士/护士长
+ * （{@code ipd:inpatient:edit} 是护士站的权限码，系统管理员只读、不代做业务），
  * 入院诊断里的经治医师用该科室团队的主刀。写库都经 HIS 接口，床位占用、病区统计跟着一起动。
  */
 public class SurgicalWardSeeder {
@@ -76,7 +77,7 @@ public class SurgicalWardSeeder {
      * 给缺人的科室补造择期住院患者。
      *
      * @param teams  手术团队（每个团队带科室 id/名称/主刀）
-     * @param pool   岗位池（取收费员建档、管理员办入院）
+     * @param pool   岗位池（取收费员建档、本科室护理岗办入院）
      * @param want   本次最多造几个人
      * @param notes  把造数结果写回排台日志，屏上/接口里能看出台次是补出来的
      * @return 真正建成的住院人数
@@ -95,10 +96,8 @@ public class SurgicalWardSeeder {
             return 0;
         }
         RoleSession cashier = pool.one("cashier");
-        RoleSession admin = pool.one("admin");
-        RoleSession nurse = pool.one("nurse");
-        if (cashier == null || admin == null) {
-            notes.add("补造住院患者失败：岗位池里没有收费员或管理员账号");
+        if (cashier == null) {
+            notes.add("补造住院患者失败：岗位池里没有收费员账号");
             return 0;
         }
 
@@ -116,7 +115,7 @@ public class SurgicalWardSeeder {
                 break;
             }
             try {
-                int n = seedOneDept(e.getValue(), cashier, admin, nurse);
+                int n = seedOneDept(e.getValue(), cashier, pool);
                 made += n;
             } catch (Exception ex) {
                 notes.add("补造住院患者失败（" + e.getValue().getDeptName() + "）：" + ex.getMessage());
@@ -131,12 +130,18 @@ public class SurgicalWardSeeder {
     }
 
     /** 一个科室补 2 位：够排一台下一班，又不至于一次把病区塞满。 */
-    private int seedOneDept(BizSimProperties.Operation.Team team, RoleSession cashier, RoleSession admin,
-                            RoleSession nurse) {
+    private int seedOneDept(BizSimProperties.Operation.Team team, RoleSession cashier, RolePool pool) {
         long deptId = team.getDeptId();
         String deptName = team.getDeptName() == null ? "" : team.getDeptName();
 
-        JsonNode ward = pickWard(admin, deptId);
+        // 入院登记由本科室护士/护士长办理：护理岗是本科室数据范围，办到别科病区会被 HIS 判越权
+        RoleSession nurse = pool.wardNurseFor(deptId);
+        if (nurse == null) {
+            log.warn("科室 {}（{}）没有本科室护士/护士长账号，补造住院患者跳过", deptName, deptId);
+            return 0;
+        }
+
+        JsonNode ward = pickWard(nurse, deptId);
         if (ward == null) {
             return 0;
         }
@@ -144,7 +149,7 @@ public class SurgicalWardSeeder {
         String wardName = ward.path("wardName").asText("");
         int free = ward.path("freeBeds").asInt(0);
 
-        List<JsonNode> beds = freeBeds(admin, wardId);
+        List<JsonNode> beds = freeBeds(nurse, wardId);
         if (beds.isEmpty()) {
             return 0;
         }
@@ -163,17 +168,18 @@ public class SurgicalWardSeeder {
             LocalDateTime admitAt = LocalDateTime.now()
                     .minusHours(22 + (long) (Math.random() * 26))
                     .withSecond(0).withNano(0);
-            if (admit(admin, patientId, wardId, bedId, deptId, team.getSurgeonId(), admitAt, dx)) {
+            if (admit(nurse, patientId, wardId, bedId, deptId, team.getSurgeonId(), admitAt, dx)) {
                 made++;
-                log.info("补收择期住院：{} {}床 {}（{}）", wardName, bedNo, dx[0], team.getSurgeonId());
+                log.info("补收择期住院：{} {}床 {}（{}，经办 {}）",
+                        wardName, bedNo, dx[0], team.getSurgeonId(), nurse.realName());
             }
         }
         return made;
     }
 
     /** 本科室有空床的病区；优先一病区（编号小的），几栋楼轮着用反而不像一个病区。 */
-    private JsonNode pickWard(RoleSession admin, long deptId) {
-        CallResult r = http.get("/patient/inpatient/ward/list", admin.token());
+    private JsonNode pickWard(RoleSession nurse, long deptId) {
+        CallResult r = http.get("/patient/inpatient/ward/list", nurse.token());
         if (r.bizCode() != 200 || !r.data().isArray()) {
             throw new IllegalStateException("取病区列表失败：" + r.message());
         }
@@ -189,9 +195,9 @@ public class SurgicalWardSeeder {
         return best;
     }
 
-    private List<JsonNode> freeBeds(RoleSession admin, long wardId) {
+    private List<JsonNode> freeBeds(RoleSession nurse, long wardId) {
         CallResult r = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=" + BED_FREE,
-                admin.token());
+                nurse.token());
         List<JsonNode> out = new ArrayList<>();
         if (r.bizCode() != 200 || !r.data().isArray()) {
             return out;
@@ -226,8 +232,8 @@ public class SurgicalWardSeeder {
         return patientId;
     }
 
-    /** 入院登记：分床占床、写入院诊断，时间用昨天。 */
-    private boolean admit(RoleSession admin, long patientId, long wardId, long bedId, long deptId,
+    /** 入院登记：分床占床、写入院诊断，时间用昨天。经办人是本科室护士/护士长（护士站办入出院）。 */
+    private boolean admit(RoleSession nurse, long patientId, long wardId, long bedId, long deptId,
                           Long doctorId, LocalDateTime admitAt, String[] dx) {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("patientId", patientId);
@@ -240,7 +246,7 @@ public class SurgicalWardSeeder {
         body.put("admitDiagnosisName", dx[0]);
         body.put("admitDiagnosisCode", dx[1]);
         body.put("diagnosis", dx[0]);
-        CallResult r = http.post("/patient/inpatient/admit", admin.token(), body.toString());
+        CallResult r = http.post("/patient/inpatient/admit", nurse.token(), body.toString());
         if (r.bizCode() != 200) {
             log.warn("入院登记被拒：{}", r.message());
             return false;

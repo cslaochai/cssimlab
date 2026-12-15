@@ -1076,8 +1076,9 @@ public final class JourneyRunner {
      * 直接从这张处方里剔掉——宁可少开一味，也不让整条动线卡在「库存不足」。
      */
     private List<PrescriptionPlan> planPrescriptions(RoleSession admin, RoleSession pharmacist, String deptName) {
-        // 真实门诊不是人人带药回家：复诊、咨询、只做检查的患者本来就可能一张方都没有
-        if (random.nextDouble() < 0.10) {
+        // 真实门诊不是人人带药回家：复诊、咨询、只做检查的患者本来就可能一张方都没有，
+        // 但这种「空手而归」只是少数（5%），不能变成满屏病历都没处方。
+        if (random.nextDouble() < 0.05) {
             return List.of();
         }
         List<MasterDataService.Drug> western = dispensible(master.westernCatalog(admin));
@@ -1131,6 +1132,14 @@ public final class JourneyRunner {
             }
             if (!ok.isEmpty()) {
                 ready.add(new PrescriptionPlan(plan.type(), List.copyOf(ok)));
+            }
+        }
+        if (ready.isEmpty()) {
+            // 兜底：药都被剔掉时也要开一张——直接从在架池里挑，别再走备药判断
+            List<MasterDataService.Drug> pool = !western.isEmpty() ? western : patent;
+            if (!pool.isEmpty()) {
+                ready.add(new PrescriptionPlan(western.isEmpty() ? 2 : 1,
+                        List.of(pool.get(random.nextInt(pool.size())))));
             }
         }
         return ready;

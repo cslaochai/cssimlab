@@ -9,6 +9,7 @@ import com.cs.simlab.biz.journey.NurseRosterService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.ProcurementSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
+import com.cs.simlab.biz.journey.DutyDoctorRosterService;
 import com.cs.simlab.biz.journey.DutyRosterService;
 import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.RolePool;
@@ -92,6 +93,8 @@ public class JourneyService {
     private volatile NurseRosterService nurseRoster;
     /** 全院总值班仿真；同样懒建，四条线各用各的归口账号。 */
     private volatile DutyRosterService dutyRoster;
+    /** 科室医生值班在岗仿真；懒建，写班走医务调配员、审核走管理员。 */
+    private volatile DutyDoctorRosterService dutyDoctorRoster;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -1282,7 +1285,7 @@ public class JourneyService {
             case "DRUG", "RECEIVE" -> "warehouse";
             case "CONSUMABLE" -> "supplies";
             case "EQUIPMENT" -> "asset";
-            default -> "admin";
+            default -> "warehouse";     // 采购单只可能是药库口径，别把留痕挂到只读的管理员名下
         };
     }
 
@@ -1487,6 +1490,21 @@ public class JourneyService {
                     dutyRoster = new DutyRosterService(props, http, new AuthClient(http));
                 }
                 s = dutyRoster;
+            }
+        }
+        return s;
+    }
+
+    /** 科室医生值班在岗排班：懒建，平时门诊链路一条医生在岗请求都不发。 */
+    public DutyDoctorRosterService dutyDoctorRoster() {
+        DutyDoctorRosterService s = this.dutyDoctorRoster;
+        if (s == null) {
+            synchronized (this) {
+                if (dutyDoctorRoster == null) {
+                    JsonHttp http = new JsonHttp(props.getBaseUrl());
+                    dutyDoctorRoster = new DutyDoctorRosterService(props, http);
+                }
+                s = dutyDoctorRoster;
             }
         }
         return s;

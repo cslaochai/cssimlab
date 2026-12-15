@@ -46,10 +46,15 @@ public final class NurseRosterService {
 
     private static final Logger log = LoggerFactory.getLogger(NurseRosterService.class);
 
-    /** 三个岗位的角色码：护士长、科护士长、护理部主任。 */
+    /** 岗位角色码：护士长、护理部主任。 */
     private static final String ROLE_HEAD_NURSE = "10021";
-    private static final String ROLE_CHIEF_NURSE = "10040";
     private static final String ROLE_DIRECTOR = "10039";
+    /** 护理调配员：data_scope=1 全院，护士长账号缺失的科室用它兜底铺班。 */
+    private static final String ROLE_DISPATCHER = "10044";
+
+    /** 护理排班单元类型（与后端 NurseScheduleUnitTypeEnum 对齐）：1-病区 2-门诊科室。 */
+    private static final int UNIT_WARD = 1;
+    private static final int UNIT_CLINIC = 2;
 
     /** HIS 后端硬规则：岗后休息 16 小时、周工时 48 小时、连排夜班上限 2。 */
     private static final int MIN_REST_MINUTES = 16 * 60;
@@ -128,7 +133,10 @@ public final class NurseRosterService {
         Map<String, Object> renew = props.getNurseRoster().isRenewPost()
                 ? renewExpiringPosts(weekCount, deptId)
                 : Map.of("skipped", "renew-post 已关");
-        List<Ward> wards = loadWards(deptId, wardId);
+        List<Unit> units = new ArrayList<>(loadWards(deptId, wardId));
+        if (props.getNurseRoster().isClinicEnabled()) {
+            units.addAll(loadClinicUnits(deptId));
+        }
         // 本周内调岗交接的人不排：他已经转到别的科室，硬排会被后端按「跨单元支援」整批拒
         Set<Long> departed = new LinkedHashSet<>();
         if (renew.get("departed") instanceof List<?> list) {
@@ -138,46 +146,51 @@ public final class NurseRosterService {
                 }
             }
         }
-        Map<Long, List<Long>> nursePlan = distribute(wards, departed);
+        Map<Long, List<Long>> nursePlan = distribute(units, departed);
         List<Map<String, Object>> results = new ArrayList<>();
-        wardsTotal = wards.size();
+        wardsTotal = units.size();
         wardsDone = 0;
-        phase = "load-wards";
-        log.info("护理排班仿真开始：{} 个病区 × {} 周，岗位续期 {}", wards.size(), weekCount, renew);
-        for (Ward ward : wards) {
-            phase = "ward " + ward.name();
-            List<Long> allowed = nursePlan.get(ward.id());
+        phase = "load-units";
+        log.info("护理排班仿真开始：{} 个单元（病区 {} / 门诊 {}）× {} 周，岗位续期 {}",
+                units.size(), units.stream().filter(u -> !u.clinic()).count(),
+                units.stream().filter(Unit::clinic).count(), weekCount, renew);
+        for (Unit unit : units) {
+            phase = "unit " + unit.name();
+            List<Long> allowed = nursePlan.get(unit.id());
             if (allowed == null || allowed.isEmpty()) {
                 Map<String, Object> skip = new LinkedHashMap<>();
-                skip.put("wardId", String.valueOf(ward.id()));
-                skip.put("wardName", ward.name());
+                skip.put("unitId", String.valueOf(unit.id()));
+                skip.put("unitName", unit.name());
+                skip.put("unitType", unit.unitType());
                 skip.put("status", "skipped");
-                skip.put("message", "本科室护理人力不够覆盖这个病区（每病区至少 2 人才能排夜班）");
+                skip.put("message", unit.clinic() ? "本科室没有可排的护理人员"
+                        : "本科室护理人力不够覆盖这个病区（每病区至少 2 人才能排夜班）");
                 results.add(skip);
                 wardsDone++;
                 continue;
             }
             try {
-                results.add(runWard(ward, weekCount, audit, file, allowed));
+                results.add(runUnit(unit, weekCount, audit, file, allowed));
             } catch (Exception e) {
                 Map<String, Object> err = new LinkedHashMap<>();
-                err.put("wardId", String.valueOf(ward.id()));
-                err.put("wardName", ward.name());
+                err.put("unitId", String.valueOf(unit.id()));
+                err.put("unitName", unit.name());
+                err.put("unitType", unit.unitType());
                 err.put("status", "error");
                 err.put("message", e.getMessage());
                 results.add(err);
-                log.warn("病区 {} 铺班失败：{}", ward.name(), e.getMessage());
+                log.warn("单元 {} 铺班失败：{}", unit.name(), e.getMessage());
             }
             wardsDone++;
         }
         Map<String, Object> summary = result(200, null);
-        summary.put("wards", wards.size());
+        summary.put("wards", units.size());
         summary.put("weeksPerWard", weekCount);
         summary.put("elapsedMs", System.currentTimeMillis() - t0);
         summary.put("postRenew", renew);
         summary.put("details", results);
         lastRun = summary;
-        log.info("护理排班仿真完成：{} 个病区，耗时 {} ms", wards.size(), System.currentTimeMillis() - t0);
+        log.info("护理排班仿真完成：{} 个单元，耗时 {} ms", units.size(), System.currentTimeMillis() - t0);
         return summary;
     }
 
@@ -333,17 +346,40 @@ public final class NurseRosterService {
      * 分病区各留 2 人（刚好够前夜 + 后夜）。总人力不够每区 2 人时，只排得下的病区，
      * 其余记「人力不够」跳过，不硬排。
      */
-    private Map<Long, List<Long>> distribute(List<Ward> wards, Set<Long> departed) {
-        Map<Long, List<Ward>> byDept = new LinkedHashMap<>();
-        for (Ward w : wards) {
-            byDept.computeIfAbsent(w.deptId(), k -> new ArrayList<>()).add(w);
+    private Map<Long, List<Long>> distribute(List<Unit> units, Set<Long> departed) {
+        Map<Long, List<Unit>> byDept = new LinkedHashMap<>();
+        Map<Long, List<Unit>> clinic = new LinkedHashMap<>();
+        for (Unit u : units) {
+            if (u.clinic()) {
+                clinic.computeIfAbsent(u.deptId(), k -> new ArrayList<>()).add(u);
+            } else {
+                byDept.computeIfAbsent(u.deptId(), k -> new ArrayList<>()).add(u);
+            }
         }
         Map<Long, List<Long>> out = new LinkedHashMap<>();
         LocalDate firstWeek = LocalDate.now().with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
-        for (Map.Entry<Long, List<Ward>> e : byDept.entrySet()) {
-            List<Ward> group = new ArrayList<>(e.getValue());
-            group.sort(Comparator.comparingInt(Ward::occupiedBeds).reversed());
-            RoleSession head = session(ROLE_HEAD_NURSE, props.getNurseRoster().getHeadNurses().get(String.valueOf(e.getKey())), e.getKey());
+
+        // 门诊科室：一人一单元，本科室护理池整体下放，不做多病区拆分。
+        for (Map.Entry<Long, List<Unit>> e : clinic.entrySet()) {
+            for (Unit u : e.getValue()) {
+                RoleSession head = rosterSession(u);
+                Matrix m = loadMatrix(head, u, firstWeek, null);
+                List<Long> pool = new ArrayList<>();
+                for (Nurse n : m.nurses()) {
+                    if (departed != null && departed.contains(n.id())) {
+                        continue;
+                    }
+                    pool.add(n.id());
+                }
+                out.put(u.id(), pool);
+            }
+        }
+
+        // 病区：同科室多病区按在院患者数拆分护理人力。
+        for (Map.Entry<Long, List<Unit>> e : byDept.entrySet()) {
+            List<Unit> group = new ArrayList<>(e.getValue());
+            group.sort(Comparator.comparingInt(Unit::occupiedBeds).reversed());
+            RoleSession head = rosterSession(group.get(0));
             Matrix m = loadMatrix(head, group.get(0), firstWeek, null);
             List<Long> pool = new ArrayList<>();
             for (Nurse n : m.nurses()) {
@@ -380,7 +416,7 @@ public final class NurseRosterService {
 
     // ───────────────────────── 病区清单 ─────────────────────────
 
-    private List<Ward> loadWards(Long deptId, Long wardId) {
+    private List<Unit> loadWards(Long deptId, Long wardId) {
         RoleSession admin = admin();
         StringBuilder path = new StringBuilder("/system/ward/selectList");
         if (deptId != null) {
@@ -390,7 +426,7 @@ public final class NurseRosterService {
         requireOk(r, "取病区清单");
         Map<String, String> headNurses = props.getNurseRoster().getHeadNurses();
         List<Long> onlyDepts = props.getNurseRoster().getDeptIds();
-        List<Ward> out = new ArrayList<>();
+        List<Unit> out = new ArrayList<>();
         for (JsonNode n : r.data()) {
             long id = n.path("wardId").asLong(0);
             long dept = n.path("deptId").asLong(0);
@@ -410,7 +446,7 @@ public final class NurseRosterService {
                 log.debug("病区 {}（dept {}）没有配置护士长账号，跳过", name, dept);
                 continue;
             }
-            out.add(new Ward(id, name, dept, n.path("occupiedBeds").asInt(0)));
+            out.add(new Unit(id, name, dept, UNIT_WARD, n.path("occupiedBeds").asInt(0)));
         }
         int max = props.getNurseRoster().getMaxWards();
         if (max > 0 && out.size() > max) {
@@ -419,16 +455,63 @@ public final class NurseRosterService {
         return out;
     }
 
+    // ───────────────────────── 门诊科室清单（unitType=2）─────────────────────────
+
+    /**
+     * 门诊护理科室：清单来自配置 {@code clinicDeptIds}。科室名逐个调 /system/department/getById 取；
+     * 配置为空则不枚举任何门诊科室，避免把没配护理岗的行政科室也排进来。
+     */
+    private List<Unit> loadClinicUnits(Long deptId) {
+        List<Long> deptIds = new ArrayList<>(props.getNurseRoster().getClinicDeptIds());
+        if (deptId != null) {
+            deptIds.removeIf(d -> d.longValue() != deptId.longValue());
+        }
+        List<Unit> out = new ArrayList<>();
+        if (deptIds.isEmpty()) {
+            return out;
+        }
+        RoleSession admin = admin();
+        for (Long dept : deptIds) {
+            String name = deptName(admin, dept);
+            if (name == null || name.isBlank()) {
+                continue;
+            }
+            out.add(new Unit(dept, name, dept, UNIT_CLINIC, 0));
+        }
+        return out;
+    }
+
+    private String deptName(RoleSession admin, Long deptId) {
+        CallResult r = http.get("/system/department/getById?deptId=" + deptId, admin.token());
+        if (r.bizCode() == 200 && r.data().path("deptName").asText(null) != null) {
+            return r.data().path("deptName").asText("");
+        }
+        return null;
+    }
+
     // ───────────────────────── 单个病区 ─────────────────────────
 
-    private Map<String, Object> runWard(Ward ward, int weeks, boolean audit, boolean file, List<Long> allowed) {
+    /** 铺班会话：有本科室护士长用护士长；护士长岗失效/缺失时降级护理调配员(10044，全院数据范围)兜底，单个科室不可用不阻塞整轮。 */
+    private RoleSession rosterSession(Unit u) {
+        String head = props.getNurseRoster().getHeadNurses().get(String.valueOf(u.deptId()));
+        if (head != null) {
+            try {
+                return session(ROLE_HEAD_NURSE, head, u.deptId());
+            } catch (Exception e) {
+                log.warn("科室 {} 护士长 {} 岗位不可用（{}），降级护理调配员兜底", u.deptId(), head, e.getMessage());
+            }
+        }
+        return session(ROLE_DISPATCHER, props.getNurseRoster().getDispatcher(), 0);
+    }
+
+    private Map<String, Object> runUnit(Unit unit, int weeks, boolean audit, boolean file, List<Long> allowed) {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("wardId", String.valueOf(ward.id()));
-        out.put("wardName", ward.name());
+        out.put("unitId", String.valueOf(unit.id()));
+        out.put("unitName", unit.name());
+        out.put("unitType", unit.unitType());
         out.put("nursePool", allowed.size());
 
-        String username = props.getNurseRoster().getHeadNurses().get(String.valueOf(ward.deptId()));
-        RoleSession head = session(ROLE_HEAD_NURSE, username, ward.deptId());
+        RoleSession head = rosterSession(unit);
         List<Map<String, Object>> weekResults = new ArrayList<>();
         LocalDate weekStart = LocalDate.now().with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
         Map<Long, Seed> carry = null;
@@ -439,7 +522,7 @@ public final class NurseRosterService {
             week.put("weekStart", start.toString());
             weekResults.add(week);
             try {
-                Matrix m = loadMatrix(head, ward, start, allowed);
+                Matrix m = loadMatrix(head, unit, start, allowed);
                 week.put("nurses", m.nurses().size());
                 week.put("shifts", m.shifts().size());
                 PublishSummary pub = m.publish();
@@ -451,28 +534,28 @@ public final class NurseRosterService {
                 }
                 if (carry == null) {
                     // 本周的上一周是本轮第一周时，先把上周最后一班读回来，别让周一撞「连排夜班 / 岗后 16h」
-                    carry = seedsOf(loadMatrix(head, ward, start.minusWeeks(1), allowed), start);
+                    carry = seedsOf(loadMatrix(head, unit, start.minusWeeks(1), allowed), start);
                 }
-                Plan plan = solve(m, start, carry);
+                Plan plan = solve(m, unit, start, carry);
                 carry = plan.tail();
                 week.put("planned", plan.assigned());
                 week.put("gaps", plan.gaps());
-                WriteResult wr = write(head, ward, start, plan);
+                WriteResult wr = write(head, unit, start, plan);
                 week.put("written", wr.written());
                 if (wr.failed() > 0) {
                     week.put("batchError", wr.firstError());
                 }
-                week.put("submit", submitWeek(head, ward, start));
+                week.put("submit", submitWeek(head, unit, start));
                 if (audit) {
-                    week.put("audit", auditWeek(ward, start));
+                    week.put("audit", auditWeek(unit, start));
                 }
                 if (file) {
-                    week.put("file", fileWeek(ward, start));
+                    week.put("file", fileWeek(unit, start));
                 }
             } catch (Exception e) {
                 week.put("status", "error");
                 week.put("message", e.getMessage());
-                log.warn("病区 {} 周 {} 铺班失败：{}", ward.name(), start, e.getMessage());
+                log.warn("单元 {} 周 {} 铺班失败：{}", unit.name(), start, e.getMessage());
             }
         }
         out.put("weeks", weekResults);
@@ -480,10 +563,10 @@ public final class NurseRosterService {
     }
 
     /** allowed 非空时只取这批护士：同科室多病区各排各的子集，不抢同一批人。 */
-    private Matrix loadMatrix(RoleSession head, Ward ward, LocalDate weekStart, List<Long> allowed) {
+    private Matrix loadMatrix(RoleSession head, Unit unit, LocalDate weekStart, List<Long> allowed) {
         ObjectNode body = mapper.createObjectNode();
-        body.put("unitType", 1);
-        body.put("wardId", ward.id());
+        body.put("unitType", unit.unitType());
+        body.put("wardId", unit.id());
         body.put("weekStart", weekStart.toString());
         CallResult r = http.post("/nursing/schedule/weekMatrix", head.token(), body.toString());
         requireOk(r, "读取周矩阵");
@@ -532,7 +615,7 @@ public final class NurseRosterService {
      * <p>选人顺序按「本周累计工时少的先上」——这跟护士长的实际考虑一致，也天然抑制
      * 「同一个人连排六天」；排不上写休，不为了凑人数突破后端规则。
      */
-    private Plan solve(Matrix m, LocalDate weekStart, Map<Long, Seed> seeds) {
+    private Plan solve(Matrix m, Unit unit, LocalDate weekStart, Map<Long, Seed> seeds) {
         Map<Long, NurseState> states = new LinkedHashMap<>();
         for (Nurse n : m.nurses()) {
             NurseState st = new NurseState(n);
@@ -545,7 +628,7 @@ public final class NurseRosterService {
             states.put(n.id(), st);
         }
         List<Shift> ordered = new ArrayList<>(m.shifts());
-        Map<String, Integer> need = effectivePosts(m);
+        Map<String, Integer> need = effectivePosts(m, unit);
         // 有配置的班次优先，且夜班先定（夜班缺口最难补）；未配置的班次不排
         ordered.sort(Comparator
                 .comparingInt((Shift s) -> need.containsKey(s.name()) ? 0 : 1)
@@ -715,6 +798,19 @@ public final class NurseRosterService {
         return nights.get((int) (phase % nights.size()));
     }
 
+    /** 配置 Map 的键可能写成 `[护理主班]` 这类带方括号的形式，归一化成后端班次裸名再匹配。 */
+    private static Map<String, Integer> stripBracketKeys(Map<String, Integer> raw) {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        if (raw == null) {
+            return out;
+        }
+        raw.forEach((k, v) -> {
+            String key = k == null ? "" : k.replace("[", "").replace("]", "").trim();
+            out.put(key, v);
+        });
+        return out;
+    }
+
     /**
      * 按真实人力缩放每日班次定额。
      *
@@ -722,8 +818,23 @@ public final class NurseRosterService {
      * 同科室分出来的分病区只有 2 个人，照满编定额去排只会得到一整周的红字缺口，
      * 看着像系统坏了。这里先保夜班各 1 人（夜班不能空），剩下的名额再分给白班类。
      */
-    private Map<String, Integer> effectivePosts(Matrix m) {
-        Map<String, Integer> cfg = props.getNurseRoster().getPosts();
+    private Map<String, Integer> effectivePosts(Matrix m, Unit unit) {
+        // 门诊科室：只排白班类，不设夜班定额；定额取 clinicPosts，按人力不再二次缩放。
+        if (unit.clinic()) {
+            Map<String, Integer> clinicCfg = stripBracketKeys(props.getNurseRoster().getClinicPosts());
+            Map<String, Integer> clinicNeed = new LinkedHashMap<>();
+            for (Shift s : m.shifts()) {
+                if (s.night()) {
+                    continue;
+                }
+                Integer c = clinicCfg.get(s.name());
+                if (c != null && c > 0) {
+                    clinicNeed.put(s.name(), c);
+                }
+            }
+            return clinicNeed;
+        }
+        Map<String, Integer> cfg = stripBracketKeys(props.getNurseRoster().getPosts());
         Map<String, Integer> need = new LinkedHashMap<>();
         int total = 0;
         int nightCount = 0;
@@ -805,7 +916,7 @@ public final class NurseRosterService {
 
     // ───────────────────────── 写入与流转 ─────────────────────────
 
-    private WriteResult write(RoleSession head, Ward ward, LocalDate start, Plan plan) {
+    private WriteResult write(RoleSession head, Unit unit, LocalDate start, Plan plan) {
         int written = 0;
         int failed = 0;
         String firstError = null;
@@ -821,7 +932,7 @@ public final class NurseRosterService {
                 }
             }
             for (Map.Entry<Long, List<Nurse>> s : byShift.entrySet()) {
-                BatchResult br = batch(head, ward, date, 1, s.getKey(), s.getValue(), "仿真铺班");
+                BatchResult br = batch(head, unit, date, 1, s.getKey(), s.getValue(), "仿真铺班");
                 written += br.created();
                 if (br.error() != null) {
                     failed++;
@@ -829,7 +940,7 @@ public final class NurseRosterService {
                 }
             }
             if (!rest.isEmpty()) {
-                BatchResult br = batch(head, ward, date, 2, null, rest, "仿真铺班");
+                BatchResult br = batch(head, unit, date, 2, null, rest, "仿真铺班");
                 written += br.created();
                 if (br.error() != null) {
                     failed++;
@@ -844,11 +955,11 @@ public final class NurseRosterService {
      * 一次批量铺班。返回「实际新建格数 + 失败原因」，不把失败吞进 debug 日志：
      * 全院跑的时候失败一两条看不出，写进病区结果才能定位是权限、跨科还是班次问题。
      */
-    private BatchResult batch(RoleSession head, Ward ward, LocalDate date, int status, Long shiftId,
+    private BatchResult batch(RoleSession head, Unit unit, LocalDate date, int status, Long shiftId,
                               List<Nurse> nurses, String remark) {
         ObjectNode body = mapper.createObjectNode();
-        body.put("unitType", 1);
-        body.put("wardId", ward.id());
+        body.put("unitType", unit.unitType());
+        body.put("wardId", unit.id());
         body.put("scheduleStatus", status);
         if (shiftId != null) {
             body.put("shiftId", shiftId);
@@ -871,17 +982,17 @@ public final class NurseRosterService {
                 int ok = 0;
                 String firstErr = null;
                 for (Nurse n : nurses) {
-                    BatchResult one = batch(head, ward, date, status, shiftId, List.of(n), remark);
+                    BatchResult one = batch(head, unit, date, status, shiftId, List.of(n), remark);
                     ok += one.created();
                     if (one.error() != null && firstErr == null) {
                         firstErr = one.error();
                     }
                 }
                 log.warn("铺班整批被拒，已按人重试 {}（{} {} status={}）：{} 成功 {} 人，{}",
-                        ward.name(), date, status, ok, nurses.size(), r.message());
+                        unit.name(), date, status, ok, nurses.size(), r.message());
                 return new BatchResult(ok, firstErr);
             }
-            log.warn("铺班被拒（{} {} {} 人 status={}）：{}", ward.name(), date, nurses.size(), status, r.message());
+            log.warn("铺班被拒（{} {} {} 人 status={}）：{}", unit.name(), date, nurses.size(), status, r.message());
             return new BatchResult(0, status + " 人 " + nurses.size() + "：" + r.message());
         }
         int created = r.data().path("createdCount").asInt(nurses.size());
@@ -892,8 +1003,8 @@ public final class NurseRosterService {
         return new BatchResult(created, null);
     }
 
-    private String submitWeek(RoleSession head, Ward ward, LocalDate start) {
-        Map<String, Object> r = weekAction("/nursing/schedule/submitWeek", head, ward, start, "提交");
+    private String submitWeek(RoleSession head, Unit unit, LocalDate start) {
+        Map<String, Object> r = weekAction("/nursing/schedule/submitWeek", head, unit, start, "提交");
         String msg = (String) r.get("message");
         // 这周早就提交/发布过了：后端报「没有草稿可提交」，属于幂等命中，不是错误
         if (msg != null && msg.contains("草稿")) {
@@ -902,30 +1013,33 @@ public final class NurseRosterService {
         return msg;
     }
 
-    private String auditWeek(Ward ward, LocalDate start) {
-        String auditor = auditorFor(ward.deptId());
+    private String auditWeek(Unit unit, LocalDate start) {
+        String auditor = auditorFor(unit.deptId());
+        // 审核人取 base 会话不切岗：科护士长岗位钉在原片区、跨片区切岗会被后端拒绝；
+        // 护理部主任为全院数据范围角色，审核闸只认员工身份与角色权限，不校验岗位科室。
+        String account = auditor != null ? auditor : props.getUsername();
+        RoleSession s = session("base", account, -1);
         if (auditor == null) {
-            return "跳过：片区没配科护士长账号";
+            log.warn("科室 {} 未配片区护理审核人，降级管理员兜底审核发布", unit.deptId());
         }
-        RoleSession s = session(ROLE_CHIEF_NURSE, auditor, auditorDept(ward.deptId()));
-        Map<String, Object> r = weekAction("/nursing/schedule/auditWeek", s, ward, start, "审核发布");
+        Map<String, Object> r = weekAction("/nursing/schedule/auditWeek", s, unit, start, "审核发布");
         return (String) r.get("message");
     }
 
-    private String fileWeek(Ward ward, LocalDate start) {
+    private String fileWeek(Unit unit, LocalDate start) {
         String director = props.getNurseRoster().getDirector();
         if (director == null || director.isBlank()) {
             return "跳过：没配护理部主任账号";
         }
         RoleSession s = session(ROLE_DIRECTOR, director, directorDept(director));
-        Map<String, Object> r = weekAction("/nursing/schedule/fileWeek", s, ward, start, "备案");
+        Map<String, Object> r = weekAction("/nursing/schedule/fileWeek", s, unit, start, "备案");
         return (String) r.get("message");
     }
 
-    private Map<String, Object> weekAction(String path, RoleSession s, Ward ward, LocalDate start, String label) {
+    private Map<String, Object> weekAction(String path, RoleSession s, Unit unit, LocalDate start, String label) {
         ObjectNode body = mapper.createObjectNode();
-        body.put("unitType", 1);
-        body.put("wardId", ward.id());
+        body.put("unitType", unit.unitType());
+        body.put("wardId", unit.id());
         body.put("weekStart", start.toString());
         CallResult r = http.post(path, s.token(), body.toString());
         Map<String, Object> out = new LinkedHashMap<>();
@@ -956,21 +1070,6 @@ public final class NurseRosterService {
             cur = parent;
         }
         return null;
-    }
-
-    private long auditorDept(long deptId) {
-        long cur = deptId;
-        for (int i = 0; i < 10 && cur > 0; i++) {
-            if (props.getNurseRoster().getAuditors().containsKey(String.valueOf(cur))) {
-                return cur;
-            }
-            long parent = parentOf(cur);
-            if (parent <= 0 || parent == cur) {
-                return cur;
-            }
-            cur = parent;
-        }
-        return deptId;
     }
 
     /** 护理部主岗位科室：从 /auth/postList 找 10039 的岗位，找不到退回登录默认科室。 */
@@ -1079,7 +1178,14 @@ public final class NurseRosterService {
 
     // ───────────────────────── 数据结构 ─────────────────────────
 
-    record Ward(long id, String name, long deptId, int occupiedBeds) {
+    /**
+     * 护理排班单元：病区（unitType=1，id=wardId）与门诊科室（unitType=2，id=deptId）。
+     * deptId 为归属科室：病区取科室，门诊科室即自身。
+     */
+    record Unit(long id, String name, long deptId, int unitType, int occupiedBeds) {
+        boolean clinic() {
+            return unitType == UNIT_CLINIC;
+        }
     }
 
     record Nurse(long id, String name) {

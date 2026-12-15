@@ -282,19 +282,20 @@ public final class MoneyEdgeScenarios {
     // ── 欠费 ───────────────────────────────────────────────
 
     private String arrearsBoard() {
-        // 欠费管控挂在「医保结算员/管理员」的权限码上，收费员没有这个码
-        RoleSession cashier = pool.one("admin");
-        if (cashier == null) {
-            return "FAIL:缺管理员账号";
+        // 欠费看板是只读查询（策略 + 分页），用管理员身份看不违反「只读」定位。
+        // charge:arrearsControl:list 目前只挂在 10012 上，医保结算员(10027)还没有这个码，换过去会 403。
+        RoleSession auditor = pool.one("admin");
+        if (auditor == null) {
+            return "FAIL:缺能看欠费管控的账号（charge:arrearsControl:list 目前只在 10012）";
         }
-        CallResult policy = http.get("/charge/inpatient/arrears/policy", cashier.token());
+        CallResult policy = http.get("/charge/inpatient/arrears/policy", auditor.token());
         if (policy.bizCode() != 200) {
             return "FAIL:读欠费策略失败：" + policy.message();
         }
         if (policy.data().has("stopEnabled") && policy.data().path("stopEnabled").isMissingNode()) {
             return "FAIL:欠费策略里没有停诊开关，前端无法渲染";
         }
-        CallResult board = http.post("/charge/inpatient/arrears/board", cashier.token(),
+        CallResult board = http.post("/charge/inpatient/arrears/board", auditor.token(),
                 http.mapper().createObjectNode().put("keyword", "").put("pageNum", 1).put("pageSize", 10)
                         .toString());
         if (board.bizCode() != 200) {

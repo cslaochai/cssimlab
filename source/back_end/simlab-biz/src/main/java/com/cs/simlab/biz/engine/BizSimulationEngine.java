@@ -3,6 +3,7 @@ package com.cs.simlab.biz.engine;
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -60,7 +61,7 @@ public class BizSimulationEngine {
     private final AtomicInteger sessionCursor = new AtomicInteger();
     private final Random random = new Random();
 
-    /** 主账号岗位。剧本没声明 postRole 时就用它，保持旧行为（不要随机落到别的岗位上去挨 403）。 */
+    /** 主账号（系统管理员）登录态：只读查询和没有业务岗位可用时兜底，不参与业务写操作。 */
     private volatile Session baseSession;
 
     private volatile SimProfile profile;
@@ -95,17 +96,12 @@ public class BizSimulationEngine {
                 sessions.add(auth.switchPost(base.token(), post.getRoleCode(), post.getDeptId()));
             }
         } else {
-            List<AuthClient.PostRef> posts = auth.postList(base.token());
-            if (posts.isEmpty()) {
-                sessions.add(base);
-            } else {
-                for (AuthClient.PostRef ref : posts) {
-                    sessions.add(auth.switchPost(base.token(), ref.roleCode(), ref.deptId()));
-                }
-            }
+            // 不再拿管理员账号去 postList/switchPost：管理员只有 10012 一个岗位，登录即在岗，
+            // 反复切岗既没有业务含义，又会让看板上像是「管理员在办业务」。
+            sessions.add(base);
         }
-        // 各岗位账号单独登录，剧本用 postRole 点名要谁（角色编码即 login 返回的 currentRole）。
-        // 一个账号走不完所有业务：建档/挂号/收费/发药分属不同岗位，全用 admin 只会得到一片 403。
+        // 各岗位账号单独登录并切到配置的那个岗位（角色编码即 login 返回的 currentRole）。
+        // 剧本用 postRole 点名要谁；一个账号走不完所有业务，全用 admin 只会得到一片 403。
         for (BizSimProperties.Account a : props.getAccounts()) {
             if (a.getUsername() == null || a.getUsername().isBlank()
                     || a.getUsername().equalsIgnoreCase(props.getUsername())) {
@@ -114,7 +110,14 @@ public class BizSimulationEngine {
             String pwd = (a.getPassword() == null || a.getPassword().isBlank())
                     ? props.getPassword() : a.getPassword();
             try {
-                sessions.add(auth.login(a.getUsername(), pwd));
+                Session s = auth.login(a.getUsername(), pwd);
+                String roleCode = a.getRoleCode() != null && !a.getRoleCode().isBlank()
+                        ? a.getRoleCode() : RolePool.ROLE_CODES.get(a.getRole());
+                if (roleCode != null && !RolePool.ADMIN_ROLE_CODE.equals(roleCode)) {
+                    long dept = a.getDeptId() != null ? a.getDeptId() : firstDept(s.token(), roleCode);
+                    s = dept > 0 ? auth.switchPost(s.token(), roleCode, dept) : s;
+                }
+                sessions.add(s);
             } catch (RuntimeException e) {
                 log.warn("岗位会话登录失败 {}：{}", a.getUsername(), e.getMessage());
             }
@@ -344,12 +347,19 @@ public class BizSimulationEngine {
     }
 
     /**
-     * 按剧本要求的岗位挑会话；剧本没写 postRole 就在全部会话里轮转。
+     * 按剧本要求的岗位挑会话；剧本没写 postRole 就优先在业务岗位里轮转。
+     * 管理员会话只在没有别的会话时兜底——它只读，不该成为业务剧本的执行人。
      * 找不到匹配岗位时退回轮转，并让 403 如实出现在指标里——那是配置问题，不该被悄悄吞掉。
      */
     private Session pickSession(Scenario scenario) {
         String role = scenario.postRole();
         if (role == null || role.isBlank()) {
+            List<Session> staff = sessions.stream()
+                    .filter(s -> !RolePool.ADMIN_ROLE_CODE.equals(s.roleCode()))
+                    .toList();
+            if (!staff.isEmpty()) {
+                return staff.get(Math.floorMod(sessionCursor.getAndIncrement(), staff.size()));
+            }
             if (baseSession != null) {
                 return baseSession;
             }
@@ -362,6 +372,20 @@ public class BizSimulationEngine {
             return sessions.get(Math.floorMod(sessionCursor.getAndIncrement(), sessions.size()));
         }
         return matched.get(Math.floorMod(sessionCursor.getAndIncrement(), matched.size()));
+    }
+
+    /** 账号在某个角色下的第一个科室：accounts 没配 deptId 时用它把岗位切准。 */
+    private long firstDept(String token, String roleCode) {
+        try {
+            for (AuthClient.PostRef ref : auth.postList(token)) {
+                if (roleCode.equals(ref.roleCode())) {
+                    return ref.deptId();
+                }
+            }
+        } catch (RuntimeException ignore) {
+            // 取不到岗位清单就退回账号默认岗位，别让启动卡在切岗上
+        }
+        return 0;
     }
 
     public Map<String, Object> status() {

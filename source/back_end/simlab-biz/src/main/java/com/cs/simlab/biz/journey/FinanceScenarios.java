@@ -454,14 +454,16 @@ public final class FinanceScenarios {
     }
 
     private String dayEndDryRun() {
-        RoleSession admin = pool.one("admin");
-        if (admin == null) {
-            return "FAIL:缺管理员账号";
+        // 日终结转挂在「就诊总览」权限（opd:todayVisits:list），按库是门诊办(10035)的页签；
+        // 收费员只有收费日结，管理员只读，都不该拿来跑这一手。
+        RoleSession opd = pool.one("outpatient");
+        if (opd == null) {
+            return "FAIL:缺门诊办账号（日终结转要 opd:todayVisits:list）";
         }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("settleDate", LocalDate.now().minusDays(1).toString());
         body.put("dryRun", true);
-        CallResult r = http.post("/appoint/dayEndSettle/run", admin.token(), body.toString());
+        CallResult r = http.post("/appoint/dayEndSettle/run", opd.token(), body.toString());
         if (r.bizCode() != 200) {
             return "FAIL:日结试算失败：" + r.message();
         }

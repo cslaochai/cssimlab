@@ -41,6 +41,7 @@ public class SimController {
     private final BagNurseService bagNurse;
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
+    private final MerchantOnboardService merchantOnboard;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -51,6 +52,7 @@ public class SimController {
                          InpatientWardService wardService, EmergencyService emergencyService,
                          BagNurseService bagNurse,
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
+                         MerchantOnboardService merchantOnboard,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -64,6 +66,7 @@ public class SimController {
         this.bagNurse = bagNurse;
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
+        this.merchantOnboard = merchantOnboard;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -88,6 +91,12 @@ public class SimController {
     @GetMapping("/payflow/status")
     public Map<String, Object> payFlowStatus() {
         return payFlow.status();
+    }
+
+    /** 商户准入运行态：累计进件/失败、最近一条进件时间与失败原因。只读。 */
+    @GetMapping("/merchant-onboard/status")
+    public Map<String, Object> merchantOnboardStatus() {
+        return merchantOnboard.status();
     }
 
     /**
@@ -169,6 +178,37 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.dutyRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 科室医生值班在岗补铺：急诊/住院科室按定额补医生在岗班（岗位出勤通道，不挂号源）。
+     *
+     * <p>异步：逐科逐周逐日写班并整周提交、审核发布，起完立刻返回，进度走 /duty-doctor/status。
+     */
+    @PostMapping("/duty-doctor/run")
+    public Map<String, Object> dutyDoctorRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(journey.dutyDoctorRoster().runAsync());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 医生值班在岗补铺进度与上一轮每科结果。 */
+    @GetMapping("/duty-doctor/status")
+    public Map<String, Object> dutyDoctorStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.dutyDoctorRoster().status());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

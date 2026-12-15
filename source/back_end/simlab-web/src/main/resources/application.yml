@@ -46,8 +46,8 @@ cs-platform:
   fallback-devices: false
 
   # 检查点可信时长（分钟）：进程重启后，超过这个时长的在途状态不拿来续跑，按初始态上线。
-  # 仿真调试重启间隔常超过默认值，这里放宽到 60 分钟；常驻演示可再调回 20。
-  checkpoint-trust-minutes: 60
+  # 常驻演示放宽到 24 小时：隔夜重启也能把电量/里程/在途单接着跑，不会回初始态。
+  checkpoint-trust-minutes: 1440
 
   # 随机种子：0 = 每次不同；填正数可复现同一场"事故序列"
   seed: 0
@@ -77,12 +77,12 @@ cs-platform:
   # 标定基线是「可用电量 95%→20% 共 75 个点」：
   # 空载 3.1%/h → 75/3.1 ≈ 24 小时，空车连跑一天才见底，符合"一天一充"的巡检口径。
   # 载重追加 0.25%/h/kg → 满载 15kg 加 3.75，整机 6.85%/h，满负荷约 11 小时就得回桩。
-  # 典型一天（跑 16 小时、平均载重 6kg、待机 8 小时）≈ 16×4.6 + 8×0.5 = 77 个点，正好一天一充。
-  # 待命 0.5%/h：终端、激光雷达、待机电源常开，夜间 10 小时掉 5 个点，早班开机肉眼可见。
+  # 典型一天（跑 16 小时、平均载重 6kg、待机 8 小时）≈ 16×4.6 + 8×1.2 = 83 个点，正好一天一充。
+  # 待命 1.2%/h：终端、激光雷达、待机电源常开；演示口径比真机略高，保证待命期间电量曲线肉眼可见地往下走。
   # 回桩 75%/h：20%→70% 约 40 分钟即可离桩接单，20%→95% 约 1 小时充满。
   robot-battery-drain-per-hour: 3.1
   robot-battery-load-factor-per-kg: 0.25
-  robot-battery-idle-drain-per-hour: 0.5
+  robot-battery-idle-drain-per-hour: 1.2
   robot-battery-charge-per-hour: 75
   # 双阈值：低于 20% 自动回桩补能（drain() 里的硬规则），充到 70% 就算够用。
   # 到达离桩线不再等充满：有单在等就直接发车，没单就转 IDLE 待命，把桩位让给还在补能的车。
@@ -262,6 +262,21 @@ cs-sim:
     # 每批里国内本币收单的占比：0.5 = 2 笔一批拆成 1 笔国内 + 1 笔跨境，
     # 两条走廊节奏一样，谁也不会因为配额被四舍五入吃掉
     domestic-ratio: 0.5
+
+  # 商户准入：仿真器扮演运营专员，按节奏往 chaipay 进件（POST /api/merchants）。
+  # 和收单流量是两件事：一个是老商户在收款，一个是新商户正在办入网。
+  # 走运营台接口而不是直接写库 —— 商户号由平台按国家号段发、准入后的状态是真的，
+  # 商户管理首屏（创建时间倒序）才能像真的有人在办业务。
+  merchant-onboard:
+    enabled: true
+    auto: true
+    # 每小时进几家。10 ≈ 每 6 分钟一家，比整点批量灌更像人办的
+    per-hour: 10
+    base-url: http://localhost:8099
+    # 进件要 merchant:create：admin(10001) 全平台只读，拿它建商户必然 403，
+    # 这里用运营专员(10002)
+    username: lichengyu
+    password: "admin123"
 
   default-tps: 2
   default-concurrency: 50
@@ -531,13 +546,38 @@ cs-sim:
   # 口令统一走 cs-sim.password（123456）。某科室没配账号 = 该科不排，不拿别科顶。
   nurse-roster:
     enabled: true
-    # 起来先手动跑一次看效果；确认没问题再改 true，每小时巡检补「本周+下周」
-    auto: false
+    # 自动巡检补「本周+下周」：每小时巡检一次，病区续排 + 门诊护理铺班
+    auto: true
     weeks: 2
     # 单次最多铺几个病区（0=不限）。先跑一个片区时改 8 之类
     max-wards: 0
     # 只铺这些科室（空=配置里有护士长账号的全部）
     dept-ids: []
+    # 门诊科室护理仿真排班（unitType=2）：只排白班类，不排夜班
+    clinic-enabled: true
+    clinic-dept-ids:
+      - 19580003   # 呼吸内科
+      - 19580024   # 生殖医学中心
+      - 19580030   # 眼科
+      - 19580031   # 耳鼻喉科
+      - 19580032   # 口腔科
+      - 19580033   # 皮肤科
+      - 19580039   # 麻醉科
+      - 19580041   # 康复医学科
+      - 19580061   # 放射治疗科
+      - 19580064   # 精神科门诊
+      - 19580066   # 睡眠医学中心
+      - 19580068   # 发热门诊
+      - 19580069   # 肠道门诊
+      - 19580072   # 普通体检科
+      - 19580074   # 预防保健科
+      - 19580089   # 产前诊断中心
+      - 19580090   # 儿童保健科
+      - 19580091   # 医疗美容科
+    # 门诊护理每日白班定额：班次名 → 人数（门诊不设夜班定额）
+    clinic-posts:
+      "[护理主班]": 1
+      "[护理白班]": 1
     director: chenmengyu    # 护理部主任 陈梦玉（备案）
     dispatcher: shenxiuying  # 护理调配员 沈秀莹（岗位到期续聘：org:employee:add 只有调配员有）
     # 每日班次定额：班次名 → 人数。病区班次册里没有的班次自动跳过
@@ -606,6 +646,59 @@ cs-sim:
       "19580058": xuxinmin    # 肿瘤科系统
       "19580063": caoronglu    # 精神心理科
       "19580067": panxiayu    # 感染疾病科
+      "19580029": chenmengyu    # 五官及皮肤科（护理部主任全院统筹审核）
+      "19580034": chenmengyu    # 医技科室（护理部主任全院统筹审核）
+      "19580071": chenmengyu    # 健康管理中心（护理部主任全院统筹审核）
+
+  # ───────────── 科室医生值班在岗（急诊/住院）─────────────
+  # 给门诊花名册没覆盖到的急诊、住院科室补医生在岗班，走岗位出勤通道
+  # （/system/staffSchedule/staffScheduleUpsert），不挂门诊号源、不占诊室。
+  # 医生从科室员工清单动态拉取（10013 医生 / 10019 急诊医生），这里只配单元与班次定额。
+  # 写班：医务调配员 tanxiangli(10045，全院)；审核：系统管理员 admin(10012，审核豁免)。
+  duty-doctor:
+    enabled: true
+    auto: true
+    weeks: 2
+    writer-username: tanxiangli
+    auditor-username: admin
+    depts:
+      # 急诊值班域（scope=ER=2）：急诊白班 08:00-16:00
+      - dept-id: 19580048
+        dept-name: 急诊内科
+        scope: ER
+        shift-id: 890000000000000007
+        min-staff: 3
+      - dept-id: 19580049
+        dept-name: 急诊外科
+        scope: ER
+        shift-id: 890000000000000007
+        min-staff: 1
+      - dept-id: 19580051
+        dept-name: 急诊儿科
+        scope: ER
+        shift-id: 890000000000000007
+        min-staff: 1
+      # 住院岗位出勤域（scope=OPD=3）：医师值班白班 08:00-18:00
+      - dept-id: 19580050
+        dept-name: 重症医学科(ICU)
+        scope: OPD
+        shift-id: 896730000000000104
+        min-staff: 1
+      - dept-id: 19580059
+        dept-name: 肿瘤内科
+        scope: OPD
+        shift-id: 896730000000000104
+        min-staff: 1
+      - dept-id: 19580060
+        dept-name: 肿瘤外科
+        scope: OPD
+        shift-id: 896730000000000104
+        min-staff: 1
+      - dept-id: 19580062
+        dept-name: 安宁疗护病房
+        scope: OPD
+        shift-id: 896730000000000104
+        min-staff: 1
 
   # ───────────── 门诊链路：多科室排班矩阵 ─────────────
   # HIS 的门诊岗位是「角色 × 科室」：分诊护士(10020)与医生(10013)都是 data_scope=3（本科室），

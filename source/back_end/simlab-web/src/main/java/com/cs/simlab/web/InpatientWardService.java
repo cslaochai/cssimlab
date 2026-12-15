@@ -8,21 +8,29 @@ import com.cs.simlab.biz.journey.InpatientWardActor;
 import com.cs.simlab.biz.journey.InpatientWardActor.HisState;
 import com.cs.simlab.biz.journey.InpatientWardActor.WardContext;
 import com.cs.simlab.biz.journey.RolePool;
+import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.journey.WardDayCharge;
+import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.persist.SimPersistService;
 import com.cs.simlab.persist.entity.SimRunInstance;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -62,6 +70,13 @@ public class InpatientWardService {
 
     /** 最近一轮巡检汇总，看板只读展示。 */
     private volatile Map<String, Object> lastWatch = Map.of();
+
+    /** 当天已补过床日费的住院ID：内存去重，HIS 侧再按 sourceType+sourceId+itemCode 兜一层。 */
+    private final Set<String> chargedToday = ConcurrentHashMap.newKeySet();
+    private volatile String chargedDay = "";
+    private final AtomicInteger chargePageCursor = new AtomicInteger(1);
+    /** 最近一轮床日计费汇总。 */
+    private volatile Map<String, Object> lastCharge = Map.of();
 
     public InpatientWardService(BizSimProperties props, JourneyService journey,
                                 SimPersistService persist, ObjectMapper objectMapper) {
@@ -141,6 +156,101 @@ public class InpatientWardService {
         m.put("actions", actions);
         lastWatch = m;
         return m;
+    }
+
+    /**
+     * 在院患者当日床日费用批量计费（真账里的「每日摆药/计费」动作）。
+     *
+     * <p>住院收入在真账上是每天滚出来的：床位费、护理费、诊查费一天一条，药品按续方，
+     * 检验影像按频次。仿真只靠医嘱执行那条线，历史在院患者一天只有几笔账，
+     * 算下来住院床日费用只有三甲的三分之一不到。这里按在院列表轮转补当天费用，
+     * 单日只给同一住院补一次，HIS 侧再按 sourceType+sourceId+itemCode 幂等判重。
+     *
+     * @param limit 本轮最多给几位患者补账；在院列表按 200/页轮转翻页
+     */
+    public synchronized Map<String, Object> chargeDaily(int limit) {
+        BizSimProperties.InpatientWard cfg = props.getInpatientWard();
+        if (!cfg.isEnabled() || !cfg.isDailyChargeEnabled()) {
+            return Map.of("skipped", "床日批量计费未启用");
+        }
+        RolePool pool = ensureActor();
+        if (pool == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        RoleSession cashier = pool.one("cashier");
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = cashier;
+        }
+        if (cashier == null || reader == null) {
+            return Map.of("skipped", "缺收费员/管理员岗位");
+        }
+        String today = LocalDate.now().toString();
+        if (!today.equals(chargedDay)) {
+            chargedToday.clear();
+            chargedDay = today;
+            chargePageCursor.set(1);
+        }
+
+        int budget = Math.max(1, limit);
+        int pages = Math.max(1, cfg.getDailyChargePages());
+        int patients = 0;
+        int rows = 0;
+        int failed = 0;
+        List<String> errors = new ArrayList<>();
+        for (int i = 0; i < pages && patients < budget; i++) {
+            int pageNum = (chargePageCursor.get() - 1 + i) % pages + 1;
+            CallResult r = http.get("/patient/inpatient/listPage?admitStatus=1&pageNum=" + pageNum
+                    + "&pageSize=200", reader.token());
+            if (r.bizCode() != 200) {
+                errors.add("在院列表第" + pageNum + "页读取失败：" + r.message());
+                continue;
+            }
+            for (JsonNode n : r.data().path("records")) {
+                if (patients >= budget) {
+                    break;
+                }
+                long admissionId = n.path("admissionId").asLong(0);
+                long patientId = n.path("patientId").asLong(0);
+                if (admissionId <= 0 || patientId <= 0) {
+                    continue;
+                }
+                String key = String.valueOf(admissionId);
+                if (!chargedToday.add(key)) {
+                    continue;
+                }
+                int day = Math.max(0, n.path("inpatientDays").asInt(1) - 1);
+                int got = WardDayCharge.chargeDay(http, cashier, admissionId, patientId,
+                        n.path("patientNo").asText(""), n.path("patientName").asText(""),
+                        n.path("deptId").asLong(0), n.path("deptName").asText(""),
+                        0L, "", day, "在院患者当日床日费用（仿真每日批量计费）");
+                if (got > 0) {
+                    patients++;
+                    rows += got;
+                } else {
+                    failed++;
+                    chargedToday.remove(key);
+                    if (errors.size() < 3) {
+                        errors.add("住院 " + admissionId + " 补账被拒（多为权限或入参）");
+                    }
+                }
+            }
+            chargePageCursor.set(pageNum % pages + 1);
+        }
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("patients", patients);
+        m.put("rows", rows);
+        m.put("failed", failed);
+        m.put("errors", errors);
+        lastCharge = m;
+        log.info("床日批量计费：本轮补账 {} 人 / {} 行，失败 {} 人", patients, rows, failed);
+        return m;
+    }
+
+    /** 最近一轮床日计费汇总（看板只读）。 */
+    public Map<String, Object> lastCharge() {
+        return lastCharge;
     }
 
     /** 单个在途实例：先对账 HIS，再按阶段推进。 */

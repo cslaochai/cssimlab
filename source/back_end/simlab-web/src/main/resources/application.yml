@@ -310,13 +310,17 @@ cs-sim:
   # 落 hn_simlab 留痕库，业务事实以 HIS 为准，仿真不直连 HIS 库。
   inpatient-ward:
     enabled: true                 # 打开后按轮次自动收人推进（在院上限 3、每轮新收 1，慢慢消化）
-    watch-minutes: 5              # 状态机巡检间隔（分钟）
-    max-in-ward: 3                # 同时在院仿真患者上限，床位/医护是硬约束，超了本轮不收
-    new-admit-per-round: 1        # 每轮最多新收几位，积压慢慢消化
-    min-stage-gap-minutes: 2      # 相邻阶段最小间隔（仿真压缩口径），不到间隔本轮停留
+    watch-minutes: 3              # 状态机巡检间隔（分钟）
+    max-in-ward: 10               # 同时在院仿真患者上限，床位/医护是硬约束，超了本轮不收
+    new-admit-per-round: 2        # 每轮最多新收几位，积压慢慢消化
+    min-stage-gap-minutes: 1      # 相邻阶段最小间隔（仿真压缩口径），不到间隔本轮停留
     discharge-after-hours: 2      # 入院满多少小时才允许结算出院；要贴近真实可调到 24~72
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
+    daily-charge-enabled: true    # 在院患者每天自动补床日费（床位/护理/诊查/药品/检查影像）
+    daily-charge-limit: 12        # 单轮最多补几位患者的当天费用
+    daily-charge-pages: 5         # 在院列表按 200/页，单轮最多翻几页找人
+    daily-charge-interval-seconds: 45  # 床日计费节拍（秒）
 
   # ───────────── 营养科链路：筛查 → 膳食医嘱 → 营养科接收 → 订餐 → 配餐/配送/签收 → 会诊 → 月报 ─────────────
   # 患者来源只有一处：住院状态机落库的在途实例。护士入院 24 小时内做 NRS2002 筛查，护士长
@@ -368,15 +372,15 @@ cs-sim:
     enabled: true                 # 总开关
     auto: true                    # 开机自动巡检
     tick-minutes: 5               # 巡检间隔：一轮推一档（体检是小时级业务，压进演示里 5 分钟一档）
-    max-per-day: 6                # 每天最多登记几位（达到就停手，第二天再补）
+    max-per-day: 8                # 每天最多登记几位（达到就停手，第二天再补）
     max-new-per-round: 2          # 单轮最多新登记几位
     start-hour: 7                 # 登记时段开始（含）
-    end-hour: 17                  # 登记时段结束（不含）；当天一条都没有时兜一发
+    end-hour: 23                  # 登记时段结束（不含）；当天一条都没有时兜一发
     advance-per-round: 2          # 每个状态每轮最多推进几条
     backfill-days: 7              # 收口最近几天的在办单（重启/停机留下的半截单）
     package-ids: ""               # 指定套餐ID（逗号串），留空按性别从已生效套餐里挑
     drive-tech: true              # 套餐里的检验/检查单顺手在医技站跑完（结果由医技审核后回填）
-    cooldown-minutes: 10          # 单步失败冷却
+    cooldown-minutes: 3           # 单步失败冷却（体检一条单子要跑检验+检查+签发，冷却太长会把整条链路拖停）
 
   # ───────────── 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡 ─────────────
   # 急诊不是一口气跑完的门诊：登记完要候诊，候诊期间可能复评上调分级，接诊后分四条出口，

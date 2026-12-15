@@ -766,7 +766,10 @@ public final class JourneyRunner {
                 st.put("encounterType", 1);
                 st.put("encounterId", encounterId);
                 st.put("billType", billType);
-                st.put("settlementMode", 1);
+                // 参保患者出账就按医保模式落，让 HIS 出账链路自己走 2206/2207；
+                // 先按自费出、事后补医保，账单上就是 settlement_mode=1、insurance_type 为空，
+                // 统筹和个人账户都留不下来。
+                st.put("settlementMode", insured ? 2 : 1);
                 CallResult settled = call("出账", "/charge/settlementBill/settle", cashier, st);
                 if (!ok(settled)) {
                     lastPayReason = "结算出账失败：" + settled.message();
@@ -1649,7 +1652,9 @@ public final class JourneyRunner {
     private Trace fail(VisitSession s, String step, String reason) {
         s.abortedAt = step;
         s.abortedReason = reason;
-        log.debug("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
+        // 中断原因必须落 warn：debug 级别下门诊链路全军覆没时日志里一个字都看不到，
+        // 只能靠翻库反推是哪一步挂了。
+        log.warn("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
         return new Trace(false, step, reason, s, List.copyOf(steps));
     }
 

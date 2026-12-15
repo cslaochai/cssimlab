@@ -550,18 +550,25 @@ public final class CheckupActor {
         }
 
         long reportId = submitted.bizCode() == 200 ? submitted.data().path("reportId").asLong(0) : 0;
+        String probe = "submit=" + submitted.bizCode() + "/" + submitted.message();
         if (reportId <= 0) {
             // 报告已经在了：换采集岗再读一次（写报告是医师的权限，详情读取有时只放给心电工作站岗位）
             CallResult d = http.get("/medicaltech/ecg/getDetailByRecordId?recordId=" + recordId, docToken);
             if (d.bizCode() != 200) {
+                probe += "；详情：" + d.message();
                 d = http.get("/medicaltech/ecg/getDetailByRecordId?recordId=" + recordId, collectToken);
+                if (d.bizCode() != 200) {
+                    probe += "；复读：" + d.message();
+                }
             }
             if (d.bizCode() == 200) {
                 reportId = d.data().path("reportId").asLong(d.data().path("report").path("id").asLong(0));
+                String raw = d.data().toString();
+                probe += "；详情返回=" + raw.substring(0, Math.min(120, raw.length()));
             }
         }
         if (reportId <= 0) {
-            return new Act(false, "ECG_REPORT", "心电报告已提交但未返回报告ID", submitted.httpStatus(),
+            return new Act(false, "ECG_REPORT", "心电报告已提交但未返回报告ID " + probe, submitted.httpStatus(),
                     submitted.bizCode(), 0, submitted.data());
         }
 

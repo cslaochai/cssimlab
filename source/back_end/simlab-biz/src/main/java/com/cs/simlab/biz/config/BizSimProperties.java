@@ -2257,6 +2257,23 @@ public class BizSimProperties {
         private int cooldownMinutes = 30;
         /** 连续多少轮回读 HIS 都查不到该住院单，按失联兜底收尾（避免实例永久挂在途）。 */
         private int maxNotFoundRounds = 3;
+        /** 在院患者床日费用批量计费开关：真账的床位费/护理费是每天滚出来的，不是出院一次性记。 */
+        private boolean dailyChargeEnabled = true;
+        /** 单轮最多给几位在院患者补记当天床日费用。 */
+        private int dailyChargeLimit = 10;
+        /** 在院列表按每页 200 分页，单轮翻几页找人（轮转游标，不总是第一页）。 */
+        private int dailyChargePages = 5;
+        /** 床日计费巡检间隔（秒）：比状态机快，账要跟着天走。 */
+        private int dailyChargeIntervalSeconds = 60;
+
+        public boolean isDailyChargeEnabled() { return dailyChargeEnabled; }
+        public void setDailyChargeEnabled(boolean dailyChargeEnabled) { this.dailyChargeEnabled = dailyChargeEnabled; }
+        public int getDailyChargeLimit() { return dailyChargeLimit; }
+        public void setDailyChargeLimit(int dailyChargeLimit) { this.dailyChargeLimit = dailyChargeLimit; }
+        public int getDailyChargePages() { return dailyChargePages; }
+        public void setDailyChargePages(int dailyChargePages) { this.dailyChargePages = dailyChargePages; }
+        public int getDailyChargeIntervalSeconds() { return dailyChargeIntervalSeconds; }
+        public void setDailyChargeIntervalSeconds(int v) { this.dailyChargeIntervalSeconds = v; }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }

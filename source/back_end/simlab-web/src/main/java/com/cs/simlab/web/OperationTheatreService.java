@@ -1126,9 +1126,18 @@ public class OperationTheatreService {
         if (!items.isArray() || items.isEmpty()) {
             throw new IllegalStateException("清点单没有明细项，无法登记三轮");
         }
+        // 后端状态机要求逐轮递增：待签轮次必须 = 当前已完成轮次 + 1。
+        // 先按单据当前 phase 跳过已签齐的轮次，避免兜底补签回头重签术前轮被三阶段校验拒。
+        int currentPhase = sheet.path("phase").asInt(0);
+        int start = Math.max(fromPhase, currentPhase + 1);
+        if (start > toPhase) {
+            log.info("器械清点 applyId={} 清点单={} 已推进到第 {} 轮，无需补签", applyId,
+                    sheet.path("countNo").asText(""), currentPhase);
+            return;
+        }
         long countId = sheet.path("id").asLong();
         long nurseId = nurses.isEmpty() ? 0L : nurses.get(0);
-        for (int phase = fromPhase; phase <= toPhase; phase++) {
+        for (int phase = start; phase <= toPhase; phase++) {
             ObjectNode body = http.mapper().createObjectNode();
             body.put("countId", countId);
             body.put("phase", phase);
@@ -1146,7 +1155,7 @@ public class OperationTheatreService {
             }
         }
         log.info("器械清点 applyId={} 清点单={} 第 {}~{} 轮 {} {}", applyId, sheet.path("countNo").asText(""),
-                fromPhase, toPhase, row.path("patientName").asText(""));
+                start, toPhase, row.path("patientName").asText(""));
     }
 
     /** 某台手术已有的清点单；没有返回 null。 */

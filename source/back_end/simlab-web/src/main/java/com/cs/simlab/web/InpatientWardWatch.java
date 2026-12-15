@@ -26,6 +26,7 @@ public class InpatientWardWatch {
     private final BizSimProperties props;
 
     private ScheduledExecutorService worker;
+    private ScheduledExecutorService chargeWorker;
 
     public InpatientWardWatch(InpatientWardService wardService, BizSimProperties props) {
         this.wardService = wardService;
@@ -55,12 +56,34 @@ public class InpatientWardWatch {
         }, minutes, minutes, TimeUnit.MINUTES);
         log.info("住院在院状态机已启用：每 {} 分钟巡一次在院患者（在院上限 {}，满 {} 小时可出院）",
                 minutes, cfg.getMaxInWard(), cfg.getDischargeAfterHours());
+
+        // 床日费用节拍：比状态机快得多——住院收入是按天滚的，不跟出院节奏走。
+        if (cfg.isDailyChargeEnabled()) {
+            long seconds = Math.max(20, cfg.getDailyChargeIntervalSeconds());
+            int limit = Math.max(1, cfg.getDailyChargeLimit());
+            chargeWorker = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "cs-sim-ward-daily-charge");
+                t.setDaemon(true);
+                return t;
+            });
+            chargeWorker.scheduleWithFixedDelay(() -> {
+                try {
+                    wardService.chargeDaily(limit);
+                } catch (Exception e) {
+                    log.debug("床日批量计费异常：{}", e.getMessage());
+                }
+            }, seconds, seconds, TimeUnit.SECONDS);
+            log.info("住院床日批量计费已启用：每 {} 秒给最多 {} 位在院患者补当天费用", seconds, limit);
+        }
     }
 
     @PreDestroy
     public void stop() {
         if (worker != null) {
             worker.shutdownNow();
+        }
+        if (chargeWorker != null) {
+            chargeWorker.shutdownNow();
         }
     }
 }

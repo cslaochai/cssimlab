@@ -423,6 +423,11 @@ public final class InpatientDayScenarios {
         // ── 6. 执行当天待执行医嘱（历史执行计划由日启动批补，单次跑只落当天） ──
         int execCount = ordersReady ? execOrders(nurse, admissionId, now, steps) : 0;
 
+        // ── 6.5 床日费用补记：床位费/护理费/住院诊查费 + 每日治疗药品，按住院天数逐日补 ──
+        int bedDayRows = bookBedDayFees(cashier, admissionId, persona.patientId, persona.patientNo,
+                persona.name, deptId, ward.path("deptName").asText(""), doctor.employeeId(),
+                doctor.realName(), admitAt, stayDays, steps);
+
         // ── 7. 账单核对 ──
         Map<String, Object> bill = billOf(cashier, admissionId, admitAt.toLocalDate(),
                 now.toLocalDate(), steps);
@@ -457,6 +462,38 @@ public final class InpatientDayScenarios {
         }
         out.put("gaps", gaps);
         return out;
+    }
+
+    /**
+     * 床日费用补记：把住院这几天按「一天一结」补全——床位费、护理费、住院诊查费、静脉输液、
+     * 每日药品、检验、影像、耗材。
+     *
+     * <p>为什么走补记账而不是追加医嘱：护士待执行队列只给「当天」的计划，医嘱执行拿不到补历史日的能力；
+     * HIS 对漏计/迟计费用的正规入口就是 feeRecord/book（按 sourceType+sourceId+itemCode 幂等），
+     * 住院结算前财务本来也会照日清单核一遍缺项。sourceId 取「入院ID×100+第几天」，
+     * 同一天重复跑不会重复记账。
+     */
+    private int bookBedDayFees(RoleSession cashier, long admissionId, long patientId, String patientNo,
+                               String patientName, long deptId, String deptName, long doctorId,
+                               String doctorName, LocalDateTime admitAt, int stayDays,
+                               List<Map<String, Object>> steps) {
+        int ok = 0;
+        RoleSession operator = cashier != null ? cashier : pool.one("admin");
+        for (int day = 0; day < stayDays; day++) {
+            ok += WardDayCharge.chargeDay(http, operator, admissionId, patientId, patientNo, patientName,
+                    deptId, deptName, doctorId, doctorName, day,
+                    "住院第 " + (day + 1) + "/" + stayDays + " 天床日费用（仿真逐日计费）");
+        }
+        int failed = stayDays * 12 - ok;
+        Map<String, Object> st = new LinkedHashMap<>();
+        st.put("step", "床日费用补记（床位/护理/诊查 + 每日治疗药品）");
+        st.put("api", "POST /charge/feeRecord/book");
+        st.put("status", ok > 0 ? (failed == 0 ? "OK" : "PARTIAL") : "FAIL");
+        st.put("bedDays", stayDays);
+        st.put("booked", ok);
+        st.put("failed", failed);
+        steps.add(st);
+        return ok;
     }
 
     /** 病种住院天数区间：肺炎 6~10 天，心衰 8~14 天，髋部骨折 8~16 天，其余 7~12 天。 */

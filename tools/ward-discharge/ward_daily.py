@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""住院日循环：先出一批到期患者，再按空床收治新患者，让病房真正流动起来。
+"""住院日循环：先把急诊留观收口，再出一批到期患者，最后按空床收治新患者。
 
 顺序（等同真实医院的日间节奏）：
+  0) 留观：留观超过 6 小时的单按级别给转归（危重收住院、其余离院），超 24 小时一律办结。
+           留观是住院的上游，上游不开口，下游再腾床也没意义。
   1) 出院：住满科室标准住院日、无在途医嘱、近 2 天无诊疗活动的患者
            → 补记住院日费用 → 医生签出院评估 → 结算 → 出院 → 退床
   2) 收治：空床补位 → 入院登记 → 入院记录 + 首次病程 → 住院日费用 → 每日三测
@@ -19,6 +21,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import obs_sweep as obs   # noqa: E402
 import ward_admit as wa   # noqa: E402
 import ward_sweep as sw   # noqa: E402
 
@@ -41,12 +44,19 @@ def main(target=700, days_back=7, dry=False):
     before = snapshot()
     print("== 开始 ==", json.dumps(before, ensure_ascii=False))
 
-    print("\n[1/2] 出 院")
+    print("\n[0/3] 留观收口")
+    try:
+        obs.run(dry=dry, overdue_h=6, hard_h=24)
+    except Exception as e:
+        # 留观收口失败不该挡住住院日循环：HIS 没起、急诊科账号没开会走到这里
+        print("留观收尾跳过：", e)
+
+    print("\n[1/3] 出 院")
     sw.run(repair=True, dry=dry)
     after_dc = snapshot()
     print("出院后：", json.dumps(after_dc, ensure_ascii=False))
 
-    print("\n[2/2] 收 治")
+    print("\n[2/3] 收 治")
     if dry:
         print(f"（dry-run）将补到在院 {target} 人")
     else:

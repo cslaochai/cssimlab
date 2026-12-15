@@ -48,6 +48,44 @@
       </div>
     </div>
 
+    <!-- 留观滞留：直读 HIS 的在观单，超时线以上由兜底巡查给转归 -->
+    <el-card>
+      <template #header>
+        <div class="flex items-center justify-between">
+          <span>留观滞留</span>
+          <span class="text-xs text-slate-400">
+            在观 {{ observation?.total ?? '—' }} · 超时 {{ observation?.overdue ?? '—' }} ·
+            最长 {{ observation?.maxHours ?? '—' }} 小时 · 超 {{ observation?.overdueMinutes ?? '—' }} 分钟由巡查收尾
+          </span>
+        </div>
+      </template>
+      <div class="mb-2 text-xs text-slate-500">
+        分档：&lt;24h {{ observation?.buckets?.lt24 ?? 0 }} · 24–48h {{ observation?.buckets?.h24to48 ?? 0 }} ·
+        48–72h {{ observation?.buckets?.h48to72 ?? 0 }} · 72–120h {{ observation?.buckets?.h72to120 ?? 0 }} ·
+        &gt;120h {{ observation?.buckets?.gt120 ?? 0 }}
+        <span v-if="observation?.lastRound?.closedThisRound" class="ml-2 text-ok">
+          上轮办结 {{ observation.lastRound.closedThisRound }} 条（收住院 {{ observation.lastRound.admitted }} / 离院 {{ observation.lastRound.discharged }}）
+        </span>
+      </div>
+      <el-table :data="observation?.longest || []" size="small" empty-text="HIS 侧暂无在观患者">
+        <el-table-column prop="emergencyNo" label="急诊号" width="110" />
+        <el-table-column prop="patientName" label="患者" width="100" show-overflow-tooltip />
+        <el-table-column label="分级" width="116">
+          <template #default="{ row }">
+            <el-tag :type="levelTag(row.triageLevel)" size="small" effect="plain">{{ row.triageLevelText }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="doctorName" label="责任医师" width="96" show-overflow-tooltip />
+        <el-table-column prop="bed" label="留观床" width="80" />
+        <el-table-column prop="startTime" label="留观开始" width="150" />
+        <el-table-column label="已留观" width="100">
+          <template #default="{ row }">
+            <span :class="row.overdue ? 'text-bad font-semibold' : ''">{{ row.hours }} 小时{{ row.overdue ? ' · 超时' : '' }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
     <!-- 在诊仿真患者：只读，阶段推进由定时巡检完成 -->
     <el-card>
       <template #header>
@@ -158,6 +196,7 @@ let pollTimer = null
 const watch = computed(() => status.value?.watch || {})
 const visits = computed(() => status.value?.visits || [])
 const board = computed(() => status.value?.board || [])
+const observation = computed(() => status.value?.observation || {})
 const actions = computed(() => watch.value?.actions || [])
 
 const STAGE_LABELS = {

@@ -283,7 +283,10 @@ public class NutritionService {
                 break;
             }
             long id = n.path("consultationId").asLong(0);
-            if (id <= 0) {
+            if (id <= 0 || isFixtureConsult(n)) {
+                continue;
+            }
+            if (cooled("CONSULT_ACCEPT@" + id)) {
                 continue;
             }
             done++;
@@ -291,6 +294,8 @@ public class NutritionService {
             record(actions, a, n.path("patientName").asText(""), n.path("admissionId").asLong(0), "营养科接诊会诊");
             if (a.ok()) {
                 bump("consultsAccepted");
+            } else {
+                markCool("CONSULT_ACCEPT@" + id);
             }
         }
     }
@@ -306,7 +311,10 @@ public class NutritionService {
                 break;
             }
             long id = n.path("consultationId").asLong(0);
-            if (id <= 0) {
+            if (id <= 0 || isFixtureConsult(n)) {
+                continue;
+            }
+            if (cooled("CONSULT_FINISH@" + id)) {
                 continue;
             }
             done++;
@@ -325,8 +333,28 @@ public class NutritionService {
             record(actions, a, n.path("patientName").asText(""), admissionId, "营养会诊出结论");
             if (a.ok()) {
                 bump("consultsFinished");
+            } else {
+                markCool("CONSULT_FINISH@" + id);
             }
         }
+    }
+
+    /**
+     * 存量测试夹具：患者/入院单缺失、理由为空，或患者与申请医生是夹具命名。
+     * 这类单回写病历必然报错，不每轮重复撞；营养会诊与普通会诊同一套甄别口径。
+     */
+    private boolean isFixtureConsult(JsonNode n) {
+        long admissionId = n.path("admissionId").asLong(0);
+        String name = n.path("patientName").asText("");
+        String reason = n.path("reason").asText("");
+        String applyDoc = n.path("applyDoctorName").asText("");
+        if (admissionId <= 0 || name.isBlank() || reason.isBlank()) {
+            return true;
+        }
+        if (name.startsWith("P5") || name.startsWith("行标") || name.contains("夹具")) {
+            return true;
+        }
+        return "夹具医师".equals(applyDoc);
     }
 
     /**
@@ -885,6 +913,15 @@ public class NutritionService {
         }
         cooldown.put(key, now.plusMinutes(Math.max(1, cfg().getCooldownMinutes())));
         return false;
+    }
+
+    private boolean cooled(String key) {
+        LocalDateTime until = cooldown.get(key);
+        return until != null && until.isAfter(LocalDateTime.now());
+    }
+
+    private void markCool(String key) {
+        cooldown.put(key, LocalDateTime.now().plusMinutes(Math.max(1, cfg().getCooldownMinutes())));
     }
 
     private <T> T quiet(java.util.function.Supplier<T> call) {

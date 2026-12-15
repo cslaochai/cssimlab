@@ -73,6 +73,12 @@ public class BizSimProperties {
      */
     private boolean directoryFill = true;
 
+    /** 排班业务异常的处置助手（模型兜底），默认关闭。 */
+    private AiArbiter aiArbiter = new AiArbiter();
+
+    public AiArbiter getAiArbiter() { return aiArbiter; }
+    public void setAiArbiter(AiArbiter aiArbiter) { this.aiArbiter = aiArbiter; }
+
     /** 门诊链路的主数据与造号参数（排班、诊室、收费项目）。 */
     private Journey journey = new Journey();
 
@@ -106,11 +112,31 @@ public class BizSimProperties {
     /** 营养科链路：在院患者的筛查→膳食方案→营养科接收→订餐生成→配餐配送签收→会诊→月报，外加双向转诊。 */
     private Nutrition nutrition = new Nutrition();
 
+    /** 普通科间/药学/其他会诊闭环：按受邀科室账号接诊并出结论，只处理真实患者单据。 */
+    private Consult consult = new Consult();
+
     /** 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡，跨轮次推进。 */
     private Emergency emergency = new Emergency();
 
     /** 手术室：当天铺台 + 按计划时段把台次推进到术中、完成，公告屏才有东西可动。 */
     private Operation operation = new Operation();
+
+    /**
+     * 体检中心链路：登记 → 检查中（医技单执行/回传）→ 待总检 → 已出报告。
+     *
+     * <p>体检是「按天来客」的业务：真实体检中心每天早上都有人登记，不是一次铺满一个月。
+     * 之前这批数据是脚本一次性塞的（固定 08:05、连号），跑完就冻在前天——
+     * 所以体检要单独一条常驻节拍，按工作日持续登记并推进在办单。
+     */
+    private Checkup checkup = new Checkup();
+
+    public Checkup getCheckup() {
+        return checkup;
+    }
+
+    public void setCheckup(Checkup checkup) {
+        this.checkup = checkup;
+    }
 
     /**
      * 扫码收款：门诊缴费的一部分改走「收费台出码 → chaipay 建单 → 买家付款 → 异步通知入账」，
@@ -195,6 +221,14 @@ public class BizSimProperties {
 
     public void setNutrition(Nutrition nutrition) {
         this.nutrition = nutrition;
+    }
+
+    public Consult getConsult() {
+        return consult;
+    }
+
+    public void setConsult(Consult consult) {
+        this.consult = consult;
     }
 
     public Emergency getEmergency() {
@@ -431,6 +465,13 @@ public class BizSimProperties {
          * 太密的话结算页一屏全是新批，看不出节奏；默认 30 分钟一批。
          */
         private int settleSeconds = 1800;
+        /**
+         * 买家付款间隔（毫秒）：真人从扫到码到付完款要一两秒——选卡、输密码、确认。
+         * 仿真器替买家把这段等出来，平台那条链路的「受理/风控/锁汇」和「授权/入账」
+         * 才会天然隔开几秒，而不是一百多毫秒全部跑完。
+         */
+        private int buyerPayMinMs = 900;
+        private int buyerPayMaxMs = 1900;
 
         public boolean isEnabled() {
             return enabled;
@@ -534,6 +575,22 @@ public class BizSimProperties {
 
         public void setSettleSeconds(int settleSeconds) {
             this.settleSeconds = settleSeconds;
+        }
+
+        public int getBuyerPayMinMs() {
+            return buyerPayMinMs;
+        }
+
+        public void setBuyerPayMinMs(int buyerPayMinMs) {
+            this.buyerPayMinMs = buyerPayMinMs;
+        }
+
+        public int getBuyerPayMaxMs() {
+            return buyerPayMaxMs;
+        }
+
+        public void setBuyerPayMaxMs(int buyerPayMaxMs) {
+            this.buyerPayMaxMs = buyerPayMaxMs;
         }
     }
     public static class Account {
@@ -2305,6 +2362,134 @@ public class BizSimProperties {
     }
 
     /**
+     * 体检中心链路：登记 → 检查中 → 待总检 → 已出报告。
+     *
+     * <p>体检的节奏跟门诊、住院都不一样：一天来客量有限（十来位），单据生命周期却长
+     * （登记、排队检查、医技出结果、总检、签发），所以按「每天补几位新登记 + 每轮推进在办单」
+     * 两段式跑，而不是一轮跑完一个患者。
+     */
+    public static class Checkup {
+        /** 总开关：关掉不再登记、也不再推进在办体检单。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：体检单据按小时级推进，一轮推一档。 */
+        private int tickMinutes = 5;
+        /** 每天最多登记几位（今日已登记数达到就停手，明天再补）。 */
+        private int maxPerDay = 6;
+        /** 单轮最多新登记几位。 */
+        private int maxNewPerRound = 2;
+        /** 登记时段开始小时（含）：体检前台不是 24 小时开窗。 */
+        private int startHour = 7;
+        /** 登记时段结束小时（不含）。 */
+        private int endHour = 17;
+        /**
+         * 在每个状态每轮最多推进几条（已登记/检查中/待总检/待审核各计）。
+         *
+         * <p>推进范围不限「今天」：进程重启、夜里停机、演示中途停摆都会留下一批在办单，
+         * 只看今天就把它们冻在原地，页面上越积越多。
+         */
+        private int advancePerRound = 2;
+        /** 回溯天数：只收口最近 N 天内的在办单，更早的体检档案不翻出来改。 */
+        private int backfillDays = 7;
+        /** 指定体检套餐ID（逗号串）：留空则按性别从「已生效且启用」的套餐里自动挑。 */
+        private String packageIds = "";
+        /** 单步动作失败后的冷却（分钟）：同一单别每轮都撞同一个报错。 */
+        private int cooldownMinutes = 10;
+        /** 是否顺手把套餐里的检验/检查单在医技站跑完（采样→接收→录结果→审核 / 报到→拍片→写报告→审核）。 */
+        private boolean driveTech = true;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getMaxPerDay() { return maxPerDay; }
+        public void setMaxPerDay(int maxPerDay) { this.maxPerDay = maxPerDay; }
+        public int getMaxNewPerRound() { return maxNewPerRound; }
+        public void setMaxNewPerRound(int maxNewPerRound) { this.maxNewPerRound = maxNewPerRound; }
+        public int getStartHour() { return startHour; }
+        public void setStartHour(int startHour) { this.startHour = startHour; }
+        public int getEndHour() { return endHour; }
+        public void setEndHour(int endHour) { this.endHour = endHour; }
+        public int getAdvancePerRound() { return advancePerRound; }
+        public void setAdvancePerRound(int advancePerRound) { this.advancePerRound = advancePerRound; }
+        public int getBackfillDays() { return backfillDays; }
+        public void setBackfillDays(int backfillDays) { this.backfillDays = backfillDays; }
+        public String getPackageIds() { return packageIds; }
+        public void setPackageIds(String packageIds) { this.packageIds = packageIds; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+        public boolean isDriveTech() { return driveTech; }
+        public void setDriveTech(boolean driveTech) { this.driveTech = driveTech; }
+    }
+
+    /**
+     * 普通科间 / 药学 / 其他专科会诊闭环：受邀科室的医师接诊 → 查体出结论 → 回写病历。
+     *
+     * <p>营养会诊由 {@link Nutrition} 链路负责，这里只收口类别 1/3/4 的单据；
+     * 接诊与完成都必须用受邀本科室的医师会话，申请科室账号不能替别科下结论。
+     */
+    public static class Consult {
+        /** 总开关：关掉就不再接诊/完成普通会诊。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：一轮把待应答/已应答各推一档。 */
+        private int tickMinutes = 3;
+        /**
+         * 首轮延后（秒）：进程起来先探一次，别让「改一版、重启一次」永远等不到会诊。
+         *
+         * <p>原来是等两个 tick（6 分钟），可岗位池登录完才一分多钟，重启频率一高就一次都没跑过。
+         */
+        private int firstDelaySeconds = 30;
+        /** 岗位池未就绪时的追问间隔（秒）：四十多个账号登录完才谈得上按科室接诊。 */
+        private int poolPollSeconds = 20;
+        /**
+         * 接到单到举手接诊的人工耗时（分钟，[最小, 最大]）。
+         *
+         * <p>护士站递交、医生看到、处理完手头病人，真实门诊是分钟级；按单据 id 取定值，
+         * 同一张单重启前后算出来的耗时一样。
+         */
+        private int[] acceptDwellMinutes = {2, 8};
+        /** 接诊到落结论的人工耗时（分钟，[最小, 最大]）：查体、翻检查、写会诊意见，不是接诊即出结论。 */
+        private int[] finishDwellMinutes = {5, 15};
+        /**
+         * 会话最长空闲（分钟）：超过就先拿这个账号重登一次再动单。
+         *
+         * <p>会诊单可能躺几个小时才轮到某个科室，池里的 token 早过期；到点用本人账号重新登上去
+         * 直接操作，比拿旧 token 撞 401 再记一轮冷却干净。
+         */
+        private int tokenRefreshMinutes = 20;
+        /** 每轮最多处理多少条会诊单（接诊与完成各计）。 */
+        private int maxPerRound = 10;
+        /** 单步动作失败后的冷却（分钟）：同一单别每轮都撞同一个报错。 */
+        private int cooldownMinutes = 15;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int[] getAcceptDwellMinutes() { return acceptDwellMinutes; }
+        public void setAcceptDwellMinutes(int[] acceptDwellMinutes) { this.acceptDwellMinutes = acceptDwellMinutes; }
+        public int[] getFinishDwellMinutes() { return finishDwellMinutes; }
+        public void setFinishDwellMinutes(int[] finishDwellMinutes) { this.finishDwellMinutes = finishDwellMinutes; }
+        public int getTokenRefreshMinutes() { return tokenRefreshMinutes; }
+        public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
+        public int getMaxPerRound() { return maxPerRound; }
+        public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
      * 手术室仿真：每天铺几台、排在哪些间和时段、谁主刀、多久巡检一次。
      *
      * <p>rooms / slots 用逗号串而不是 YAML 列表：这两项在演示里经常临时改，
@@ -2570,6 +2755,55 @@ public class BizSimProperties {
         /** 留观观察多久（分钟）再决定转住院或离院。 */
         private int observeMinutes = 60;
 
+        /**
+         * 留观超时线（分钟）：留观到这里还没结论，就由「留观超时巡查」接管收尾。
+         *
+         * <p>正常留观在 {@link #observeMinutes} 内就该有转归；这里留两倍余量，只兜底那些
+         * 卡住的单（进程重启被标 INTERRUPTED、转住院一直取不到床、别人造的历史数据）。
+         */
+        private int observeOverdueMinutes = 120;
+
+        /**
+         * 留观硬上限（分钟）：到这条线必须有结论，不许再挂着。
+         *
+         * <p>真实急诊留观一般 24–48 小时，仿真把时长压缩了 60 倍，8 小时对应 20 天不出结论，
+         * 已经是明确的管理问题——巡查到这条线一律办结，不再等医生。
+         */
+        private int observeHardStopMinutes = 480;
+
+        /** 每轮最多收尾几条超时留观（启动首轮全量扫，不受这个限制）。 */
+        private int overdueSweepPerRound = 3;
+
+        /**
+         * 每轮最多兜底接诊几条候诊积压（启动首轮全量扫，不受这个限制）。
+         *
+         * <p>进程重启后被标 INTERRUPTED/ABORTED、或根本没有在途实例的候诊单，
+         * 状态机不会再碰；这里直接回读 HIS 把卡住的候诊单按号主医生认领接诊。
+         */
+        private int waitSweepPerRound = 3;
+
+        /**
+         * 诊治中滞留线（分钟）：接诊到这个时长还没结论，就由「诊治中兜底」接管收尾。
+         *
+         * <p>正常在途实例在 {@link #treatSeconds} 秒内就该出转归；这里留 15 分钟余量，
+         * 只兜底那些进程重启被丢、实例中断、历史遗留的卡住单，不抢在途实例的活。
+         */
+        private int treatStaleMinutes = 15;
+
+        /** 每轮最多收尾几条滞留诊治中（启动首轮全量扫，不受这个限制）。 */
+        private int treatSweepPerRound = 3;
+
+        /** 超时留观收住院的配比，剩下的按离院办；I/II 级不论配比一律先试收住院。 */
+        private double overdueAdmitRatio = 0.35;
+
+        /**
+         * 超时留观按死亡办结的配比（病人在观期间病情恶化）。
+         *
+         * <p>默认 0：HIS 的死亡登记簿挂在住院单上，急诊宣告死亡没有登记入口，
+         * 造出来的死亡只有状态没有登记簿，比不造更糟。等 HIS 补了急诊死亡登记再打开。
+         */
+        private double overdueDeathRatio = 0.0;
+
         /** 候诊期间复评的概率：复评只升不降，用来造「级别改过、有流水」的病例。 */
         private double reevalRatio = 0.25;
 
@@ -2609,6 +2843,22 @@ public class BizSimProperties {
         public void setTreatSeconds(int treatSeconds) { this.treatSeconds = treatSeconds; }
         public int getObserveMinutes() { return observeMinutes; }
         public void setObserveMinutes(int observeMinutes) { this.observeMinutes = observeMinutes; }
+        public int getObserveOverdueMinutes() { return observeOverdueMinutes; }
+        public void setObserveOverdueMinutes(int observeOverdueMinutes) { this.observeOverdueMinutes = observeOverdueMinutes; }
+        public int getObserveHardStopMinutes() { return observeHardStopMinutes; }
+        public void setObserveHardStopMinutes(int observeHardStopMinutes) { this.observeHardStopMinutes = observeHardStopMinutes; }
+        public int getOverdueSweepPerRound() { return overdueSweepPerRound; }
+        public void setOverdueSweepPerRound(int overdueSweepPerRound) { this.overdueSweepPerRound = overdueSweepPerRound; }
+        public int getWaitSweepPerRound() { return waitSweepPerRound; }
+        public void setWaitSweepPerRound(int waitSweepPerRound) { this.waitSweepPerRound = waitSweepPerRound; }
+        public int getTreatStaleMinutes() { return treatStaleMinutes; }
+        public void setTreatStaleMinutes(int treatStaleMinutes) { this.treatStaleMinutes = treatStaleMinutes; }
+        public int getTreatSweepPerRound() { return treatSweepPerRound; }
+        public void setTreatSweepPerRound(int treatSweepPerRound) { this.treatSweepPerRound = treatSweepPerRound; }
+        public double getOverdueAdmitRatio() { return overdueAdmitRatio; }
+        public void setOverdueAdmitRatio(double overdueAdmitRatio) { this.overdueAdmitRatio = overdueAdmitRatio; }
+        public double getOverdueDeathRatio() { return overdueDeathRatio; }
+        public void setOverdueDeathRatio(double overdueDeathRatio) { this.overdueDeathRatio = overdueDeathRatio; }
         public double getReevalRatio() { return reevalRatio; }
         public void setReevalRatio(double reevalRatio) { this.reevalRatio = reevalRatio; }
         public double getObserveRatio() { return observeRatio; }
@@ -2621,5 +2871,43 @@ public class BizSimProperties {
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
         public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
+    }
+
+    /**
+     * 错误处置助手（可选）：HIS 的业务异常分不清类型时，交给模型读文案判「换账号 / 换人 / 放弃」。
+     *
+     * <p>规则表覆盖不了 HIS 的每种说法（同一件冲突有六七种措辞），漏掉的会落到 UNKNOWN。
+     * 默认关闭：没配好端点就不该把每次未知异常都变成一次 8 秒超时。端点走 OpenAI 兼容协议，
+     * 与 HIS 的 his.ai.* 同一套（本地 Ollama / 内网推理服务都能接）。
+     */
+    public static class AiArbiter {
+        /** 总开关；关掉时未知异常只记一次、不重试（老行为）。 */
+        private boolean enabled = false;
+        /** chat 端点全 URL，代码不做路径推断。 */
+        private String baseUrl = "";
+        /** 访问密钥；本地 Ollama 不需要就留空。 */
+        private String apiKey = "";
+        private String model = "qwen2.5:7b-instruct";
+        /** 单次判定超时（毫秒）。判定在写班路径上，不能等太久。 */
+        private int timeoutMs = 6000;
+        /** 连续失败多少次后熔断，熔断期内不再调模型。 */
+        private int failureThreshold = 3;
+        /** 熔断时长（秒）。 */
+        private int circuitSeconds = 300;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getBaseUrl() { return baseUrl; }
+        public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
+        public String getApiKey() { return apiKey; }
+        public void setApiKey(String apiKey) { this.apiKey = apiKey; }
+        public String getModel() { return model; }
+        public void setModel(String model) { this.model = model; }
+        public int getTimeoutMs() { return timeoutMs; }
+        public void setTimeoutMs(int timeoutMs) { this.timeoutMs = timeoutMs; }
+        public int getFailureThreshold() { return failureThreshold; }
+        public void setFailureThreshold(int failureThreshold) { this.failureThreshold = failureThreshold; }
+        public int getCircuitSeconds() { return circuitSeconds; }
+        public void setCircuitSeconds(int circuitSeconds) { this.circuitSeconds = circuitSeconds; }
     }
 }

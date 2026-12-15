@@ -597,7 +597,11 @@ public class PayFlowTrafficService {
             return 0;
         }
 
-        // 付款：买家在收银台点「确认付款」的那一跳，开放平台按商户订单号对齐，不校验商户签名
+        // 付款：买家在收银台点「确认付款」的那一跳，开放平台按商户订单号对齐，不校验商户签名。
+        // 真人这一步要一两秒（扫码 → 选卡/钱包 → 确认），仿真器替他把时间等出来；
+        // 平台那条链路的「受理/风控/锁汇」与「授权/入账/申报」才会天然隔开，
+        // 而不是建单到入账一百多毫秒全跑完——那个节奏假在仿真器，不在平台。
+        waitBuyerPay();
         CallResult paid = http.postForm("/openapi/chaipay/trade/fastpay?out_trade_no=" + intentNo
                 + "&buyer_id=" + buyerId(), "");
         if (!paid.transportOk()) {
@@ -631,6 +635,27 @@ public class PayFlowTrafficService {
     /** 买家号按境外钱包/卡组织的习惯出，同一买家不重复用同一串，图和明细都能看出是散客 */
     private static String buyerId() {
         return "2088" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
+    }
+
+    /**
+     * 买家付款前的停留时间。
+     *
+     * <p>建单之后、付款之前停一下：这一步是「人在收银台上操作」，不是平台处理。
+     * 停多长可配（cs-sim.pay-flow.buyer-pay-min-ms / max-ms），因为一批几笔是串着付的，
+     * 留得太长会顶到下一批的 tick，收单量会掉。
+     */
+    private void waitBuyerPay() {
+        int min = Math.max(0, props.getPayFlow().getBuyerPayMinMs());
+        int max = Math.max(min, props.getPayFlow().getBuyerPayMaxMs());
+        int ms = min == max ? min : ThreadLocalRandom.current().nextInt(min, max + 1);
+        if (ms <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @PreDestroy

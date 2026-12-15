@@ -1,0 +1,154 @@
+{
+ "at": "2026-12-15 15:35:50",
+ "before": 24,
+ "ok": 16,
+ "fail": 0,
+ "overdue_h": 2.0,
+ "hard_h": 8.0,
+ "results": [
+  {
+   "emergencyNo": "JZ2026121500026",
+   "patient": "贺宁",
+   "level": 3,
+   "hours": 5.9,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 5.9h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500027",
+   "patient": "刘云珠",
+   "level": 3,
+   "hours": 5.9,
+   "action": "admit",
+   "ok": true,
+   "message": "留观 5.9h（超 2.0h），收住院 → 转住院（妇科一病区 08）"
+  },
+  {
+   "emergencyNo": "JZ2026121500034",
+   "patient": "益连忠",
+   "level": 2,
+   "hours": 5.6,
+   "action": "admit",
+   "ok": true,
+   "message": "留观 5.6h（超 2.0h），危重收住院 → 转住院（妇科一病区 09）"
+  },
+  {
+   "emergencyNo": "JZ2026121500043",
+   "patient": "陈澈豪",
+   "level": 2,
+   "hours": 5.5,
+   "action": "admit",
+   "ok": true,
+   "message": "留观 5.5h（超 2.0h），危重收住院 → 转住院（神经内科二病区 07）"
+  },
+  {
+   "emergencyNo": "JZ2026121500044",
+   "patient": "黄立宽",
+   "level": 3,
+   "hours": 5.4,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 5.4h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500047",
+   "patient": "花鸿松",
+   "level": 4,
+   "hours": 5.3,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 5.3h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500048",
+   "patient": "张景跃",
+   "level": 4,
+   "hours": 5.1,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 5.1h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500049",
+   "patient": "王凤菊",
+   "level": 3,
+   "hours": 5.1,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 5.1h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500055",
+   "patient": "翁香婉",
+   "level": 4,
+   "hours": 4.3,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 4.3h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500057",
+   "patient": "谷云秀",
+   "level": 2,
+   "hours": 4.2,
+   "action": "admit",
+   "ok": true,
+   "message": "留观 4.2h（超 2.0h），危重收住院 → 转住院（普通外科二病区 10）"
+  },
+  {
+   "emergencyNo": "JZ2026121500061",
+   "patient": "姜来裕",
+   "level": 3,
+   "hours": 4.1,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 4.1h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500064",
+   "patient": "孙晴馨",
+   "level": 4,
+   "hours": 4.1,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 4.1h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500073",
+   "patient": "欧小满",
+   "level": 3,
+   "hours": 3.7,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 3.7h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500083",
+   "patient": "徐霞",
+   "level": 3,
+   "hours": 3.4,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 3.3h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500082",
+   "patient": "叶永鑫",
+   "level": 3,
+   "hours": 3.4,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 3.3h（超 2.0h），稳定予离院 → 离院"
+  },
+  {
+   "emergencyNo": "JZ2026121500084",
+   "patient": "崔兰玉",
+   "level": 3,
+   "hours": 3.3,
+   "action": "discharge",
+   "ok": true,
+   "message": "留观 3.3h（超 2.0h），稳定予离院 → 离院"
+  }
+ ]
+}

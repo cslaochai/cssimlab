@@ -49,6 +49,8 @@ public final class RolePool {
             Map.entry("itadmin", "10043"),
             Map.entry("hr", "10045"),
             Map.entry("lab", "10022"),
+            // 第二位检验技师：HIS 不允许报告医师自己审核自己的检验报告，录入与审核必须两个人
+            Map.entry("lab2", "10022"),
             Map.entry("bloodbank", "10022"),
             Map.entry("medtech", "10017"),
             Map.entry("nurse", "10014"),
@@ -57,6 +59,10 @@ public final class RolePool {
             Map.entry("headnurse", "10021"),
             Map.entry("asset", "10049"),
             Map.entry("inspection", "10023"),
+            // 第二位检查技师：非放射项目的检查报告也要两个人（录入 ≠ 审核）
+            Map.entry("inspection2", "10023"),
+            // 心电/超声工作站的签到采集只授给医技人员
+            Map.entry("ecginsp", "10017"),
             Map.entry("scheduler", "10038"),
             // 麻醉医师：ipd:surgery:add/edit/delete 与 ipd:anesthesia:* 都在这个岗位，手术室链路靠它
             Map.entry("anesthesia", "10041"),
@@ -74,10 +80,14 @@ public final class RolePool {
             Map.entry("insurance", "10027"),
             // 营养师：膳食方案接收/退回、订餐生成与配餐签收、营养会诊应答、营养指标生成都只授给 10031，
             // 而且是全院数据范围——营养科管全院各病区的饭，不能像护士那样限本科室。
-            Map.entry("nutritionist", "10031"));
+            Map.entry("nutritionist", "10031"),
+            // 体检中心：登记/改单/录一般检查结果是「体检中心前台」(10053) 的权限，
+            // 总检提交与终检签发是医生岗 10013（必须同科室、且总检与终检不能同一个人）。
+            Map.entry("checkup", "10053"),
+            Map.entry("checkupdoc", "10013"),
+            Map.entry("checkupaudit", "10013"));
 
     private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
-    private final Map<String, Integer> cursor = new LinkedHashMap<>();
     /** 科室 → 本科室门诊分诊护士会话；分诊护士是本科室数据范围，跨科分诊会被 HIS 拒。 */
     private final Map<Long, RoleSession> triageByDept = new LinkedHashMap<>();
     /** 科室 → 本科室排班员会话；排班员是 data_scope=3，只能给本科室开班。 */
@@ -91,6 +101,12 @@ public final class RolePool {
     private JsonHttp http;
     private AuthClient auth;
     private PostDirectory directory;
+    /** token → 账号名：会话过期要重登时，得知道当时是拿哪个账号登的。 */
+    private final Map<String, String> userByToken = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 账号 → 密码：各账号不一定同一个密码，重登要用原来的那个。 */
+    private final Map<String, String> pwdOf = new java.util.concurrent.ConcurrentHashMap<>();
+    /** token → 登录时刻：会话放了几个小时会被 HIS 判过期，动作前先看一眼新旧。 */
+    private final Map<String, Long> loginAtByToken = new java.util.concurrent.ConcurrentHashMap<>();
 
     public static RolePool build(BizSimProperties props, JsonHttp http, AuthClient auth,
                                  List<BizSimProperties.Journey.Dept> rosterDepts) {
@@ -114,7 +130,7 @@ public final class RolePool {
             String pwd = acc.getPassword() == null || acc.getPassword().isBlank()
                     ? props.getPassword() : acc.getPassword();
             try {
-                RoleSession s = loginWithFallback(http, auth, dir, acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
+                RoleSession s = pool.loginWithFallback(acc.getUsername(), pwd, role, roleCode, acc.getDeptId());
                 pool.byRole.computeIfAbsent(role, k -> new ArrayList<>()).add(s);
                 logged.add(role + "@" + acc.getUsername());
                 if ("10020".equals(roleCode)) {
@@ -144,8 +160,7 @@ public final class RolePool {
             if (dept.getTriageUsername() != null && !dept.getTriageUsername().isBlank()
                     && logged.add("triage@" + dept.getTriageUsername())) {
                 try {
-                    RoleSession s = loginWithFallback(http, auth, dir, dept.getTriageUsername(), pwd,
-                            "triage", "10020", dept.getId());
+                    RoleSession s = loginWithFallback(dept.getTriageUsername(), pwd, "triage", "10020", dept.getId());
                     byRole.computeIfAbsent("triage", k -> new ArrayList<>()).add(s);
                     triageByDept.putIfAbsent(dept.getId(), s);
                     log.info("分诊护士已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
@@ -158,7 +173,7 @@ public final class RolePool {
             String schedKey = "scheduler@" + dept.getId() + "@" + schedUser;
             if (schedUser != null && !schedUser.isBlank() && logged.add(schedKey)) {
                 try {
-                    RoleSession s = loginWithFallback(http, auth, dir, schedUser, pwd, "scheduler", "10038", dept.getId());
+                    RoleSession s = loginWithFallback(schedUser, pwd, "scheduler", "10038", dept.getId());
                     byRole.computeIfAbsent("scheduler", k -> new ArrayList<>()).add(s);
                     schedulerByDept.putIfAbsent(dept.getId(), s);
                     log.info("科室排班员已就绪：{}（{}@{})", s.realName(), dept.getName(), dept.getId());
@@ -172,7 +187,7 @@ public final class RolePool {
                     continue;
                 }
                 try {
-                    RoleSession s = loginWithFallback(http, auth, dir, user, pwd, "doctor", "10013", dept.getId());
+                    RoleSession s = loginWithFallback(user, pwd, "doctor", "10013", dept.getId());
                     byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
                     log.info("出诊医生已就绪：{}（{}）", s.realName(), dept.getName());
                 } catch (Exception e) {
@@ -188,32 +203,48 @@ public final class RolePool {
      * <p>配置里没写账号的岗位也走这里：按角色码 + 科室从 HIS 取第一个在职的人。
      * 补不上就抛原来的异常，由调用方记一条 warn —— 一个岗位空着，比拿错人顶出 403 干净。
      */
-    private static RoleSession loginWithFallback(JsonHttp http, AuthClient auth, PostDirectory dir,
-                                                 String username, String password, String role,
-                                                 String roleCode, Long deptId) {
+    private RoleSession loginWithFallback(String username, String password, String role,
+                                          String roleCode, Long deptId) {
         if (username == null || username.isBlank()) {
-            if (dir == null) {
+            if (directory == null) {
                 throw new IllegalStateException("未配账号，且已关闭自动补位");
             }
-            String filled = dir.findUsername(roleCode, deptId, null);
+            String filled = directory.findUsername(roleCode, deptId, null);
             if (filled == null) {
                 throw new IllegalStateException("未配账号，HIS 里也没有在岗的 " + roleCode);
             }
             log.info("岗位 {} 未配账号，按角色码 {} 从 HIS 取到 {}（科室 {}）", role, roleCode, filled, deptId);
-            return loginAs(http, auth, filled, password, role, roleCode, deptId);
+            return remember(loginAs(filled, password, role, roleCode, deptId), filled, password);
         }
         try {
-            return loginAs(http, auth, username, password, role, roleCode, deptId);
+            return remember(loginAs(username, password, role, roleCode, deptId), username, password);
         } catch (RuntimeException first) {
-            String filled = dir == null ? null : dir.findUsername(roleCode, deptId, username);
+            String filled = directory == null ? null : directory.findUsername(roleCode, deptId, username);
             if (filled == null) {
                 throw first;
             }
-            RoleSession s = loginAs(http, auth, filled, password, role, roleCode, deptId);
+            RoleSession s = remember(loginAs(filled, password, role, roleCode, deptId), filled, password);
             log.warn("岗位 {}（{}）登录/切岗失败（{}），改用 HIS 当前在岗的 {}",
                     role, username, first.getMessage(), filled);
             return s;
         }
+    }
+
+    /**
+     * 记下这枚 token 是哪个账号、什么密码、什么时候登的。
+     *
+     * <p>会诊这类「单据等几个小时才轮到某个科室」的链路，占位 token 早就过期了；
+     * 到点动作前要能拿原账号重新登一次，所以账号/密码/登录时刻都跟着 token 存一份。
+     */
+    private RoleSession remember(RoleSession s, String username, String password) {
+        if (s != null && username != null && !username.isBlank()) {
+            userByToken.put(s.token(), username);
+            if (password != null) {
+                pwdOf.put(username, password);
+            }
+            loginAtByToken.put(s.token(), System.currentTimeMillis());
+        }
+        return s;
     }
 
     private static BizSimProperties.Account defaultAdmin(BizSimProperties props) {
@@ -224,8 +255,8 @@ public final class RolePool {
         return a;
     }
 
-    private static RoleSession loginAs(JsonHttp http, AuthClient auth, String username, String password,
-                                       String role, String roleCode, Long deptId) {
+    private RoleSession loginAs(String username, String password,
+                                String role, String roleCode, Long deptId) {
         var base = auth.login(username, password);
         // /auth/info 只返回 userId，没有员工工号；发药/检查这些入参要的员工号由后端按 token 认，
         // 这里不再强求工号，姓名留着填 sampleBy/receiveBy 这类文本字段。
@@ -283,14 +314,22 @@ public final class RolePool {
         return byRole.getOrDefault(role, List.of());
     }
 
-    /** 取一个该岗位的会话（多账号时轮转）；没有该岗位返回 null，由调用方记一次「缺岗位」。 */
+    /**
+     * 取一个该岗位的会话（多账号时随机挑）；没有该岗位返回 null，由调用方记一次「缺岗位」。
+     *
+     * <p>早先按 cursor 递增轮转，问题是 cursor 随进程重建归零，每次重启后第一单永远落在
+     * 列表第二个账号上（急诊三个医生就会一直挂同一个人名下，看起来像"全科室只有一个医生在干活"）。
+     * 真实科室里谁在岗谁接，本来就是随机的，这里改成随机取，重启也不会带偏分布。
+     */
     public synchronized RoleSession one(String role) {
         List<RoleSession> list = byRole.get(role);
         if (list == null || list.isEmpty()) {
             return null;
         }
-        int i = cursor.merge(role, 1, Integer::sum);
-        return list.get(Math.floorMod(i, list.size()));
+        if (list.size() == 1) {
+            return list.get(0);
+        }
+        return list.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size()));
     }
 
     public boolean has(String role) {
@@ -333,6 +372,26 @@ public final class RolePool {
         for (RoleSession s : doctors()) {
             if (s.employeeId() == employeeId) {
                 return s;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按员工工号找急诊医生（10019）会话。
+     *
+     * <p>急诊不按科室排班矩阵登录，走账号清单里的 erdoctor；多医生轮转后，同一个患者的
+     * 接诊/转归必须回到登记时派给他的那位医生——HIS 认号主，别人点接诊会被判「已由他人接诊」。
+     */
+    public RoleSession erDoctorByEmployeeId(long employeeId) {
+        if (employeeId <= 0) {
+            return null;
+        }
+        for (List<RoleSession> list : byRole.values()) {
+            for (RoleSession s : list) {
+                if ("10019".equals(s.roleCode()) && s.employeeId() == employeeId) {
+                    return s;
+                }
             }
         }
         return null;
@@ -400,11 +459,11 @@ public final class RolePool {
             try {
                 RoleSession s = null;
                 if (user != null && !user.isBlank()) {
-                    s = loginAs(http, auth, user, props.getPassword(), "headnurse", "10021", deptId);
+                    s = remember(loginAs(user, props.getPassword(), "headnurse", "10021", deptId), user, props.getPassword());
                 } else if (directory != null) {
                     String filled = directory.findUsername("10014", deptId, null);
                     if (filled != null && !filled.isBlank()) {
-                        s = loginAs(http, auth, filled, props.getPassword(), "nurse", "10014", deptId);
+                        s = remember(loginAs(filled, props.getPassword(), "nurse", "10014", deptId), filled, props.getPassword());
                     }
                 }
                 if (s == null) {
@@ -457,7 +516,7 @@ public final class RolePool {
                 return null;
             }
             try {
-                RoleSession s = loginAs(http, auth, user, props.getPassword(), "headnurse", "10021", deptId);
+                RoleSession s = remember(loginAs(user, props.getPassword(), "headnurse", "10021", deptId), user, props.getPassword());
                 byRole.computeIfAbsent("headnurse", k -> new ArrayList<>()).add(s);
                 log.info("护士长岗位已就绪：{}（科室 {}）", s.realName(), deptId);
                 return s;
@@ -476,6 +535,107 @@ public final class RolePool {
     /** 所有医生会话（10013）：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */
     public List<RoleSession> allDoctors() {
         return doctors();
+    }
+
+    /**
+     * 按科室补登一位医师（10013），池里已有就直接给。
+     *
+     * <p>会诊可以发到任何科室，而出诊矩阵只覆盖门诊排班的那几个科室：扫描到某个科室有待办、
+     * 池里却没有该科室医师时走这里——先按矩阵里该科室的排班医生登，矩阵没有就问 HIS 员工目录
+     * 要一个在职医师。补不上返回 null，由调用方记「缺岗位」，不拿别科医生或管理员顶。
+     */
+    public synchronized RoleSession loginDoctorForDept(long deptId) {
+        if (deptId <= 0) {
+            return null;
+        }
+        RoleSession cached = doctorByDept(deptId);
+        if (cached != null) {
+            return cached;
+        }
+        String user = null;
+        if (props != null) {
+            for (BizSimProperties.Journey.Dept dept : props.getJourney().getDepts()) {
+                if (dept.getId() != deptId) {
+                    continue;
+                }
+                for (BizSimProperties.Journey.Clinic clinic : dept.getClinics()) {
+                    if (clinic.getUsername() != null && !clinic.getUsername().isBlank()) {
+                        user = clinic.getUsername();
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        try {
+            RoleSession s = loginWithFallback(user, props == null ? null : props.getPassword(),
+                    "doctor", "10013", deptId);
+            byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
+            log.info("受邀科室补登医师会话：{}（科室 {}）", s.realName(), deptId);
+            return s;
+        } catch (Exception e) {
+            log.warn("科室 {} 没有可用的医师账号，该科室的会诊本轮跳过：{}", deptId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 要拿这个会话干活了：过期就用本人账号重登一次，没过期原样返回。
+     *
+     * <p>会诊单可能躺几个小时才轮到某个科室，占位 token 早过了有效期；这里按「到点就用这个账号
+     * 登上去直接操作」处理——先重登，再拿新 token 去接诊/出结论，而不是撞一个 401 记冷却。
+     *
+     * @param refreshMinutes 允许的最大空闲分钟数；≤0 表示强制重登（401 重试用）
+     * @return 可用的会话；重登失败时退回旧会话，让调用方按正常失败路径记账
+     */
+    public synchronized RoleSession reloginOrSelf(RoleSession s, int refreshMinutes) {
+        if (s == null) {
+            return null;
+        }
+        if (refreshMinutes > 0) {
+            Long at = loginAtByToken.get(s.token());
+            if (at != null && System.currentTimeMillis() - at < refreshMinutes * 60_000L) {
+                return s;
+            }
+        }
+        try {
+            return relogin(s);
+        } catch (Exception e) {
+            log.warn("岗位 {}({}) 会话重登失败，仍用旧 token：{}", s.role(), s.deptId(), e.getMessage());
+            return s;
+        }
+    }
+
+    /**
+     * 用原账号重登一次，把池里的旧会话原地换掉。
+     *
+     * <p>不是新开一个会话挂进池子：按科室索引的那几张表（分诊、排班、病区护理）都拿着旧引用，
+     * 只有原地替换，后续按科室取到的才是新 token。
+     */
+    public synchronized RoleSession relogin(RoleSession old) {
+        if (old == null) {
+            throw new IllegalStateException("没有可重登的会话");
+        }
+        String user = userByToken.get(old.token());
+        if (user == null || user.isBlank()) {
+            throw new IllegalStateException("会话没记账号名，无法重登");
+        }
+        String pwd = pwdOf.getOrDefault(user, props == null ? null : props.getPassword());
+        RoleSession fresh = loginWithFallback(user, pwd, old.role(), old.roleCode(), old.deptId());
+        for (List<RoleSession> list : byRole.values()) {
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i) == old) {
+                    list.set(i, fresh);
+                }
+            }
+        }
+        triageByDept.replaceAll((k, v) -> v == old ? fresh : v);
+        schedulerByDept.replaceAll((k, v) -> v == old ? fresh : v);
+        wardNurseByDept.replaceAll((k, v) -> v == old ? fresh : v);
+        userByToken.remove(old.token());
+        loginAtByToken.remove(old.token());
+        log.info("岗位会话已重登：{}（{}@{}, {}）", fresh.realName(), fresh.role(), fresh.deptId(), fresh.roleCode());
+        return fresh;
     }
 
     /** 所有医生会话：按角色码取，不看别名——矩阵里一个科室一位医生，别名是批量冒出来的。 */

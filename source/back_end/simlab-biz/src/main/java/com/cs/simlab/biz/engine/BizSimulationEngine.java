@@ -149,7 +149,7 @@ public class BizSimulationEngine {
      */
     private void enrichNursingPools(Session base) {
         try {
-            CallResult wards = http.get("/nursing/schedule/wardSelectList", base.token());
+            CallResult wards = http.get("/system/ward/selectList", base.token());
             if (wards.bizCode() != 200 || wards.data() == null || !wards.data().isArray()) {
                 log.warn("护理病区目录未取到，护理排班剧本跳过：code={} {}", wards.bizCode(), wards.message());
                 return;

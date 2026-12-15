@@ -318,7 +318,7 @@ public final class EmergencyActor {
 
     /** 医生接诊：状态 2，同时写诊断时间、认领医生、记诊查费（先救治后付费）。 */
     public StageResult accept(Visit v) {
-        RoleSession doctor = pool.one("erdoctor");
+        RoleSession doctor = doctorOf(v);
         if (doctor == null) {
             return StageResult.fail(STAGE_WAITING, "缺急诊医生岗位账号（接诊要用 opd:emergencyDoctor:edit）", null);
         }
@@ -340,7 +340,7 @@ public final class EmergencyActor {
 
     /** 留观：必须分配病区与空闲床，占床后同一张床不会再被住院分床发出去。 */
     public StageResult observe(Visit v) {
-        RoleSession doctor = pool.one("erdoctor");
+        RoleSession doctor = doctorOf(v);
         if (doctor == null) {
             return StageResult.fail(STAGE_ACCEPTED, "缺急诊医生岗位账号", null);
         }
@@ -373,7 +373,7 @@ public final class EmergencyActor {
 
     /** 转住院：真实入院登记（入院途径=急诊），HIS 回住院单 ID，后续归住院状态机。 */
     public StageResult admit(Visit v) {
-        RoleSession doctor = pool.one("erdoctor");
+        RoleSession doctor = doctorOf(v);
         if (doctor == null) {
             return StageResult.fail(STAGE_OBSERVED, "缺急诊医生岗位账号", null);
         }
@@ -411,7 +411,7 @@ public final class EmergencyActor {
     }
 
     private StageResult finish(Visit v, int status, String stage, String label) {
-        RoleSession doctor = pool.one("erdoctor");
+        RoleSession doctor = doctorOf(v);
         if (doctor == null) {
             return StageResult.fail(v.stage, "缺急诊医生岗位账号", null);
         }
@@ -427,6 +427,170 @@ public final class EmergencyActor {
         v.lastActionAt = LocalDateTime.now().format(TS);
         log.info("[急诊仿真] {} {} {}", label, v.emergencyNo, v.patientName);
         return StageResult.pass(stage, label + "完成", r);
+    }
+
+    // ── 留观巡查：按 HIS 现状收尾（不依赖本进程的编排上下文） ──────
+
+    /**
+     * 回读当前在观（状态 3）的全部急诊单。
+     *
+     * <p>留观超时巡查以 HIS 为唯一事实源：进程重启过的单、上一次进程留下的单、
+     * 别人手工造的单，在仿真侧可能根本没有在途实例，但在 HIS 里都还挂着床。
+     * 靠实例表找不出来，只能直接问 HIS「现在还有谁在留观」。
+     */
+    public List<JsonNode> listObservations(String token) {
+        List<JsonNode> rows = new java.util.ArrayList<>();
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("emergencyStatus", 3);
+        q.put("pageNum", 1);
+        q.put("pageSize", 200);
+        CallResult r = http.post("/emergency/list", token, q.toString());
+        if (r.bizCode() != 200) {
+            log.warn("[急诊仿真] 回读留观列表失败：{}", r.message());
+            return rows;
+        }
+        JsonNode recs = r.data().path("records");
+        if (recs.isArray()) {
+            recs.forEach(rows::add);
+        }
+        return rows;
+    }
+
+    /**
+     * 回读当前候诊中（状态 1）的全部急诊单。
+     *
+     * <p>候诊兜底巡查以 HIS 为唯一事实源：进程重启被标 INTERRUPTED/ABORTED 的单、
+     * 上一次进程留下的单、没有对应在途实例的单，在仿真侧可能根本没有实例，
+     * 但在 HIS 里还挂在候诊。靠实例表找不出来，只能直接问 HIS「现在还有谁在候诊」。
+     */
+    public List<JsonNode> listWaiting(String token) {
+        List<JsonNode> rows = new java.util.ArrayList<>();
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("emergencyStatus", 1);
+        q.put("pageNum", 1);
+        q.put("pageSize", 200);
+        CallResult r = http.post("/emergency/list", token, q.toString());
+        if (r.bizCode() != 200) {
+            log.warn("[急诊仿真] 回读候诊列表失败：{}", r.message());
+            return rows;
+        }
+        JsonNode recs = r.data().path("records");
+        if (recs.isArray()) {
+            recs.forEach(rows::add);
+        }
+        return rows;
+    }
+
+    /**
+     * 按急诊记录 ID 直接接诊（状态 2）：候诊兜底巡查用。
+     *
+     * <p>会话必须是该单登记时派给的号主医生本人——HIS 认号主，别人点接诊会被判
+     * 「已由他人接诊」。调用前由上层按记录 doctorId 在急诊医生会话池里找回本人。
+     */
+    public StageResult acceptById(RoleSession doctor, long emergencyId, String emergencyNo) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", emergencyId);
+        body.put("status", 2);
+        CallResult r = http.post("/emergency/updateStatus", doctor.token(), body.toString());
+        if (r.bizCode() != 200) {
+            return StageResult.fail(STAGE_WAITING, "候诊兜底接诊被拒：" + r.message(), r);
+        }
+        log.info("[急诊仿真] 候诊兜底接诊 {}（{}）", emergencyNo, doctor.realName());
+        return StageResult.pass(STAGE_ACCEPTED, "候诊兜底接诊：" + doctor.realName(), r);
+    }
+
+    /**
+     * 回读当前诊治中（状态 2）的全部急诊单。
+     *
+     * <p>诊治中兜底同样以 HIS 为事实源：进程重启被丢、实例中断、历史遗留、没有在途实例的单，
+     * 仿真侧找不到编排上下文，但在 HIS 里还挂着诊治中。靠实例表捞不出来，只能直接问 HIS。
+     */
+    public List<JsonNode> listTreating(String token) {
+        List<JsonNode> rows = new java.util.ArrayList<>();
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("emergencyStatus", 2);
+        q.put("pageNum", 1);
+        q.put("pageSize", 200);
+        CallResult r = http.post("/emergency/list", token, q.toString());
+        if (r.bizCode() != 200) {
+            log.warn("[急诊仿真] 回读诊治中列表失败：{}", r.message());
+            return rows;
+        }
+        JsonNode recs = r.data().path("records");
+        if (recs.isArray()) {
+            recs.forEach(rows::add);
+        }
+        return rows;
+    }
+
+    /**
+     * 按急诊记录 ID 直接转留观（状态 3）：诊治中兜底用，床位是硬约束，取不到床返回失败由上层改离院。
+     */
+    public StageResult observeById(RoleSession doctor, long emergencyId, String emergencyNo) {
+        JsonNode bed = freeBed(doctor.token(), true);
+        if (bed == null) {
+            return StageResult.fail(STAGE_ACCEPTED, "急诊病区没有空闲留观床（床位是硬约束）", null);
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", emergencyId);
+        body.put("status", 3);
+        body.put("observationWardId", bed.path("wardId").asLong(0));
+        body.put("observationBedId", bed.path("bedId").asLong(0));
+        CallResult r = http.post("/emergency/updateStatus", doctor.token(), body.toString());
+        if (r.bizCode() != 200) {
+            return StageResult.fail(STAGE_ACCEPTED, "诊治中兜底转留观被拒：" + r.message(), r);
+        }
+        log.info("[急诊仿真] 诊治中兜底转留观 {} → {} {}", emergencyNo,
+                bed.path("wardName").asText(""), bed.path("bedNo").asText(""));
+        return StageResult.pass(STAGE_OBSERVED,
+                "转留观：" + bed.path("wardName").asText("") + " " + bed.path("bedNo").asText(""), r);
+    }
+
+    /** 按急诊记录 ID 直接办结（5-离院 / 6-死亡）：超时留观兜底用。 */
+    public StageResult closeById(RoleSession doctor, long emergencyId, String emergencyNo, int status) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", emergencyId);
+        body.put("status", status);
+        CallResult r = http.post("/emergency/updateStatus", doctor.token(), body.toString());
+        String label = status == 6 ? "死亡" : "离院";
+        if (r.bizCode() != 200) {
+            return StageResult.fail(STAGE_OBSERVED, "留观兜底" + label + "被拒：" + r.message(), r);
+        }
+        log.info("[急诊仿真] 留观超时{} {}（原单 {}）", label, emergencyNo, emergencyNo);
+        return StageResult.pass(status == 6 ? STAGE_DEAD : STAGE_DISCHARGED,
+                "留观超时兜底：" + label, r);
+    }
+
+    /** 按急诊记录 ID 直接转住院：超时留观兜底用，床位是硬约束，取不到就返回失败由上层改离院。 */
+    public StageResult admitById(RoleSession doctor, long emergencyId, String emergencyNo, String diagnosis) {
+        JsonNode bed = freeBed(doctor.token(), false);
+        if (bed == null) {
+            return StageResult.fail(STAGE_OBSERVED, "没有空闲住院床位", null);
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", emergencyId);
+        body.put("wardId", bed.path("wardId").asLong(0));
+        body.put("bedId", bed.path("bedId").asLong(0));
+        body.put("diagnosis", diagnosis == null || diagnosis.isBlank() ? "急诊留观后收住院" : diagnosis);
+        CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
+        if (r.bizCode() != 200) {
+            return StageResult.fail(STAGE_OBSERVED, "留观超时转住院被拒：" + r.message(), r);
+        }
+        log.info("[急诊仿真] 留观超时转住院 {} → {} {}", emergencyNo,
+                bed.path("wardName").asText(""), bed.path("bedNo").asText(""));
+        return StageResult.pass(STAGE_ADMITTED,
+                "留观超时收住院：" + bed.path("wardName").asText("") + " " + bed.path("bedNo").asText(""), r);
+    }
+
+    /**
+     * 这条急诊该由谁来操作：优先用登记时派给的那位医生本人。
+     *
+     * <p>接诊接口认「号主医生」，派单派给了 A，B 去接会被判「已由他人接诊」。
+     * 多医生轮转之后，每个患者必须回到自己的医生会话；找不到本人才退回任意急诊医生。
+     */
+    private RoleSession doctorOf(Visit v) {
+        RoleSession mine = pool.erDoctorByEmployeeId(v.doctorId);
+        return mine != null ? mine : pool.one("erdoctor");
     }
 
     // ── 选床 ───────────────────────────────────────────────────

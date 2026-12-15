@@ -43,6 +43,8 @@ public class SimController {
     private final PayFlowTrafficService payFlow;
     private final MerchantOnboardService merchantOnboard;
     private final NutritionService nutrition;
+    private final ConsultService consult;
+    private final CheckupService checkup;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -54,6 +56,8 @@ public class SimController {
                          BagNurseService bagNurse,
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          MerchantOnboardService merchantOnboard, NutritionService nutrition,
+                         ConsultService consult,
+                         CheckupService checkup,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -69,6 +73,8 @@ public class SimController {
         this.payFlow = payFlow;
         this.merchantOnboard = merchantOnboard;
         this.nutrition = nutrition;
+        this.consult = consult;
+        this.checkup = checkup;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -146,6 +152,37 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.nurseRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 护理花名册补齐：扫描多病区科室，按「病区数 × 2」补足在职护士（档案 + 护士岗位 + 登录账号）。
+     *
+     * <p>异步：逐科统计缺额并造人，起完立刻返回，进度走 /nurse-roster/top-up/status。
+     */
+    @PostMapping("/nurse-roster/top-up/run")
+    public Map<String, Object> nurseRosterTopUpRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(journey.nurseRosterTopUp().runAsync());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 花名册补齐进度与上一轮每科结果。 */
+    @GetMapping("/nurse-roster/top-up/status")
+    public Map<String, Object> nurseRosterTopUpStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.nurseRosterTopUp().status());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());
@@ -511,6 +548,81 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", nutrition.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 普通科间/药学会诊闭环：只读看板（接诊/完成计数、最近动作、各受邀科室岗位）。 */
+    @GetMapping("/consult/status")
+    public Map<String, Object> consultStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", consult.status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 普通会诊闭环：手动推一轮（接诊待应答 + 已应答出结论），仅 IDE/直连联调用。 */
+    @PostMapping("/consult/sweep")
+    public Map<String, Object> consultSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", consult.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 体检中心闭环：只读看板（今日登记/推进计数、最近动作、体检岗位）。 */
+    @GetMapping("/checkup/status")
+    public Map<String, Object> checkupStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", checkup.status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 体检中心闭环：手动推一轮（补登记 + 在办单各推一档），仅 IDE/直连联调用。 */
+    @PostMapping("/checkup/sweep")
+    public Map<String, Object> checkupSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", checkup.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 给放射科补一个「医技人员(10017)」岗位并签发证书。
+     *
+     * <p>心电、彩超、骨密度的签到与采集只授给医技人员，而放射科只有检查技师(10023)，
+     * 这几张体检单没人接，体检报告就签不出去。只在需要时手工跑一次，跑完再起效于岗位池。
+     */
+    @PostMapping("/checkup/bootstrap")
+    public Map<String, Object> checkupBootstrap() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", checkup.bootstrapMedtech());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

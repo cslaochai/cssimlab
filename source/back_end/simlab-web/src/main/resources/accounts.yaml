@@ -36,12 +36,22 @@ cs-sim:
       username: tanxiangli     # 医务调配员（员工管理新增/离职；发离职备案前先切到 10045 岗位）
     - role: lab
       username: yaoyue         # 医学检验科 检验技师
+    - role: lab2
+      username: xueleirong     # 医学检验科 检验技师（第二位：检验报告录入与审核必须两个人，须持签名证书）
     - role: bloodbank
       username: hexiuyuan      # 输血科 检验技师（配血/发血/血袋台账）
     - role: medtech
       username: mayujuan       # 病理科 医技人员（血库入库/发血权限目前只授了 10017）
     - role: inspection
       username: guyajuan       # 超声医学科 检查技师
+    - role: inspection
+      username: wanghuijun     # 放射科 检查技师（体检 DR/CT 派到放射科，得由放射技师接单）
+    - role: inspection2
+      username: qiqihang       # 放射科 检查技师（第二位：检查报告录入与审核必须两个人）
+    # 心电/超声工作站只有「医技人员(10017)」能签到采集，放射科原本没有这个岗位：
+    # 体检派下来的心电、彩超、骨密度就没人接。这个岗位由 /api/sim/checkup/bootstrap 建档发证。
+    - role: ecginsp
+      username: fanghuizhen    # 放射科 医技人员（心电工作站签到与波形采集）
     - role: radiodoc
       username: cenlinyue      # 放射科 诊断医师（书写检查报告）
     - role: radioaudit
@@ -76,11 +86,26 @@ cs-sim:
       username: tangshi        # 急诊内科 分诊护士 汤诗（opd:emergency:add/edit/reeval）
     - role: erdoctor
       username: zhouhaiyong    # 急诊内科 医生 周海永（opd:emergencyDoctor:edit，接诊/转归）
+    # 急诊内科还有两位 10019：接诊按「号主医生」认人，派单派给谁就必须谁去接，
+    # 所以这里配成同一个岗位的多条会话、逐条轮转，不能只留一个账号——否则留观区一眼望去
+    # 责任医师全是同一个人，看着就像数据造出来的。
+    - role: erdoctor
+      username: dongxuejie     # 急诊内科 医生 董雪洁
+    - role: erdoctor
+      username: jiangxian      # 急诊内科 医生 蒋娴
     # 营养科链路：筛查/膳食登记护士与护士长、营养科接收与配餐营养师、双向转诊门诊办。
     # ipd:diet:confirm / ipd:meal:generate / ipd:meal:status / ipd:nutrition:statGenerate
     # 在 HIS 里只授给「营养师」（10031，全院数据范围），护士与护士长都点不动，所以单独一个岗位。
     - role: nutritionist
       username: leilanju       # 营养科 营养师 雷兰菊（193×10031，全院）
+    # 体检中心链路：登记/改单/录一般检查归体检中心前台（10053，本科室数据范围），
+    # 总检提交与终检签发归医生（10013），且 HIS 强制「总检医师 ≠ 终检医师」，所以配两个医生会话。
+    - role: checkup
+      username: kangqiu        # 普通体检科 前台 康秋（checkup:record:add/edit + result:save）
+    - role: checkupdoc
+      username: xuexiurong     # 普通体检科 医师 薛秀蓉（checkup:record:conclude，写总检结论）
+    - role: checkupaudit
+      username: weihechang     # 普通体检科 医师 魏和昌（checkup:report:audit，终检签发）
     # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
     # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
     # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，

@@ -440,12 +440,8 @@ public final class NurseRosterService {
             if (!onlyDepts.isEmpty() && !onlyDepts.contains(dept)) {
                 continue;
             }
-            // 没有本科室护士长账号就不排：拿别的科护士长顶，HIS 的跨科校验会直接拒，
-            // 顶出来的错误还会被当成「排班跑不通」，排查方向跑偏。
-            if (!headNurses.containsKey(String.valueOf(dept))) {
-                log.debug("病区 {}（dept {}）没有配置护士长账号，跳过", name, dept);
-                continue;
-            }
+            // 没有本科室护士长账号不跳过：rosterSession 会降级护理调配员(10044，全院数据范围)兜底铺班，
+            // 不存在「拿别科护士长顶、被跨科校验拒」的问题；护士池为空的病区在选员阶段自然排不出班。
             out.add(new Unit(id, name, dept, UNIT_WARD, n.path("occupiedBeds").asInt(0)));
         }
         int max = props.getNurseRoster().getMaxWards();

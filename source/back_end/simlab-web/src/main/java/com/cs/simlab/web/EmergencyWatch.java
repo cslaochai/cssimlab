@@ -55,6 +55,8 @@ public class EmergencyWatch {
         }, tick * 2L, tick, TimeUnit.SECONDS);
         log.info("急诊动线已启用：每 {} 秒巡一次（在诊上限 {}，候诊 {} 秒 / 诊治 {} 秒 / 留观 {} 分钟）",
                 tick, cfg.getMaxInFlight(), cfg.getWaitSeconds(), cfg.getTreatSeconds(), cfg.getObserveMinutes());
+        log.info("留观兜底巡查：留观超 {} 分钟开始收尾、超 {} 分钟强制给结论；启动首轮全量扫，之后每轮最多 {} 条",
+                cfg.getObserveOverdueMinutes(), cfg.getObserveHardStopMinutes(), cfg.getOverdueSweepPerRound());
     }
 
     @PreDestroy

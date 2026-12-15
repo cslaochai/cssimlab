@@ -57,6 +57,12 @@ public final class DutyDoctorRosterService {
     private final JsonHttp http;
     private final AuthClient auth;
     private final ObjectMapper mapper = new ObjectMapper();
+    /**
+     * 排班闸门：本科室医生身上往往已经压着总值班/急诊夜班（
+     * {@code DutyRosterService} 先写的那一条），补班前先看这一天这个人还能不能上，
+     * 不能就换人 —— 而不是写进去让 HIS 按「岗后最短休息」拒掉。
+     */
+    private final RosterGate gate;
 
     /** 账号 → 已切好岗位的会话。 */
     private final Map<String, RoleSession> sessions = new HashMap<>();
@@ -71,6 +77,8 @@ public final class DutyDoctorRosterService {
         this.props = props;
         this.http = http;
         this.auth = new AuthClient(http);
+        this.gate = new RosterGate(http);
+        this.gate.setArbiter(RosterArbiter.of(props));
     }
 
     // ───────────────────────── 对外入口 ─────────────────────────
@@ -168,9 +176,14 @@ public final class DutyDoctorRosterService {
 
         int written = 0;
         int skipped = 0;
+        int blocked = 0;
+        List<String> blockedWhy = new ArrayList<>();
         String firstError = null;
         List<Map<String, Object>> weekResults = new ArrayList<>();
         LocalDate firstWeek = LocalDate.now().with(TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY));
+        List<RoleSession> readers = List.of(readerSession(), writerSession());
+        gate.setShiftReaders(readers);
+        gate.warmUp();
 
         for (int w = 0; w < weeks; w++) {
             LocalDate weekStart = firstWeek.plusWeeks(w);
@@ -181,7 +194,21 @@ public final class DutyDoctorRosterService {
             for (int d = 0; d < 7; d++) {
                 LocalDate date = weekStart.plusDays(d);
                 Set<Long> onDuty = existingOnDuty(dept.getDeptId(), date);
-                List<Doctor> picked = pick(pool, dept.getMinStaff(), date, onDuty);
+                // 这一天已经被总值班/夜班占走的人不进候选：写进去只会被 HIS 按岗后休息整条拒掉
+                RosterGate.Day busy = gate.day(readers, dept.getDeptId(), date);
+                List<Doctor> free = new ArrayList<>(pool.size());
+                for (Doctor doc : pool) {
+                    String why = busy == null ? null : busy.blockedBy(doc.id(), dept.getShiftId());
+                    if (why == null) {
+                        free.add(doc);
+                        continue;
+                    }
+                    blocked++;
+                    if (blockedWhy.size() < 3) {
+                        blockedWhy.add(doc.name() + " " + date + "：" + why);
+                    }
+                }
+                List<Doctor> picked = pick(free, dept.getMinStaff(), date, onDuty);
                 for (Doctor doc : picked) {
                     if (onDuty.contains(doc.id())) {
                         skipped++;
@@ -191,10 +218,23 @@ public final class DutyDoctorRosterService {
                     if (r.bizCode() == 200) {
                         weekWritten++;
                         onDuty.add(doc.id());
-                    } else {
-                        firstError = firstError == null ? date + " " + r.message() : firstError;
-                        log.warn("补班被拒 {} {}：{} {}", dept.getDeptName(), doc.name(), r.bizCode(), r.message());
+                        if (busy != null) {
+                            busy.markBusy(doc.id(), dept.getShiftId());
+                        }
+                        continue;
                     }
+                    RosterGate.Verdict verdict = gate.verdict(r.bizCode(), r.message(),
+                            "科室在岗补班 " + date + " 科室 " + dept.getDeptName() + " 医生 " + doc.name());
+                    if (verdict.giveUpPerson()) {
+                        blocked++;
+                        if (blockedWhy.size() < 3) {
+                            blockedWhy.add(doc.name() + " " + date + "：" + r.message());
+                        }
+                        continue;
+                    }
+                    firstError = firstError == null ? date + " " + r.message() : firstError;
+                    log.warn("补班被拒 {} {}：{} {}（{}）", dept.getDeptName(), doc.name(),
+                            r.bizCode(), r.message(), verdict.advice());
                 }
             }
             written += weekWritten;
@@ -209,6 +249,14 @@ public final class DutyDoctorRosterService {
 
         out.put("written", written);
         out.put("skipped", skipped);
+        out.put("blocked", blocked);
+        if (!blockedWhy.isEmpty()) {
+            out.put("blockedSample", blockedWhy);
+        }
+        if (blocked > 0) {
+            log.info("科室 {} 补班：写 {} 条，{} 人次因总值班/夜班占用让位（{}）",
+                    dept.getDeptName(), written, blocked, String.join("；", blockedWhy));
+        }
         if (firstError != null) {
             out.put("batchError", firstError);
         }

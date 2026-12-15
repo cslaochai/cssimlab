@@ -30,6 +30,10 @@ public final class ScheduleSeeder {
 
     private final BizSimProperties props;
     private final JsonHttp http;
+    /** 写班之前的占用闸门：门诊的班撞上的往往不是别的门诊，是总值班和昨晚的夜班。 */
+    private final RosterGate gate;
+    /** 科室 → 写不进去的账号（HIS 判过越权）：学到一次就别每个医生都再撞一遍。 */
+    private final Map<Long, java.util.Set<String>> badWriters = new java.util.concurrent.ConcurrentHashMap<>();
     /** 启动时从 HIS 花名册解析出的矩阵；为空时退回 yml 配置。 */
     private List<BizSimProperties.Journey.Dept> rosterDepts;
     /**
@@ -66,6 +70,9 @@ public final class ScheduleSeeder {
     public ScheduleSeeder(BizSimProperties props, JsonHttp http) {
         this.props = props;
         this.http = http;
+        this.gate = new RosterGate(http);
+        // 规则表认不出的异常交给模型判（没配端点时为 null，行为跟以前一样）
+        this.gate.setArbiter(RosterArbiter.of(props));
     }
 
     public void setRosterDepts(List<BizSimProperties.Journey.Dept> rosterDepts) {
@@ -80,32 +87,66 @@ public final class ScheduleSeeder {
      * 写排班的候选人：先本科室排班员，再全院排班岗位，最后调用方给的兜底账号。
      *
      * <p>顺序反了就会像之前那样：全院那一个排班员给别的科建班，41 个科全被 HIS 判越权。
+     * 已经被 HIS 判过越权的账号（{@link #badWriters}）不再进候选：那是配置漂移留下的死路，
+     * 每写一条都重撞一次只会让日志里的「无权」把真正的冲突原因盖掉。
      */
     private List<RoleSession> writers(long deptId, RoleSession fallback) {
         List<RoleSession> out = new ArrayList<>(3);
         java.util.Set<String> tokens = new java.util.HashSet<>();
+        java.util.Set<String> bad = badWriters.getOrDefault(deptId, java.util.Set.of());
         RoleSession dept = deptScheduler == null ? null : deptScheduler.apply(deptId);
-        if (dept != null && dept.token() != null && !dept.token().isBlank() && tokens.add(dept.token())) {
+        if (dept != null && dept.token() != null && !dept.token().isBlank() && tokens.add(dept.token())
+                && !bad.contains(key(dept))) {
             out.add(dept);
         }
         RoleSession wide = hospitalScheduler;
-        if (wide != null && wide.token() != null && !wide.token().isBlank() && tokens.add(wide.token())) {
+        if (wide != null && wide.token() != null && !wide.token().isBlank() && tokens.add(wide.token())
+                && !bad.contains(key(wide))) {
             out.add(wide);
         }
-        if (fallback != null && fallback.token() != null && !fallback.token().isBlank() && tokens.add(fallback.token())) {
+        if (fallback != null && fallback.token() != null && !fallback.token().isBlank() && tokens.add(fallback.token())
+                && !bad.contains(key(fallback))) {
             out.add(fallback);
+        }
+        // 全被判过越权时仍然试一遍：配置可能已经修好，不能永久封死
+        if (out.isEmpty()) {
+            if (wide != null && wide.token() != null && !wide.token().isBlank()) {
+                out.add(wide);
+            } else if (dept != null) {
+                out.add(dept);
+            } else if (fallback != null) {
+                out.add(fallback);
+            }
         }
         return out;
     }
 
-    /** 同一个写请求按候选人依次试：HIS 按登录岗位判数据范围，换个人可能就过了。 */
-    private CallResult postAsWriters(List<RoleSession> writers, String path, String body) {
+    private static String key(RoleSession s) {
+        return s.realName() + "@" + s.roleCode() + "@" + s.deptId();
+    }
+
+    /**
+     * 同一个写请求按候选人依次试 —— 但只在「换账号可能有用」时试。
+     *
+     * <p>HIS 的业务异常分两类：越权（换有全院数据范围的岗位能过）和规则冲突（时间重叠、
+     * 岗后休息接不上，换谁来写都是同一条事实表、同一个结果）。过去不分类型一路换账号重试，
+     * 一次「昨晚总值班夜班」的冲突被写成三条 500，最后一条还是越权，排查方向直接被带偏。
+     */
+    private CallResult postAsWriters(long deptId, List<RoleSession> writers, String path, String body) {
         CallResult last = null;
         for (RoleSession w : writers) {
             last = http.post(path, w.token(), body);
             if (last.bizCode() == 200) {
                 return last;
             }
+            RosterGate.Verdict verdict = gate.verdict(last.bizCode(), last.message(),
+                    "门诊排班 /schedule/scheduleUpsert 写账号被拒，科室 " + deptId);
+            if (!verdict.switchAccount()) {
+                return last;
+            }
+            badWriters.computeIfAbsent(deptId, k -> java.util.concurrent.ConcurrentHashMap.newKeySet())
+                    .add(key(w));
+            log.debug("{} 写科室 {} 的排班被拒（{}），换下一个账号", w.realName(), deptId, last.message());
         }
         return last;
     }
@@ -183,7 +224,7 @@ public final class ScheduleSeeder {
             body.put("scheduleId", id);
             body.put("addNum", num);
             body.put("reason", "仿真补号");
-            CallResult r = postAsWriters(writers(p.deptId(), scheduler), "/schedule/addSource", body.toString());
+            CallResult r = postAsWriters(p.deptId(), writers(p.deptId(), scheduler), "/schedule/addSource", body.toString());
             if (r.bizCode() == 200) {
                 added += num;
             } else {
@@ -253,39 +294,110 @@ public final class ScheduleSeeder {
                         row.start(), row.end(), 2));
             }
         }
+        // 这个人这一天在出勤事实里已经被谁占了：门诊读不到总值班，但总值班会拦门诊
+        List<RoleSession> readers = gateReaders(reader, deptId, scheduler);
+        RosterGate.Day busy = gate.day(readers, deptId, date);
         int opened = 0;
+        int blocked = 0;
+        List<String> blockedWhy = new ArrayList<>();
         for (Duty d : duties) {
             if (rows.stream().anyMatch(r -> r.doctorId() == d.plan().doctorId())) {
                 opened++;
                 continue;
             }
             boolean placed = false;
+            boolean gaveUp = false;
+            String why = null;
             // 首选班次被诊室占用时，按「班次 × 全部诊室」找空位；一个科 2~4 间诊室足够 2~4 名医生错开
             List<Room> rooms = deptRooms.getOrDefault(deptId, List.of(new Room(d.roomId(), d.roomName())));
             outer:
-            for (long shiftId : new long[]{d.shiftId(), SHIFT_AM, SHIFT_PM, SHIFT_FULL}) {
-                String start = shiftId == SHIFT_PM ? "14:00" : "08:00";
-                String end = shiftId == SHIFT_AM ? "12:00" : shiftId == SHIFT_PM ? "17:30" : "17:00";
-                for (Room room : rooms) {
-                    if (roomBusy(occupied, room.id(), start, end)) {
+            for (Variant v : variantsOf(d)) {
+                // 先过闸门再看诊室：时段本身就排不进去（总值班/夜班休息/别的门诊），
+                // 换诊室、换班次、换写账号都是同一结果，一条请求都不该发
+                if (busy != null) {
+                    String blockedBy = busy.blockedBy(d.plan().doctorId(), v.shiftId());
+                    if (blockedBy != null) {
+                        why = why == null ? blockedBy : why;
                         continue;
                     }
-                    Duty variant = new Duty(d.plan(), shiftId, start, end,
-                            shiftId == SHIFT_FULL ? d.plan().totalSource() : Math.max(20, d.plan().totalSource() / 2),
+                }
+                for (Room room : rooms) {
+                    if (roomBusy(occupied, room.id(), v.start(), v.end())) {
+                        continue;
+                    }
+                    Duty variant = new Duty(d.plan(), v.shiftId(), v.start(), v.end(),
+                            v.shiftId() == SHIFT_FULL ? d.plan().totalSource()
+                                    : Math.max(20, d.plan().totalSource() / 2),
                             room.id(), room.name());
-                    if (seedOne(scheduler, outpatient, reader, date, variant)) {
-                        occupied.add(new Existing(0, variant.plan().doctorId(), room.id(), start, end, 2));
+                    int outcome = seedOne(scheduler, outpatient, reader, date, variant, busy);
+                    if (outcome == SEED_OK) {
+                        occupied.add(new Existing(0, variant.plan().doctorId(), room.id(),
+                                v.start(), v.end(), 2));
                         opened++;
                         placed = true;
                         break outer;
                     }
+                    if (outcome == SEED_GIVE_UP) {
+                        // 规则冲突：这个人的这一天已经定了，换班次/换诊室没有第二种写法能过
+                        gaveUp = true;
+                        why = "排班被 HIS 按规则拒（时间重叠/岗后休息）";
+                        break outer;
+                    }
                 }
             }
-            if (!placed) {
-                log.debug("{} {} 未排上（诊室/值班冲突）", d.plan().deptName(), d.plan().doctorName());
+            if (!placed && (gaveUp || why != null)) {
+                blocked++;
+                if (blockedWhy.size() < 3) {
+                    blockedWhy.add(d.plan().doctorName() + "：" + why);
+                }
             }
         }
+        // 让位不是失败：冲突是 HIS 判的、也是真的，这里只留一句能看懂的汇总，不再逐条刷 WARN
+        if (blocked > 0) {
+            log.info("{} {} 铺班：开诊 {} 个，{} 个出诊单元因在岗/休息冲突让位（{}）",
+                    duties.isEmpty() ? deptId : duties.get(0).plan().deptName(), date,
+                    opened, blocked, String.join("；", blockedWhy));
+        }
         return opened;
+    }
+
+    /** 一个出诊单元的候选班次（首选班次 + 上午/下午/全天），去重后按顺序试。 */
+    private record Variant(long shiftId, String start, String end) {
+    }
+
+    private List<Variant> variantsOf(Duty d) {
+        List<Variant> out = new ArrayList<>(4);
+        java.util.Set<Long> seen = new java.util.LinkedHashSet<>();
+        for (long shiftId : new long[]{d.shiftId(), SHIFT_AM, SHIFT_PM, SHIFT_FULL}) {
+            if (shiftId <= 0 || !seen.add(shiftId)) {
+                continue;
+            }
+            String start = shiftId == SHIFT_PM ? "14:00" : "08:00";
+            String end = shiftId == SHIFT_AM ? "12:00" : shiftId == SHIFT_PM ? "17:30" : "17:00";
+            out.add(new Variant(shiftId, start, end));
+        }
+        return out;
+    }
+
+    /** 读占用/读班次字典的人选：先调用方给的读取账号，再全院排班岗，最后本科室排班员。 */
+    private List<RoleSession> gateReaders(RoleSession reader, long deptId, RoleSession scheduler) {
+        List<RoleSession> readers = new ArrayList<>(4);
+        if (reader != null) {
+            readers.add(reader);
+        }
+        if (hospitalScheduler != null) {
+            readers.add(hospitalScheduler);
+        }
+        RoleSession own = deptScheduler == null ? null : deptScheduler.apply(deptId);
+        if (own != null) {
+            readers.add(own);
+        }
+        if (scheduler != null) {
+            readers.add(scheduler);
+        }
+        gate.setShiftReaders(readers);
+        gate.warmUp();
+        return readers;
     }
 
     /** 同一诊室时段重叠：一个诊室同一时段只能有一名出诊医师。 */
@@ -406,14 +518,20 @@ public final class ScheduleSeeder {
         return c;
     }
 
-    private boolean seedOne(RoleSession scheduler, RoleSession outpatient, RoleSession reader, LocalDate date, Duty duty) {
+    /** 铺班结果：成 / 可换班次再试 / 这个人这一天到此为止。 */
+    private static final int SEED_OK = 1;
+    private static final int SEED_RETRY = 0;
+    private static final int SEED_GIVE_UP = -1;
+
+    private int seedOne(RoleSession scheduler, RoleSession outpatient, RoleSession reader, LocalDate date,
+                        Duty duty, RosterGate.Day busy) {
         Plan p = duty.plan();
         Found existing = findSchedule(reader, p.deptId(), date, p.doctorId());
         if (existing.id() > 0) {
             if (!existing.published()) {
                 submitAndPublish(p.deptId(), scheduler, outpatient, existing.id());
             }
-            return true;
+            return SEED_OK;
         }
         BizSimProperties.Journey cfg = props.getJourney();
         ObjectNode body = http.mapper().createObjectNode();
@@ -440,24 +558,37 @@ public final class ScheduleSeeder {
         body.put("roomName", duty.roomName());
         body.put("status", 1);
 
-        CallResult created = postAsWriters(writers(p.deptId(), scheduler), "/schedule/scheduleUpsert", body.toString());
+        CallResult created = postAsWriters(p.deptId(), writers(p.deptId(), scheduler),
+                "/schedule/scheduleUpsert", body.toString());
         if (created.bizCode() != 200) {
-            log.warn("补排班失败 {}/{}：{} {}", p.deptName(), p.doctorName(), created.bizCode(), created.message());
-            return false;
+            RosterGate.Verdict verdict = gate.verdict(created.bizCode(), created.message(),
+                    "门诊补排班 " + date + " 科室 " + p.deptName() + " 医生 " + p.doctorName()
+                            + " 班次 " + duty.startTime() + "~" + duty.endTime());
+            if (verdict.giveUpPerson()) {
+                // 规则冲突（时间重叠/岗后休息）：HIS 的结论是确定的，换班次也只是换个时段再撞一次
+                log.debug("补排班让位 {}/{} {}：{}", p.deptName(), p.doctorName(), date, created.message());
+                return SEED_GIVE_UP;
+            }
+            log.warn("补排班失败 {}/{}：{} {}（{}）", p.deptName(), p.doctorName(), created.bizCode(),
+                    created.message(), verdict.advice());
+            return SEED_RETRY;
         }
         long id = findSchedule(reader, p.deptId(), date, p.doctorId()).id();
         if (id <= 0) {
             log.warn("补排班成功但没查到排班 ID：{}/{}", p.deptName(), p.doctorName());
-            return false;
+            return SEED_RETRY;
+        }
+        if (busy != null) {
+            busy.markBusy(p.doctorId(), duty.shiftId());
         }
         submitAndPublish(p.deptId(), scheduler, outpatient, id);
         log.info("已补排班：{} {}/{}（{}，{} 个号）", date, p.deptName(), p.doctorName(),
                 duty.startTime() + "-" + duty.endTime(), duty.totalSource());
-        return true;
+        return SEED_OK;
     }
 
     private void submitAndPublish(long deptId, RoleSession scheduler, RoleSession outpatient, long scheduleId) {
-        CallResult submit = postAsWriters(writers(deptId, scheduler), "/schedule/submit?scheduleId=" + scheduleId, "{}");
+        CallResult submit = postAsWriters(deptId, writers(deptId, scheduler), "/schedule/submit?scheduleId=" + scheduleId, "{}");
         if (submit.bizCode() != 200) {
             // 已经是待审核/已发布时提交会拒，这不是错误
             log.debug("提交排班 {}：{} {}", scheduleId, submit.bizCode(), submit.message());

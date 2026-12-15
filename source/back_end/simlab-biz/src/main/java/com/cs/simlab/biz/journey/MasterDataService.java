@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -37,6 +38,15 @@ public final class MasterDataService {
     private volatile List<Drug> patentCatalog;
     private volatile Item labItem;
     private volatile Item inspectionItem;
+    /**
+     * 检验/检查项目全池（带价格）。
+     *
+     * <p>以前一次就诊只开一个写死的项目（血常规 + 胸部正位片），门诊次均费用被压到 66 元，
+     * 三甲的实际口径是 350-450 元——差额不在挂号费，在「开几项、开哪一档」。
+     * 这里把整份目录拉回来，开单时按价格带挑，常规项 + 选检项组合着开。
+     */
+    private volatile List<PriceItem> labPool;
+    private volatile List<PriceItem> inspectionPool;
 
     public MasterDataService(BizSimProperties props, JsonHttp http) {
         this.props = props;
@@ -414,6 +424,55 @@ public final class MasterDataService {
         return out;
     }
 
+    /** 检验项目全池（首次调用拉取，之后复用；接口失败返回空表，调用方退回单项目兜底）。 */
+    public List<PriceItem> labPool(RoleSession admin) {
+        List<PriceItem> pool = labPool;
+        if (pool != null && !pool.isEmpty()) {
+            return pool;
+        }
+        pool = loadItemPool("/system/medical-item/laboratory/selectList", admin);
+        if (!pool.isEmpty()) {
+            labPool = pool;
+            log.info("检验项目池就绪：{} 项，单价 {}-{} 元", pool.size(),
+                    pool.get(0).price(), pool.get(pool.size() - 1).price());
+        }
+        return pool;
+    }
+
+    /** 检查项目全池（同上）。 */
+    public List<PriceItem> inspectionPool(RoleSession admin) {
+        List<PriceItem> pool = inspectionPool;
+        if (pool != null && !pool.isEmpty()) {
+            return pool;
+        }
+        pool = loadItemPool("/system/medical-item/inspection/selectList", admin);
+        if (!pool.isEmpty()) {
+            inspectionPool = pool;
+            log.info("检查项目池就绪：{} 项", pool.size());
+        }
+        return pool;
+    }
+
+    private List<PriceItem> loadItemPool(String path, RoleSession admin) {
+        CallResult r = http.get(path, admin == null ? null : admin.token());
+        List<PriceItem> out = new ArrayList<>();
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            log.warn("项目目录拉取失败 {}：{} {}", path, r.bizCode(), r.message());
+            return out;
+        }
+        for (JsonNode n : r.data()) {
+            long id = n.path("id").asLong();
+            String name = n.path("itemName").asText("");
+            if (id <= 0 || name.isBlank()) {
+                continue;
+            }
+            BigDecimal price = n.path("price").decimalValue();
+            out.add(new PriceItem(id, name, n.path("itemCode").asText(""), price));
+        }
+        out.sort(java.util.Comparator.comparing(PriceItem::price));
+        return out;
+    }
+
     public Item labItem(RoleSession admin) {
         if (labItem != null) {
             return labItem;
@@ -468,5 +527,9 @@ public final class MasterDataService {
 
     /** 检验/检查项目（只需要 id）。 */
     public record Item(long id) {
+    }
+
+    /** 目录项目带价格：开单时按价格带挑档，才能开出三甲的真实次均。 */
+    public record PriceItem(long id, String name, String code, BigDecimal price) {
     }
 }

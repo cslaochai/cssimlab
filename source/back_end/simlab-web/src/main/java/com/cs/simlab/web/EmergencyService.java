@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,9 +60,27 @@ public class EmergencyService {
     private final LongAdder died = new LongAdder();
     private final LongAdder failed = new LongAdder();
     private final LongAdder reconciled = new LongAdder();
+    private final LongAdder overdueClosed = new LongAdder();
+    private final LongAdder waitAccepted = new LongAdder();
+    private final LongAdder waitSkipped = new LongAdder();
+    private final LongAdder treatingClosed = new LongAdder();
+    private final LongAdder treatingSkipped = new LongAdder();
+
+    /** 启动首轮全量扫一遍留观，把上一次进程留下的单收干净；之后每轮只按配额扫。 */
+    private volatile boolean bootSwept = false;
+    /** 候诊兜底首轮同样全量扫，之后按配额。 */
+    private volatile boolean waitBootSwept = false;
+    /** 诊治中兜底首轮同样全量扫，之后按配额。 */
+    private volatile boolean treatingBootSwept = false;
+
+    /** 候诊兜底单步失败冷却：键「WAIT_ACCEPT@急诊ID」，同一处报错别每轮都撞。 */
+    private final Map<String, LocalDateTime> waitCooldown = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** 最近一轮巡检汇总，看板只读展示。 */
     private volatile Map<String, Object> lastWatch = Map.of();
+
+    /** 最近一轮留观兜底汇总：在观多少、超时多少、最长多久、这轮办了几条。 */
+    private volatile Map<String, Object> lastOverdue = Map.of();
 
     public EmergencyService(BizSimProperties props, JourneyService journey,
                             SimPersistService persist, ObjectMapper objectMapper) {
@@ -117,17 +136,33 @@ public class EmergencyService {
             }
         }
 
+        // 3. 候诊兜底：HIS 里还挂着候诊、又没有在途实例（进程重启被丢、或压根没实例）的单，
+        //    直接按号主医生认领接诊，别让超时候诊一直挂在大厅。
+        sweepWaiting(cfg, pool, actions);
+
+        // 4. 诊治中兜底：接诊后卡在诊治中、超过滞留线还没结论的遗弃单，按配比给转归。
+        sweepTreating(cfg, pool, actions);
+
+        // 5. 留观兜底：HIS 里还挂着、又超过收尾线的留观单，本轮一律给结论。
+        //    放在推进之后，是因为推进已经处理了本进程在途的单，剩下的才是没人管的。
+        sweepOverdue(cfg, pool, actions);
+
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("inFlight", running.size());
         m.put("registered", registered.sum());
         m.put("reevaluated", reevaluated.sum());
         m.put("accepted", accepted.sum());
+        m.put("waitAccepted", waitAccepted.sum());
+        m.put("waitSkipped", waitSkipped.sum());
+        m.put("treatingClosed", treatingClosed.sum());
+        m.put("treatingSkipped", treatingSkipped.sum());
         m.put("observed", observed.sum());
         m.put("admitted", admitted.sum());
         m.put("discharged", discharged.sum());
         m.put("died", died.sum());
         m.put("failed", failed.sum());
         m.put("reconciled", reconciled.sum());
+        m.put("overdueClosed", overdueClosed.sum());
         m.put("actions", actions);
         lastWatch = m;
         return m;
@@ -318,6 +353,387 @@ public class EmergencyService {
         actions.add(action(nextStage, v.patientName, true, res.message(), res.bizCode(), res.httpStatus()));
     }
 
+    // ── 候诊兜底巡查 ────────────────────────────────────────
+
+    /**
+     * 候诊积压兜底：直接回读 HIS 当前候诊单，按号主医生认领接诊。
+     *
+     * <p>为什么不能只靠上面的推进：推进只认本进程的在途实例。进程一重启，在途实例被标成
+     * INTERRUPTED/ABORTED，甚至根本没有实例，但 HIS 侧那张急诊单还候诊着，再没人点接诊——
+     * 大厅就一直挂着超时候诊。这里换角度：不问仿真「我手上有哪些单」，直接问 HIS「还有谁在候诊」，
+     * I/II 级优先、先来先办，登记时派给哪位医生就由哪位医生认领。
+     *
+     * <p>仍在候诊宽限期（{@code waitSeconds}）内的新单归在途实例推进，兜底不抢；夹具单跳过。
+     */
+    private void sweepWaiting(BizSimProperties.Emergency cfg, RolePool pool, List<Map<String, Object>> actions) {
+        RoleSession any = pool.one("erdoctor");
+        if (any == null) {
+            return;
+        }
+        List<JsonNode> rows = actor.listWaiting(any.token());
+        LocalDateTime now = LocalDateTime.now();
+
+        List<JsonNode> waiting = new ArrayList<>();
+        for (JsonNode row : rows) {
+            long id = row.path("id").asLong(0);
+            if (id <= 0 || isFixtureWaiting(row)) {
+                if (id > 0) {
+                    waitSkipped.increment();
+                }
+                continue;
+            }
+            // 宽限期内的新单是在途实例自己的活，兜底不插手
+            LocalDateTime entered = parseAnyTs(row.path("admissionTime").asText(""));
+            if (entered != null && Duration.between(entered, now).toSeconds() < cfg.getWaitSeconds()) {
+                continue;
+            }
+            waiting.add(row);
+        }
+        // 危重优先（I/II 级在上），同级先来先办，别让新单插队
+        waiting.sort(Comparator.comparing((JsonNode r) -> r.path("triageLevel").asInt(3))
+                .thenComparing(r -> r.path("admissionTime").asText("")));
+
+        int limit = waitBootSwept ? Math.max(0, cfg.getWaitSweepPerRound()) : 60;
+        int done = 0;
+        for (JsonNode row : waiting) {
+            if (done >= limit) {
+                break;
+            }
+            long id = row.path("id").asLong(0);
+            String no = row.path("emergencyNo").asText("");
+            String name = row.path("patientName").asText("");
+            long doctorId = row.path("doctorId").asLong(0);
+            int level = row.path("triageLevel").asInt(3);
+            if (cooledWait("WAIT_ACCEPT@" + id)) {
+                continue;
+            }
+            // 号主医生本人接诊：池里找不到本人再退回任意急诊医生；HIS 认号主，别人接会被判重复接诊
+            RoleSession doctor = pool.erDoctorByEmployeeId(doctorId);
+            if (doctor == null) {
+                doctor = pool.one("erdoctor");
+            }
+            if (doctor == null) {
+                actions.add(action(EmergencyActor.STAGE_WAITING, name, false, "缺急诊医生会话，跳过", null, null));
+                continue;
+            }
+            StageResult res = actor.acceptById(doctor, id, no);
+            done++;
+            if (res.ok()) {
+                waitAccepted.increment();
+            } else {
+                waitSkipped.increment();
+                markCoolWait("WAIT_ACCEPT@" + id, cfg.getCooldownMinutes());
+            }
+            actions.add(action(EmergencyActor.STAGE_WAITING, name, res.ok(),
+                    "候诊兜底接诊（" + EmergencyActor.levelLabel(level) + "）：" + res.message(),
+                    res.bizCode(), res.httpStatus()));
+            log.info("[急诊仿真] 候诊兜底 {} {} {} → {}", no, name, EmergencyActor.levelLabel(level), res.message());
+        }
+        waitBootSwept = true;
+    }
+
+    /** 候诊夹具甄别：患者缺失，或患者名是夹具命名，不代为接诊。 */
+    private boolean isFixtureWaiting(JsonNode row) {
+        long patientId = row.path("patientId").asLong(0);
+        String name = row.path("patientName").asText("");
+        if (patientId <= 0 || name.isBlank()) {
+            return true;
+        }
+        return name.startsWith("P5") || name.startsWith("行标") || name.contains("夹具");
+    }
+
+    private boolean cooledWait(String key) {
+        LocalDateTime until = waitCooldown.get(key);
+        return until != null && until.isAfter(LocalDateTime.now());
+    }
+
+    private void markCoolWait(String key, int minutes) {
+        waitCooldown.put(key, LocalDateTime.now().plusMinutes(Math.max(1, minutes)));
+    }
+
+    // ── 诊治中兜底巡查 ────────────────────────────────────────
+
+    /**
+     * 诊治中滞留兜底：接诊后卡在诊治中、超过滞留线仍无结论的遗弃单，按既有出口配比收尾。
+     *
+     * <p>和候诊、留观兜底同一思路：推进只认本进程在途实例。进程一重启，在途实例被标
+     * INTERRUPTED/ABORTED，HIS 侧那张单还停在诊治中，再没人推它——就攒出一批挂了几十小时的
+     * 滞留单。这里直接问 HIS「现在还有谁在诊治中」，超过 {@code treatStaleMinutes} 余量的才接管，
+     * 正常在途实例在 {@code treatSeconds} 秒内就出结论，不会被抢。
+     *
+     * <p>出口配比与在途受理阶段一致：死亡 / 留观 / 转住院 / 离院；留观、转住院都要占床，
+     * 取不到床一律退回离院，不留挂着。启动首轮全量扫，之后每轮按配额，失败冷却。
+     */
+    private void sweepTreating(BizSimProperties.Emergency cfg, RolePool pool, List<Map<String, Object>> actions) {
+        if (cfg.getTreatStaleMinutes() <= 0) {
+            return;
+        }
+        RoleSession any = pool.one("erdoctor");
+        if (any == null) {
+            return;
+        }
+        List<JsonNode> rows = actor.listTreating(any.token());
+        LocalDateTime now = LocalDateTime.now();
+
+        List<JsonNode> stale = new ArrayList<>();
+        long maxMinutes = 0;
+        for (JsonNode row : rows) {
+            long id = row.path("id").asLong(0);
+            if (id <= 0 || isFixtureWaiting(row)) {
+                continue;
+            }
+            LocalDateTime diagnosed = parseAnyTs(row.path("diagnosisTime").asText(""));
+            if (diagnosed == null) {
+                diagnosed = parseAnyTs(row.path("admissionTime").asText(""));
+            }
+            if (diagnosed == null) {
+                continue;
+            }
+            long mins = Duration.between(diagnosed, now).toMinutes();
+            maxMinutes = Math.max(maxMinutes, mins);
+            if (mins >= cfg.getTreatStaleMinutes()) {
+                stale.add(row);
+            }
+        }
+        // 卡得最久的先办，别让新单插队
+        stale.sort(Comparator.comparing(r -> r.path("diagnosisTime").asText("")));
+
+        int limit = treatingBootSwept ? Math.max(0, cfg.getTreatSweepPerRound()) : 60;
+        int done = 0;
+        int admittedN = 0;
+        int observedN = 0;
+        int dischargedN = 0;
+        int diedN = 0;
+        for (JsonNode row : stale) {
+            if (done >= limit) {
+                break;
+            }
+            long id = row.path("id").asLong(0);
+            String no = row.path("emergencyNo").asText("");
+            String name = row.path("patientName").asText("");
+            long doctorId = row.path("doctorId").asLong(0);
+            int level = row.path("triageLevel").asInt(3);
+            String diagnosis = row.path("diagnosis").asText("");
+            if (cooledWait("TREAT_CLOSE@" + id)) {
+                continue;
+            }
+            RoleSession doctor = pool.erDoctorByEmployeeId(doctorId);
+            if (doctor == null) {
+                doctor = pool.one("erdoctor");
+            }
+            if (doctor == null) {
+                actions.add(action(EmergencyActor.STAGE_ACCEPTED, name, false, "缺急诊医生会话，跳过", null, null));
+                continue;
+            }
+
+            double roll = ThreadLocalRandom.current().nextDouble();
+            StageResult res;
+            if (roll < cfg.getDeathRatio()) {
+                res = actor.closeById(doctor, id, no, 6);
+                if (res.ok()) {
+                    diedN++;
+                    died.increment();
+                }
+            } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
+                res = actor.observeById(doctor, id, no);
+                if (res.ok()) {
+                    observedN++;
+                    observed.increment();
+                } else {
+                    String why = res.message();
+                    res = actor.closeById(doctor, id, no, 5);
+                    res = res.ok()
+                            ? StageResult.pass(res.stage(), why + "；改按离院办结：" + res.message(), null)
+                            : res;
+                    if (res.ok()) {
+                        dischargedN++;
+                        discharged.increment();
+                    }
+                }
+            } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
+                res = actor.admitById(doctor, id, no, diagnosis);
+                if (res.ok()) {
+                    admittedN++;
+                    admitted.increment();
+                } else {
+                    String why = res.message();
+                    res = actor.closeById(doctor, id, no, 5);
+                    res = res.ok()
+                            ? StageResult.pass(res.stage(), why + "；改按离院办结：" + res.message(), null)
+                            : res;
+                    if (res.ok()) {
+                        dischargedN++;
+                        discharged.increment();
+                    }
+                }
+            } else {
+                res = actor.closeById(doctor, id, no, 5);
+                if (res.ok()) {
+                    dischargedN++;
+                    discharged.increment();
+                }
+            }
+
+            done++;
+            if (res.ok()) {
+                treatingClosed.increment();
+            } else {
+                treatingSkipped.increment();
+                markCoolWait("TREAT_CLOSE@" + id, cfg.getCooldownMinutes());
+            }
+            actions.add(action(EmergencyActor.STAGE_ACCEPTED, name, res.ok(),
+                    "诊治滞留（" + EmergencyActor.levelLabel(level) + "）：" + res.message(),
+                    res.bizCode(), res.httpStatus()));
+            log.info("[急诊仿真] 诊治兜底 {} {} {} → {}", no, name, EmergencyActor.levelLabel(level), res.message());
+        }
+        treatingBootSwept = true;
+
+        if (done > 0) {
+            log.info("[急诊仿真] 诊治中兜底本轮办结 {} 条（诊治中 {}，滞留 {}，最长 {} 小时）",
+                    done, rows.size(), stale.size(), Math.round(maxMinutes / 6.0) / 10.0);
+        }
+    }
+
+    // ── 留观兜底巡查 ────────────────────────────────────────
+
+    /**
+     * 留观超时兜底：HIS 里还挂在观、又过了收尾线的单，直接给转归。
+     *
+     * <p>为什么不能只靠上面的推进：{@link #advanceOne} 只认本进程的在途实例，而留观是会「跨进程」的——
+     * 进程一重启，在途实例被标成 INTERRUPTED，HIS 侧那张单还占着床，却再没有谁来推它。
+     * 历史数据就是这么攒出来的：2026-12-15 实测 134 条在观，正好等于 133 条 INTERRUPTED/ABORTED
+     * 加 1 条在跑的 OBSERVED，最长 90 小时，责任医师全是同一个人。
+     *
+     * <p>所以这里换了个角度：不问仿真侧「我手上还有哪些单」，直接问 HIS「现在还有谁在留观」，
+     * 按留观时长排序，超线的按分诊级别给转归——危重收住院，其余离院。启动首轮全量扫，
+     * 之后每轮按 {@code overdue-sweep-per-round} 配额，避免一次把 HIS 写爆。
+     */
+    private void sweepOverdue(BizSimProperties.Emergency cfg, RolePool pool, List<Map<String, Object>> actions) {
+        if (cfg.getObserveOverdueMinutes() <= 0) {
+            return;
+        }
+        RoleSession doctor = pool.one("erdoctor");
+        if (doctor == null) {
+            return;
+        }
+        List<JsonNode> rows = actor.listObservations(doctor.token());
+        LocalDateTime now = LocalDateTime.now();
+
+        List<JsonNode> overdue = new ArrayList<>();
+        long maxMinutes = 0;
+        for (JsonNode row : rows) {
+            LocalDateTime start = parseAnyTs(row.path("observationStartTime").asText(""));
+            if (start == null) {
+                continue;
+            }
+            long mins = Duration.between(start, now).toMinutes();
+            maxMinutes = Math.max(maxMinutes, mins);
+            if (mins >= cfg.getObserveOverdueMinutes()) {
+                overdue.add(row);
+            }
+        }
+        // 先来的先办：卡得最久的单优先，别让新单插队
+        overdue.sort(java.util.Comparator.comparing(r -> r.path("observationStartTime").asText("")));
+
+        int limit = bootSwept ? Math.max(0, cfg.getOverdueSweepPerRound()) : 60;
+        int done = 0;
+        int admittedN = 0;
+        int dischargedN = 0;
+        int diedN = 0;
+        for (JsonNode row : overdue) {
+            if (done >= limit) {
+                break;
+            }
+            long id = row.path("id").asLong(0);
+            LocalDateTime start = parseAnyTs(row.path("observationStartTime").asText(""));
+            if (id <= 0 || start == null) {
+                continue;
+            }
+            String no = row.path("emergencyNo").asText("");
+            String name = row.path("patientName").asText("");
+            int level = row.path("triageLevel").asInt(3);
+            long mins = Duration.between(start, now).toMinutes();
+            boolean hardStop = mins >= cfg.getObserveHardStopMinutes();
+            done++;
+
+            StageResult res;
+            if (cfg.getOverdueDeathRatio() > 0 && hardStop
+                    && ThreadLocalRandom.current().nextDouble() < cfg.getOverdueDeathRatio()) {
+                res = actor.closeById(doctor, id, no, 6);
+                if (res.ok()) {
+                    diedN++;
+                    died.increment();
+                }
+            } else if (level <= 2 || ThreadLocalRandom.current().nextDouble() < cfg.getOverdueAdmitRatio()) {
+                // I/II 级不论配比一律先试收住院；取不到床再改离院，不留挂着
+                res = actor.admitById(doctor, id, no, row.path("diagnosis").asText(""));
+                if (res.ok()) {
+                    admittedN++;
+                    admitted.increment();
+                } else {
+                    String why = res.message();
+                    res = actor.closeById(doctor, id, no, 5);
+                    res = res.ok()
+                            ? StageResult.pass(res.stage(), why + "；改按离院办结：" + res.message(), null)
+                            : res;
+                    if (res.ok()) {
+                        dischargedN++;
+                        discharged.increment();
+                    }
+                }
+            } else {
+                res = actor.closeById(doctor, id, no, 5);
+                if (res.ok()) {
+                    dischargedN++;
+                    discharged.increment();
+                }
+            }
+            if (res.ok()) {
+                overdueClosed.increment();
+            } else {
+                failed.increment();
+            }
+            actions.add(action(EmergencyActor.STAGE_OBSERVED, name, res.ok(),
+                    "留观超时 " + hoursText(mins) + "（" + EmergencyActor.levelLabel(level) + "）：" + res.message(),
+                    res.bizCode(), res.httpStatus()));
+            log.info("[急诊仿真] 留观兜底 {} {} {} → {}", no, name, hoursText(mins), res.message());
+        }
+        bootSwept = true;
+
+        Map<String, Object> watch = new LinkedHashMap<>();
+        watch.put("inObserved", rows.size());
+        watch.put("overdue", overdue.size());
+        watch.put("maxHours", Math.round(maxMinutes / 6.0) / 10.0);
+        watch.put("closedThisRound", done);
+        watch.put("admitted", admittedN);
+        watch.put("discharged", dischargedN);
+        watch.put("died", diedN);
+        watch.put("overdueMinutes", cfg.getObserveOverdueMinutes());
+        watch.put("hardStopMinutes", cfg.getObserveHardStopMinutes());
+        lastOverdue = watch;
+        if (done > 0) {
+            log.info("[急诊仿真] 留观兜底本轮办结 {} 条（在观 {}，超时 {}，最长 {} 小时）",
+                    done, rows.size(), overdue.size(), watch.get("maxHours"));
+        }
+    }
+
+    private static String hoursText(long minutes) {
+        return minutes >= 60 ? String.format("%.1f 小时", minutes / 60.0) : minutes + " 分钟";
+    }
+
+    /** 时间可能来自 HIS 的 JSON（空格或 T 分隔都见过），两种都认。 */
+    private static LocalDateTime parseAnyTs(String v) {
+        LocalDateTime t = parseTs(v);
+        if (t != null) {
+            return t;
+        }
+        try {
+            return v == null || v.isBlank() ? null : LocalDateTime.parse(v.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     // ── 一次性跑完整条（用于走查：登记 → 复评 → 接诊 → 结局） ──
 
     /**
@@ -447,7 +863,9 @@ public class EmergencyService {
                 "maxInFlight", cfg.getMaxInFlight(),
                 "waitSeconds", cfg.getWaitSeconds(),
                 "treatSeconds", cfg.getTreatSeconds(),
-                "observeMinutes", cfg.getObserveMinutes()));
+                "observeMinutes", cfg.getObserveMinutes(),
+                "observeOverdueMinutes", cfg.getObserveOverdueMinutes(),
+                "observeHardStopMinutes", cfg.getObserveHardStopMinutes()));
         m.put("watch", lastWatch);
 
         List<Map<String, Object>> visits = new ArrayList<>();
@@ -476,8 +894,70 @@ public class EmergencyService {
         }
         m.put("visits", visits);
         m.put("inFlight", visits.size());
+        m.put("observation", observationBoard(cfg));
         m.put("board", boardRows());
         return m;
+    }
+
+    /**
+     * 留观滞留看板：直接回读 HIS 的在观单，按留观时长分档。
+     *
+     * <p>这是给「留观卡住」这件事本身做的观测面：总量、超时条数、最长滞留、谁卡得最久，
+     * 只读展示，不在页面上放按钮——收尾由状态机和兜底巡查自己做。
+     */
+    private Map<String, Object> observationBoard(BizSimProperties.Emergency cfg) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        // 看板可能比首轮巡检先被打开：这时 actor 还没装配好，返回空看板，不要在请求线程里去初始化岗位池
+        RolePool pool = journey.pool();
+        EmergencyActor arm = actor;
+        RoleSession doctor = pool == null ? null : pool.one("erdoctor");
+        if (arm == null || doctor == null) {
+            out.put("total", 0);
+            out.put("unavailable", "急诊动线尚未完成首轮巡检，稍后刷新");
+            return out;
+        }
+        List<JsonNode> rows = arm.listObservations(doctor.token());
+        LocalDateTime now = LocalDateTime.now();
+        int b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0;
+        long maxMinutes = 0;
+        List<Map<String, Object>> longest = new ArrayList<>();
+        for (JsonNode row : rows) {
+            LocalDateTime start = parseAnyTs(row.path("observationStartTime").asText(""));
+            long mins = start == null ? 0 : Duration.between(start, now).toMinutes();
+            maxMinutes = Math.max(maxMinutes, mins);
+            if (mins < 24 * 60) {
+                b1++;
+            } else if (mins < 48 * 60) {
+                b2++;
+            } else if (mins < 72 * 60) {
+                b3++;
+            } else if (mins < 120 * 60) {
+                b4++;
+            } else {
+                b5++;
+            }
+            Map<String, Object> row2 = new LinkedHashMap<>();
+            row2.put("emergencyNo", row.path("emergencyNo").asText(""));
+            row2.put("patientName", row.path("patientName").asText(""));
+            row2.put("triageLevel", row.path("triageLevel").asInt(0));
+            row2.put("triageLevelText", EmergencyActor.levelLabel(row.path("triageLevel").asInt(0)));
+            row2.put("doctorName", row.path("doctorName").asText(""));
+            row2.put("bed", row.path("observationBed").asText(""));
+            row2.put("startTime", row.path("observationStartTime").asText(""));
+            row2.put("hours", Math.round(mins / 6.0) / 10.0);
+            row2.put("overdue", mins >= cfg.getObserveOverdueMinutes());
+            longest.add(row2);
+        }
+        longest.sort((a, b) -> Double.compare((double) b.get("hours"), (double) a.get("hours")));
+        out.put("total", rows.size());
+        out.put("overdue", (int) longest.stream().filter(r -> Boolean.TRUE.equals(r.get("overdue"))).count());
+        out.put("maxHours", Math.round(maxMinutes / 6.0) / 10.0);
+        out.put("overdueMinutes", cfg.getObserveOverdueMinutes());
+        out.put("hardStopMinutes", cfg.getObserveHardStopMinutes());
+        out.put("buckets", Map.of("lt24", b1, "h24to48", b2, "h48to72", b3, "h72to120", b4, "gt120", b5));
+        out.put("longest", longest.subList(0, Math.min(8, longest.size())));
+        out.put("lastRound", lastOverdue);
+        return out;
     }
 
     /** HIS 急诊看板：直接回读，展示的是 HIS 真实状态，不是仿真侧缓存。 */

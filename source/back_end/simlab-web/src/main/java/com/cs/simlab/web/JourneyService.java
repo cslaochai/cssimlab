@@ -6,6 +6,7 @@ import com.cs.simlab.biz.journey.JourneyRunner;
 import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
 import com.cs.simlab.biz.journey.NurseRosterService;
+import com.cs.simlab.biz.journey.NurseRosterTopUpService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.ProcurementSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
@@ -95,6 +96,8 @@ public class JourneyService {
     private volatile DutyRosterService dutyRoster;
     /** 科室医生值班在岗仿真；懒建，写班走医务调配员、审核走管理员。 */
     private volatile DutyDoctorRosterService dutyDoctorRoster;
+    /** 护理花名册补齐：给多病区科室按缺额补造护士档案 + 岗位 + 账号。懒建。 */
+    private volatile NurseRosterTopUpService nurseRosterTopUp;
 
     private volatile boolean running;
     private volatile Instant startedAt;
@@ -1488,6 +1491,9 @@ public class JourneyService {
                 if (dutyRoster == null) {
                     JsonHttp http = new JsonHttp(props.getBaseUrl());
                     dutyRoster = new DutyRosterService(props, http, new AuthClient(http));
+                    // 总值班的候选人是全院各科的医生，归口排班员只读得到自己科：
+                    // 拿医务调配员（全院数据范围）去读「这个人今天有没有空」，读不动再用归口账号
+                    dutyRoster.setWideReader(pool.one("hr"));
                 }
                 s = dutyRoster;
             }
@@ -1505,6 +1511,20 @@ public class JourneyService {
                     dutyDoctorRoster = new DutyDoctorRosterService(props, http);
                 }
                 s = dutyDoctorRoster;
+            }
+        }
+        return s;
+    }
+
+    /** 护理花名册补齐：懒建，平时门诊链路一条补人请求都不发。 */
+    public NurseRosterTopUpService nurseRosterTopUp() {
+        NurseRosterTopUpService s = this.nurseRosterTopUp;
+        if (s == null) {
+            synchronized (this) {
+                if (nurseRosterTopUp == null) {
+                    nurseRosterTopUp = new NurseRosterTopUpService(props, new JsonHttp(props.getBaseUrl()));
+                }
+                s = nurseRosterTopUp;
             }
         }
         return s;

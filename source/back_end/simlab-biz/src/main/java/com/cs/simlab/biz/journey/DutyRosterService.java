@@ -56,6 +56,22 @@ public final class DutyRosterService {
     private final BizSimProperties props;
     private final JsonHttp http;
     private final AuthClient auth;
+    /**
+     * 排班闸门：总值班是「第一个写的人」，但重跑、或门诊先铺过之后，
+     * 同一个人身上可能已经压着门诊/在岗班。写之前先看他这一天还有没有空，
+     * 别让 HIS 用「时间重叠」把整条线拒回来。
+     */
+    private final RosterGate gate;
+
+    /**
+     * 全院数据范围的读取人（医务调配员）：总值班的候选人是全院各科医生，
+     * 归口排班员只读得到自己科，靠他才能看到候选人在本科室的门诊/在岗班。
+     */
+    private volatile RoleSession wideReader;
+
+    public void setWideReader(RoleSession session) {
+        this.wideReader = session;
+    }
 
     /** 排班账号按「账号 + 角色 + 科室」缓存：一条线的排班与审核共用同一批登录。 */
     private final Map<String, RoleSession> sessions = new HashMap<>();
@@ -68,6 +84,8 @@ public final class DutyRosterService {
         this.props = props;
         this.http = http;
         this.auth = auth;
+        this.gate = new RosterGate(http);
+        this.gate.setArbiter(RosterArbiter.of(props));
     }
 
     public Map<String, Object> status() {
@@ -157,6 +175,22 @@ public final class DutyRosterService {
         }
         out.put("registrar", reg.realName() + "（" + cfg.getRoleCode() + "@" + cfg.getDeptId() + "）");
 
+        // 读「这个人今天还有没有空」的账号：归口科室的排班账号只读得到本科室，
+        // 所以先挂上审核账号（多是医务/院感，全院范围），读不动再退回排班账号
+        List<RoleSession> readers = new ArrayList<>(3);
+        if (wideReader != null && wideReader.token() != null && !wideReader.token().isBlank()) {
+            readers.add(wideReader);
+        }
+        try {
+            readers.add(session(cfg.getAuditor(), cfg.getAuditorRole(),
+                    cfg.getAuditorDeptId() == null ? 0 : cfg.getAuditorDeptId()));
+        } catch (Exception e) {
+            log.debug("审核账号登不上，占用改由排班账号读：{}", e.getMessage());
+        }
+        readers.add(reg);
+        gate.setShiftReaders(readers);
+        gate.warmUp();
+
         // 1) 该账号能不能管这条线：HIS 的 /dutyType/list 会带 manageable 标记，直接照抄它的判断
         JsonNode type = null;
         CallResult types = http.get("/system/dutyType/list", reg.token());
@@ -205,6 +239,11 @@ public final class DutyRosterService {
         int failed = 0;
         int reused = 0;
         int submitted = 0;
+        // 让位：人在，但这一天已经被别的班占着（门诊/在岗/夜班后休息），换下一个人
+        int blocked = 0;
+        // 真正读到占用、做过预判的次数：0 说明闸门没取到数（权限/班次字典），别当成「没有冲突」
+        int checked = 0;
+        List<String> blockedWhy = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         List<Long> pendingAudit = new ArrayList<>();
         Map<Long, Integer> load = new HashMap<>();
@@ -260,17 +299,54 @@ public final class DutyRosterService {
                 long id = 0;
                 String lastError = null;
                 for (Candidate c : attempts) {
+                    // 写之前先自己判一遍：这个人这一天身上已经压着门诊/在岗/别的值班，
+                    // 这一条发出去只会换回一句「时间重叠」，还占掉一次日志。
+                    // dryRun 也判（只读不写），这样预演就能看到「会跳过谁」，而不是把冲突留到真跑
+                    RosterGate.Day day = null;
+                    if (c.deptId() > 0 && post.shiftId() > 0) {
+                        day = gate.day(readers, c.deptId(), LocalDate.parse(date));
+                        if (day != null) {
+                            checked++;
+                        }
+                        String why = day == null ? null : day.blockedBy(c.employeeId(), post.shiftId());
+                        if (why != null) {
+                            // 换下一个人：人不够才叫缺人，人够只是排错了对象
+                            blocked++;
+                            if (blockedWhy.size() < 3) {
+                                blockedWhy.add(c.name() + " " + date + "：" + why);
+                            }
+                            lastError = "在岗/休息冲突：" + why;
+                            continue;
+                        }
+                    }
                     if (dryRun) {
                         pick = c;
+                        if (day != null) {
+                            // 预演也要记：同一天同一个人的第二个位（夜班）不能被当成人还在
+                            day.markBusy(c.employeeId(), post.shiftId());
+                        }
                         break;
                     }
                     CallResult up = upsert(reg.token(), post, c.employeeId(), date);
                     if (up.bizCode() == 200) {
                         pick = c;
                         id = up.data().path("id").asLong(0);
+                        if (day != null) {
+                            day.markBusy(c.employeeId(), post.shiftId());
+                        }
                         break;
                     }
+                    // 被拒也分种类：越权该换审核/管理账号，撞班该换人，剩下的只记一次
+                    RosterGate.Verdict verdict = gate.verdict(up.bizCode(), up.message(),
+                            "总值班 " + date + " " + post.name() + " 医生 " + c.name()
+                                    + " 科室 " + c.deptId());
                     lastError = up.message();
+                    if (verdict.giveUpPerson()) {
+                        blocked++;
+                        if (blockedWhy.size() < 3) {
+                            blockedWhy.add(c.name() + " " + date + "：" + up.message());
+                        }
+                    }
                 }
                 if (pick == null) {
                     failed++;
@@ -338,8 +414,19 @@ public final class DutyRosterService {
         out.put("failed", failed);
         out.put("submitted", submitted);
         out.put("reused", reused);
+        out.put("blocked", blocked);
+        out.put("checked", checked);
+        if (!blockedWhy.isEmpty()) {
+            out.put("blockedSample", blockedWhy);
+        }
         out.put("published", published);
         out.put("auditFailed", auditFailed);
+        if (blocked > 0) {
+            // 让位是正常现象（人身上有别班），单独一行，别混进 failed 里吓人
+            log.info("总值班 {} 让位 {} 人次：{}", out.get("lineName"), blocked, blockedWhy);
+        }
+        log.info("总值班 {} 结束：写 {} 跳 {} 让位 {} 预判 {} 失败 {}",
+                out.get("lineName"), created, skipped, blocked, checked, failed);
         if (!errors.isEmpty()) {
             out.put("errors", errors);
         }
@@ -369,7 +456,8 @@ public final class DutyRosterService {
                     n.path("id").asLong(),
                     n.path("postName").asText(""),
                     start.startsWith("18") ? 2 : 1,
-                    n.path("roleType").asInt(1)));
+                    n.path("roleType").asInt(1),
+                    n.path("shiftId").asLong(0)));
         }
         out.sort(Comparator.comparingInt(DutyPost::shiftType).thenComparingInt(DutyPost::roleType));
         return out;
@@ -405,7 +493,7 @@ public final class DutyRosterService {
                         && cfg.getExcludeEmployeeIds().contains(id)) {
                     continue;
                 }
-                out.add(new Candidate(id, name, n.path("positionName").asText("")));
+                out.add(new Candidate(id, name, n.path("positionName").asText(""), n.path("deptId").asLong(0)));
             }
         }
         return out;
@@ -524,19 +612,21 @@ public final class DutyRosterService {
     private record Existing(long id, int status) {
     }
 
-    private record DutyPost(long id, String name, int shiftType, int roleType) {
+    private record DutyPost(long id, String name, int shiftType, int roleType, long shiftId) {
         boolean night() {
             return shiftType == 2;
         }
     }
 
-    private record Candidate(long employeeId, String name, String positionName, boolean reshuffled) {
-        Candidate(long employeeId, String name, String positionName) {
-            this(employeeId, name, positionName, false);
+    /** 候选人：带科室，是因为「这个人今天还有没有空」要按他自己科室的出勤事实去查。 */
+    private record Candidate(long employeeId, String name, String positionName, long deptId,
+                             boolean reshuffled) {
+        Candidate(long employeeId, String name, String positionName, long deptId) {
+            this(employeeId, name, positionName, deptId, false);
         }
 
         Candidate withReshuffled(boolean value) {
-            return new Candidate(employeeId, name, positionName, value);
+            return new Candidate(employeeId, name, positionName, deptId, value);
         }
     }
 }

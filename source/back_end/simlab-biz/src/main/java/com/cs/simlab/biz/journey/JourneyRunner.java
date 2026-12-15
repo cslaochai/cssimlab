@@ -488,32 +488,182 @@ public final class JourneyRunner {
             }
         }
         if (withLab) {
-            MasterDataService.Item item = master.labItem(pool.one("admin"));
-            if (item != null) {
-                ArrayNode arr = b.putArray("laboratoryApplies");
+            ArrayNode arr = b.putArray("laboratoryApplies");
+            for (MasterDataService.PriceItem item : pickLabItems()) {
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
-                it.put("specimenType", "静脉血");
+                it.put("itemName", item.name());
+                it.put("specimenType", specimenOf(item.name()));
                 it.put("purpose", profile.labPurpose());
                 it.put("clinicalDiagnosis", s.diagnosis);
-                it.put("isFasting", 1);
+                it.put("isFasting", isFastingOf(item.name()));
                 it.put("isEmergency", 0);
             }
         }
         if (withInspection) {
-            MasterDataService.Item item = master.inspectionItem(pool.one("admin"));
-            if (item != null) {
-                ArrayNode arr = b.putArray("inspectionApplies");
+            ArrayNode arr = b.putArray("inspectionApplies");
+            for (MasterDataService.PriceItem item : pickInspectionItems()) {
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
-                // 检查项目配置的是胸部正位片，部位就跟着项目走，别写「腹部」却拍了胸片
-                it.put("bodyPart", "胸部");
+                it.put("itemName", item.name());
+                // 部位跟着选中的项目走，别写「腹部」却开了胸片
+                it.put("bodyPart", bodyPartOf(item.name()));
                 it.put("purpose", profile.inspectionPurpose());
                 it.put("clinicalDiagnosis", s.diagnosis);
                 it.put("isEmergency", 0);
             }
         }
         return b;
+    }
+
+    /**
+     * 检验开单：常规两项（血/尿）打底，再按概率叠一生化项和一项专项。
+     *
+     * <p>三甲门诊的检验不是「查个血常规」——血常规+尿常规+肝肾功/血糖是基本盘，
+     * 有指征再上心肌酶、凝血、糖化。开单结构决定了次均费用，这一层不铺开，
+     * 后面的记账和结算再真实也撑不起来。
+     */
+    private List<MasterDataService.PriceItem> pickLabItems() {
+        List<MasterDataService.PriceItem> complete = master.labPool(pool.one("admin"));
+        List<MasterDataService.PriceItem> out = new ArrayList<>();
+        if (complete.isEmpty()) {
+            MasterDataService.Item fallback = master.labItem(pool.one("admin"));
+            if (fallback != null) {
+                out.add(new MasterDataService.PriceItem(fallback.id(), "血常规", "", new BigDecimal("25")));
+            }
+            return out;
+        }
+        List<MasterDataService.PriceItem> routine = band(complete, 0, 40);
+        List<MasterDataService.PriceItem> bio = band(complete, 40, 200);
+        List<MasterDataService.PriceItem> special = band(complete, 200, Integer.MAX_VALUE);
+        out.addAll(sample(routine, 2));
+        if (!bio.isEmpty() && random.nextDouble() < 0.70) {
+            out.add(bio.get(random.nextInt(bio.size())));
+        }
+        if (!special.isEmpty() && random.nextDouble() < 0.12) {
+            out.add(special.get(random.nextInt(special.size())));
+        }
+        return out;
+    }
+
+    /**
+     * 检查开单：按 60% 的就诊检查率开一项，普通影像（DR/彩超）与 CT/MR 按 3:1 出。
+     *
+     * <p>三甲门诊检查率本来就在四到五成，全开和全不开都不像真账；一次只开一张检查单，
+     * 医技那一段报到-检查-报告-审核才不会留半截在「待检查」。
+     */
+    private List<MasterDataService.PriceItem> pickInspectionItems() {
+        List<MasterDataService.PriceItem> complete = master.inspectionPool(pool.one("admin"));
+        List<MasterDataService.PriceItem> out = new ArrayList<>();
+        if (complete.isEmpty()) {
+            MasterDataService.Item fallback = master.inspectionItem(pool.one("admin"));
+            if (fallback != null) {
+                out.add(new MasterDataService.PriceItem(fallback.id(), "胸部正位片", "", new BigDecimal("80")));
+            }
+            return out;
+        }
+        if (random.nextDouble() >= 0.60) {
+            return out;
+        }
+        List<MasterDataService.PriceItem> plain = band(complete, 0, 300);
+        List<MasterDataService.PriceItem> advanced = band(complete, 300, Integer.MAX_VALUE);
+        boolean useAdvanced = !advanced.isEmpty() && random.nextDouble() < 0.25;
+        List<MasterDataService.PriceItem> from = useAdvanced ? advanced : plain;
+        if (from.isEmpty()) {
+            from = complete;
+        }
+        out.add(from.get(random.nextInt(from.size())));
+        return out;
+    }
+
+    private List<MasterDataService.PriceItem> band(List<MasterDataService.PriceItem> complete, int low, int high) {
+        List<MasterDataService.PriceItem> out = new ArrayList<>();
+        for (MasterDataService.PriceItem it : complete) {
+            double price = it.price().doubleValue();
+            if (price >= low && price < high) {
+                out.add(it);
+            }
+        }
+        return out;
+    }
+
+    private List<MasterDataService.PriceItem> sample(List<MasterDataService.PriceItem> from, int count) {
+        List<MasterDataService.PriceItem> out = new ArrayList<>();
+        if (from.isEmpty()) {
+            return out;
+        }
+        java.util.List<MasterDataService.PriceItem> bag = new ArrayList<>(from);
+        java.util.Collections.shuffle(bag, random);
+        for (int i = 0; i < count && i < bag.size(); i++) {
+            out.add(bag.get(i));
+        }
+        return out;
+    }
+
+    private String specimenOf(String itemName) {
+        if (itemName.contains("尿")) {
+            return "尿液";
+        }
+        if (itemName.contains("便") || itemName.contains("粪")) {
+            return "粪便";
+        }
+        if (itemName.contains("痰")) {
+            return "痰液";
+        }
+        return "静脉血";
+    }
+
+    private int isFastingOf(String itemName) {
+        return itemName.contains("血糖") || itemName.contains("血脂") || itemName.contains("肝功")
+                || itemName.contains("肾功") || itemName.contains("生化") ? 1 : 0;
+    }
+
+    private String bodyPartOf(String itemName) {
+        String[][] map = {
+                {"胸", "胸部"}, {"肺", "胸部"}, {"心", "心脏"}, {"冠", "心脏"},
+                {"腹", "腹部"}, {"肝胆", "腹部"}, {"脾", "腹部"}, {"胰", "腹部"}, {"肾", "腹部"},
+                {"颅", "颅脑"}, {"脑", "颅脑"}, {"头", "颅脑"},
+                {"颈", "颈部"}, {"甲状腺", "颈部"}, {"喉", "颈部"},
+                {"乳腺", "乳腺"}, {"盆腔", "盆腔"}, {"子宫", "盆腔"}, {"前列腺", "盆腔"},
+                {"脊柱", "脊柱"}, {"腰", "脊柱"}, {"骨", "四肢"}, {"关节", "四肢"}, {"膝", "四肢"},
+        };
+        for (String[] pair : map) {
+            if (itemName.contains(pair[0])) {
+                return pair[1];
+            }
+        }
+        return "胸部";
+    }
+
+    /**
+     * 检查所见随项目走：胸部 DR 写肺纹理、腹部彩超写回声、心电图写心律。
+     *
+     * <p>报告模板不跟项目挂钩时，腹部彩超的记录上会挂出一段「双肺野清晰」，
+     * 这种穿帮比数字少更致命。
+     *
+     * @return [检查方法, 检查所见, 检查结论, 报告正文]
+     */
+    private String[] inspectionNarrative(String itemName) {
+        String method = itemName == null || itemName.isBlank() ? "胸部正位 DR" : itemName;
+        String part = bodyPartOf(method);
+        if (method.contains("心电")) {
+            String finding = "窦性心律，心率 76 次/分，各导联未见明显 ST-T 改变";
+            return new String[]{method, finding, "窦性心律，未见明显异常",
+                    finding + "。\n结论：窦性心律，未见明显异常心电图。"};
+        }
+        if (method.contains("超声") || method.contains("彩超")) {
+            String finding = part + "各脏器大小形态正常，实质回声均匀，未见明显占位性病变，血流信号未见异常";
+            return new String[]{method, finding, part + "超声未见明显异常",
+                    finding + "。\n结论：" + part + "超声未见明显异常。"};
+        }
+        if (method.contains("CT") || method.contains("MR") || method.contains("核磁")) {
+            String finding = part + "平扫未见明显异常密度影，中线结构居中，各叶各段支气管通畅，纵隔内未见肿大淋巴结";
+            return new String[]{method, finding, part + "平扫未见明显异常",
+                    finding + "。\n结论：" + part + "平扫未见明显异常。"};
+        }
+        String finding = part + "未见明显实质性病变，心影大小形态正常，双侧膈面光滑，肋膈角锐利";
+        return new String[]{method, finding, part + "未见明显异常",
+                finding + "。\n结论：" + part + "未见明显异常。"};
     }
 
     /**
@@ -984,6 +1134,9 @@ public final class JourneyRunner {
         }
         long recordId = rows.get(0).path("id").asLong();
         s.executionId = recordId;
+        String examItemName = rows.get(0).path("itemName").asText(
+                rows.get(0).path("inspectionItemName").asText(""));
+        String[] narrative = inspectionNarrative(examItemName);
 
         CallResult checkIn = http.post("/medicaltech/inspection/checkIn?recordId=" + recordId,
                 inspection.token(), "{}");
@@ -1000,8 +1153,8 @@ public final class JourneyRunner {
         ObjectNode exec = http.mapper().createObjectNode();
         exec.put("recordId", recordId);
         exec.put("executeBy", inspection.realName());
-        exec.put("resultDescription", "双肺野清晰，肺纹理走行自然，未见明显实质性病变；心影大小形态正常");
-        exec.put("resultConclusion", "胸部未见明显异常");
+        exec.put("resultDescription", narrative[1]);
+        exec.put("resultConclusion", narrative[2]);
         exec.put("suggestions", "结合临床，必要时复查");
         exec.put("pin", props.getJourney().getSignPin());
         // 放射检查的报告由诊断医师在放射诊断工作站书写，技师只负责「拍片完成」
@@ -1016,9 +1169,9 @@ public final class JourneyRunner {
         }
         ObjectNode rep = http.mapper().createObjectNode();
         rep.put("recordId", recordId);
-        rep.put("examMethod", "胸部正位 DR");
-        rep.put("reportContent", "双肺野清晰，肺纹理走行自然，未见明显实质性病变。心影大小形态正常，纵隔居中，双侧膈面光滑，肋膈角锐利。");
-        rep.put("conclusion", "胸部未见明显异常");
+        rep.put("examMethod", narrative[0]);
+        rep.put("reportContent", narrative[3]);
+        rep.put("conclusion", narrative[2]);
         rep.put("suggestions", "结合临床，必要时复查");
         rep.put("positiveFlag", 0);
         rep.put("isCritical", 0);
@@ -1145,10 +1298,15 @@ public final class JourneyRunner {
         return ready;
     }
 
-    /** 每条处方开几味：一味居多，两味次之，三味少见（真实门诊的常见组合）。 */
+    /**
+     * 每条处方开几味：两味为主，一味少见，三味占两成半。
+     *
+     * <p>以前一味占 55%，处方均额只有 57 元；三甲门诊处方通常两到三味、均额 130-180 元，
+     * 这个分布不调，药占比和次均费用都立不住。
+     */
     private int drugCount() {
         double roll = random.nextDouble();
-        return roll < 0.55 ? 1 : (roll < 0.88 ? 2 : 3);
+        return roll < 0.15 ? 1 : (roll < 0.75 ? 2 : 3);
     }
 
     private List<MasterDataService.Drug> pick(List<MasterDataService.Drug> pool, int n) {

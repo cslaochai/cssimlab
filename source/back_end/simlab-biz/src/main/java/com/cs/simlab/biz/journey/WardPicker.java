@@ -1,11 +1,12 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.persona.DeptProfile;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 选病区：按空床数加权随机，优先本科室，绝不「永远取列表里第一个有空床的」。
@@ -69,7 +70,7 @@ public final class WardPicker {
         if (candidates.isEmpty()) {
             return null;
         }
-        int hit = ThreadLocalRandom.current().nextInt(total);
+        int hit = SimRand.r().nextInt(total);
         for (int i = 0; i < candidates.size(); i++) {
             hit -= weights.get(i);
             if (hit < 0) {

@@ -64,6 +64,10 @@ cs-sim:
       username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
     - role: nurse2
       username: kangqindan     # 心血管内科 护士（双人核对里的第二人，必须与第一人不同）
+    # 门诊输液站归「门诊输液护士(10056)」岗位（护士角色拆分后 10014 住院护士已收回 2180 权限），
+    # 输液仿真接单/分座/皮试/巡视/结束都用这个岗位的会话；陆伟斌在门诊部(19580096)多挂一行 46 岗位（sql556）。
+    - role: infusionnurse
+      username: luweibin       # 门诊输液护士（medtech:infusion:*，接单签到/分座/皮试/巡视/结束）
     # 设备共享调配换机动线：病区护士申请 → 护士长审批 → 设备科发放
     - role: assetnurse
       username: denghui        # 神经内科 护士（发起借用申请 asset:deviceRental:apply）

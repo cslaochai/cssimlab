@@ -1,25 +1,46 @@
 package com.cs.simlab.biz.journey;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.auth.AuthClient;
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
 
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.LinkedHashSet;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -316,11 +337,11 @@ public final class NurseRosterTopUpService {
         body.put("userType", 1);
         body.put("status", 1);
         body.put("empType", 2);
-        int gender = ThreadLocalRandom.current().nextInt(10) < 8 ? 2 : 1;
+        int gender = SimRand.r().nextInt(10) < 8 ? 2 : 1;
         body.put("gender", gender);
         // 员工档案的身份证号必填（HIS 侧服务层强校验），护士补员不带给 400
         body.put("idCard", PersonaFactory.idCardForStaff(gender));
-        body.put("title", TITLES[ThreadLocalRandom.current().nextInt(TITLES.length)]);
+        body.put("title", TITLES[SimRand.r().nextInt(TITLES.length)]);
         body.put("position", POSITION_NURSE);
         body.put("phone", nextPhone());
         body.put("education", EDUCATION_COLLEGE);
@@ -371,7 +392,7 @@ public final class NurseRosterTopUpService {
 
     /** 生成一个不与现有重名的姓名；组合撞名时名后拼序号兜底。 */
     private String nextName(Set<String> existingNames) {
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        Random rnd = SimRand.r();
         for (int attempt = 0; attempt < 40; attempt++) {
             String surname = SURNAMES[rnd.nextInt(SURNAMES.length)];
             String given = GIVEN_NAMES[rnd.nextInt(GIVEN_NAMES.length)];
@@ -393,10 +414,10 @@ public final class NurseRosterTopUpService {
     }
 
     private String nextPhone() {
-        String prefix = PHONE_PREFIX[ThreadLocalRandom.current().nextInt(PHONE_PREFIX.length)];
+        String prefix = PHONE_PREFIX[SimRand.r().nextInt(PHONE_PREFIX.length)];
         StringBuilder sb = new StringBuilder(prefix);
         for (int i = 0; i < 8; i++) {
-            sb.append(ThreadLocalRandom.current().nextInt(10));
+            sb.append(SimRand.r().nextInt(10));
         }
         return sb.toString();
     }

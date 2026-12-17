@@ -12,6 +12,8 @@
  */
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.JourneyRunner;
 import com.cs.simlab.biz.journey.MasterDataService;
@@ -480,9 +482,9 @@ public final class EdgeScenarios {
         c.age = DeptProfile.ageOf(c.persona.birthDate());
         c.profile = DeptProfile.of(c.deptName);
         c.allergy = AllergyFactory.of(c.persona);
-        c.visit = c.profile.visit(c.persona.gender(), java.util.concurrent.ThreadLocalRandom.current());
+        c.visit = c.profile.visit(c.persona.gender(), SimRand.r());
         c.vitals = Vitals.of(c.persona.birthDate(), c.persona.gender(), c.visit.diagnosis().contains("炎")
-                || c.visit.diagnosis().contains("感染"), java.util.concurrent.ThreadLocalRandom.current());
+                || c.visit.diagnosis().contains("感染"), SimRand.r());
         ObjectNode p = this.http.mapper().createObjectNode();
         p.put("patientName", c.persona.name());
         p.put("gender", c.persona.gender());

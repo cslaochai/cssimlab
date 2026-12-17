@@ -1,5 +1,7 @@
 package com.cs.simlab.persist;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.cs.simlab.persist.entity.SimDeviceEvent;
 import com.cs.simlab.persist.entity.SimDeviceProfile;
@@ -23,7 +25,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 仿真留痕持久化服务。
@@ -221,6 +222,11 @@ public class SimPersistService {
                     .lt("start_time", threshold);
             if (bizType != null && !bizType.isBlank()) {
                 qw.eq("biz_type", bizType);
+            } else {
+                // 住院是跨天长流程：不走 30 分钟短链路清理，只按 72 小时长阈值回收（否则每次重启都会把
+                // 在院患者实例一律打成中断遗留，HIS 侧在院的人再没人推进出院——历史上就是这么攒出一批
+                // 「全是今天入院、永远不出院」的存量患者）。
+                qw.ne("biz_type", "INPATIENT");
             }
             List<SimRunInstance> stale = instanceMapper.selectList(qw);
             for (SimRunInstance inst : stale) {
@@ -607,7 +613,7 @@ public class SimPersistService {
 
     private String genRunNo(String bizType) {
         String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
-        int rand = ThreadLocalRandom.current().nextInt(1000, 9999);
+        int rand = SimRand.r().nextInt(1000, 9999);
         return "SIM-" + safe(bizType) + "-" + ts + "-" + rand;
     }
 

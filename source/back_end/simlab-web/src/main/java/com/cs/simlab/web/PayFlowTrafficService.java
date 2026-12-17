@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -15,7 +17,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -352,7 +353,7 @@ public class PayFlowTrafficService {
     }
 
     private static Recipe pickFrom(List<Recipe> pool) {
-        return pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+        return pool.get(SimRand.r().nextInt(pool.size()));
     }
 
     /**
@@ -450,7 +451,7 @@ public class PayFlowTrafficService {
             return List.of();
         }
         // 铺底一千多家，全用没意义还会把流量摊薄到看不见；挑一批代表，定期换
-        java.util.Collections.shuffle(merchants, new java.util.Random());
+        java.util.Collections.shuffle(merchants, SimRand.r());
 
         List<Recipe> recipes = new ArrayList<>();
         var seen = new java.util.HashSet<String>();
@@ -560,9 +561,9 @@ public class PayFlowTrafficService {
                 lastError = "台账里没有生效的境内商户，国内本币单造不出来";
                 return 0;
             }
-            merchantNo = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+            merchantNo = pool.get(SimRand.r().nextInt(pool.size()));
         }
-        long amountMinor = ThreadLocalRandom.current().nextLong(recipe.minMinor(), recipe.maxMinor() + 1);
+        long amountMinor = SimRand.r().nextLong(recipe.minMinor(), recipe.maxMinor() + 1);
         // 最小单位是整数，按 10 取整只是让金额看起来像人出的价，不影响账务
         amountMinor = Math.max(recipe.minMinor(), amountMinor / 10 * 10);
 
@@ -634,7 +635,7 @@ public class PayFlowTrafficService {
 
     /** 买家号按境外钱包/卡组织的习惯出，同一买家不重复用同一串，图和明细都能看出是散客 */
     private static String buyerId() {
-        return "2088" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
+        return "2088" + String.format("%08d", SimRand.r().nextInt(100_000_000));
     }
 
     /**
@@ -647,7 +648,7 @@ public class PayFlowTrafficService {
     private void waitBuyerPay() {
         int min = Math.max(0, props.getPayFlow().getBuyerPayMinMs());
         int max = Math.max(min, props.getPayFlow().getBuyerPayMaxMs());
-        int ms = min == max ? min : ThreadLocalRandom.current().nextInt(min, max + 1);
+        int ms = min == max ? min : SimRand.r().nextInt(min, max + 1);
         if (ms <= 0) {
             return;
         }

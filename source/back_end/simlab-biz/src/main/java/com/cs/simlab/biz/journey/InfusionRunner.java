@@ -1,27 +1,46 @@
 package com.cs.simlab.biz.journey;
 
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.biz.persona.AllergyFactory;
+import java.util.Random;
 import com.cs.simlab.biz.persona.Persona;
+import java.util.Random;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
 
+import java.util.Random;
 import java.math.BigDecimal;
+import java.util.Random;
 import java.net.URLEncoder;
+import java.util.Random;
 import java.nio.charset.StandardCharsets;
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.time.Period;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 门诊输液室（M10）一条护理过程：
@@ -1052,12 +1071,11 @@ public final class InfusionRunner {
 
     // ── 工具 ─────────────────────────────────────────────────
 
-    /** 输液护士：优先配置账号对应的人；多岗位池里按科室取，避免拿到别科护士被数据范围拒。 */
+    /** 输液护士：门诊输液护士(10056) 岗位——medtech:infusion:* 只授给它；旧 10014 住院护士仅作兜底。 */
     private RoleSession nurseSession() {
-        for (RoleSession s : pool.all("nurse")) {
-            if (cfg.getNurseDeptId() != null && s.deptId() == cfg.getNurseDeptId()) {
-                return s;
-            }
+        RoleSession infusionNurse = pool.one("infusionnurse");
+        if (infusionNurse != null) {
+            return infusionNurse;
         }
         return pool.one("nurse");
     }

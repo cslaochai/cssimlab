@@ -1,5 +1,7 @@
 package com.cs.simlab.biz.persona;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.persona.RegionTable.Region;
 
 import java.time.LocalDate;
@@ -8,7 +10,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 造人：按人口分布抽年龄、性别、姓名，再拼出一个**校验位正确**的 18 位身份证号。
@@ -298,7 +299,7 @@ public final class PersonaFactory {
     }
 
     public static Persona next() {
-        return next(ThreadLocalRandom.current());
+        return next(SimRand.r());
     }
 
     public static Persona next(Random r) {
@@ -313,7 +314,7 @@ public final class PersonaFactory {
      * 真实医院里会被当成数据错乱。既然科室不换，人就得在科室收治的年龄段里挑。
      */
     public static Persona next(int minAge, int maxAge) {
-        Random r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         int gender = r.nextInt(100) < 51 ? 1 : 2;
         int age = minAge + r.nextInt(Math.max(1, maxAge - minAge + 1));
         return build(r, gender, LocalDate.now().minusYears(age).minusDays(r.nextInt(365)));
@@ -327,7 +328,7 @@ public final class PersonaFactory {
      * 身份证生日，所以顺序必须是先定科室、再定时辰八字，最后拼身份证。
      */
     public static Persona forDept(String deptName) {
-        Random r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         DeptProfile profile = DeptProfile.of(deptName);
         int gender = r.nextInt(100) < profile.malePercent() ? 1 : 2;
         LocalDate birth = profile.birthDate(r);
@@ -443,7 +444,7 @@ public final class PersonaFactory {
      * 生日与第 17 位奇偶都跟性别对齐，不是随手拼的 18 位数字。
      */
     public static String idCardForStaff(int gender) {
-        Random r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         LocalDate birth = LocalDate.now().minusYears(25 + r.nextInt(36)).minusDays(r.nextInt(365));
         return idCard(r, birth, gender == 0 ? 1 : gender, "430104");
     }

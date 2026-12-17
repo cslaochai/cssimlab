@@ -213,7 +213,7 @@ public class InfusionService {
         // HIS 不在线时 init 会「成功」但岗位池是空的；只判 pool!=null 会把这种半初始化当成就绪，
         // 后面每一次都报「缺收费员」。这里按实际岗位判断，缺了强制重建一次。
         boolean missing = journey.pool() == null || journey.masterData() == null
-                || journey.pool().one("cashier") == null || nurseSession() == null;
+                || journey.pool().one("cashier") == null || journey.pool().one("infusionnurse") == null;
         if (missing) {
             log.info("门诊输液首次启动，先初始化岗位与号源池");
             journey.init(true);
@@ -482,7 +482,7 @@ public class InfusionService {
         }
         var nurse = nurseSession();
         if (nurse == null) {
-            out.put("error", "缺输液护士岗位（10014）");
+            out.put("error", "缺门诊输液护士岗位（10056）");
             return out;
         }
         CallResult r = http.get("/medicaltech/infusionRoom/board", nurse.token());
@@ -527,12 +527,12 @@ public class InfusionService {
     }
 
     private com.cs.simlab.biz.journey.RoleSession nurseSession() {
-        BizSimProperties.Infusion cfg = props.getInfusion();
-        for (var s : journey.pool().all("nurse")) {
-            if (cfg.getNurseDeptId() != null && s.deptId() == cfg.getNurseDeptId()) {
-                return s;
-            }
+        // 门诊输液护士(10056，岗位挂在门诊部 19580096)：medtech:infusion:* 只授给这个岗位
+        var infusionNurse = journey.pool().one("infusionnurse");
+        if (infusionNurse != null) {
+            return infusionNurse;
         }
+        // 兜底：旧口径的住院护士(10014)，仅当 HIS 仍给它授了输液站权限时可用
         return journey.pool().one("nurse");
     }
 

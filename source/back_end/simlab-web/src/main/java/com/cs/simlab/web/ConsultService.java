@@ -1,32 +1,59 @@
 package com.cs.simlab.web;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.biz.journey.ConsultActor;
+import java.util.Random;
 import com.cs.simlab.biz.journey.ConsultActor.Act;
+import java.util.Random;
 import com.cs.simlab.biz.journey.RolePool;
+import java.util.Random;
 import com.cs.simlab.biz.journey.RoleSession;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
+import java.util.Random;
 import org.springframework.stereotype.Service;
 
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.time.LocalDateTime;
+import java.util.Random;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 import java.util.ArrayDeque;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.Collections;
+import java.util.Random;
 import java.util.Deque;
+import java.util.Random;
 import java.util.HashSet;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.LinkedHashSet;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 普通科间 / 药学 / 其他专科会诊闭环状态机。
@@ -280,7 +307,7 @@ public class ConsultService {
         if (budget <= 0) {
             return 0;
         }
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        Random rnd = SimRand.r();
         if (c.getApplyChance() < 1.0 && rnd.nextDouble() >= Math.max(0.0, c.getApplyChance())) {
             return 0;
         }

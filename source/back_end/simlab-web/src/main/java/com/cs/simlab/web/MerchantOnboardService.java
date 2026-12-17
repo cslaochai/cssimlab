@@ -1,19 +1,34 @@
 package com.cs.simlab.web;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Random;
 import jakarta.annotation.PreDestroy;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
+import java.util.Random;
 import org.springframework.stereotype.Service;
 
+import java.util.Random;
 import java.time.LocalDateTime;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -268,7 +283,7 @@ public class MerchantOnboardService {
      * 不造出 0.9% 这种一眼假的组合。
      */
     private ObjectNode buildApplication() {
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        Random rnd = SimRand.r();
         String countryCode = pickCountry(rnd);
         Market market = MARKETS.get(countryCode);
         Industry industry = INDUSTRIES.get(rnd.nextInt(INDUSTRIES.size()));
@@ -314,12 +329,12 @@ public class MerchantOnboardService {
         return List.copyOf(list);
     }
 
-    private static String pickCountry(ThreadLocalRandom rnd) {
+    private static String pickCountry(Random rnd) {
         return WEIGHTED_COUNTRIES.get(rnd.nextInt(WEIGHTED_COUNTRIES.size()));
     }
 
     /** 固定手续费按结算币种的最小单位给：日元、韩元、印尼盾这类零小数币种要按整数档。 */
-    private static long fixedFee(String currency, ThreadLocalRandom rnd) {
+    private static long fixedFee(String currency, Random rnd) {
         return switch (currency) {
             case "JPY" -> new long[]{30, 50}[rnd.nextInt(2)];
             case "KRW" -> new long[]{300, 400, 500}[rnd.nextInt(3)];

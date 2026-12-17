@@ -314,10 +314,11 @@ cs-sim:
   inpatient-ward:
     enabled: true                 # 打开后按轮次自动收人推进（在院上限 3、每轮新收 1，慢慢消化）
     watch-minutes: 2              # 状态机巡检间隔（分钟）
-    max-in-ward: 300              # 同时在院仿真患者上限（1900 张床的三甲，仿真只压一部分当样本）
-    new-admit-per-round: 8        # 每轮最多新收几位（住院部日均新收 200+，样本池按 8/轮爬上 300）
+    max-in-ward: 600              # 同时在院仿真患者上限（1900 张床的三甲，仿真只压一部分当样本）
+    new-admit-per-round: 8        # 每轮最多新收几位（入院时间按计划住院日回填，错峰分布在最近 1~45 天）
     min-stage-gap-minutes: 2      # 相邻阶段最小间隔（仿真压缩口径）
-    discharge-after-hours: 192    # 入院满 192 小时（8 天）才结算出院，对齐三甲平均住院日 8~8.5 天
+    discharge-after-hours: 192    # 旧上下文兜底：无计划出院时刻时按入院满 192 小时出院（新患者按科室/临床路径随机住院日）
+    discharge-prep-lead-hours: 12 # 计划出院前 12 小时走出院预审 → 出院评估签名 → 出院记录，到点结算出院
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
     daily-charge-enabled: true    # 在院患者每天自动补床日费（床位/护理/诊查/药品/检查影像）
@@ -366,6 +367,46 @@ cs-sim:
     post-icu-discharge-min-minutes: 5
     post-icu-discharge-max-minutes: 7
     cooldown-minutes: 10
+
+  # ───────────── 日间手术闭环：预约登记 → 术前评估 → 手术安排 → 完成手术 → 术后观察 → 离院 → 随访 ─────────────
+  # 全程用真实岗位账号走 HIS 接口：开单/评估/安排/完成用本科室医生(10013)，离院/随访用本科室护士(10014/10021)，
+  # 系统管理员不参与写操作。每轮回读 HIS 单据按自带时间字段推进，重启接着原单继续。
+  day-surgery:
+    enabled: true
+    auto: true
+    tick-minutes: 2              # 巡检间隔：一轮推一档
+    first-delay-seconds: 45      # 启动后先推一轮
+    dept-ids:
+      - 19580013                 # 普通外科
+      - 19580020                 # 肝胆外科
+      - 19580030                 # 眼科
+    max-new-per-round: 1         # 单轮最多新开几张（各科轮转）
+    max-new-per-day: 6           # 每科每天最多新开几张（自然日重置）
+    max-open-per-dept: 12        # 每科同时在办上限
+    eval-dwell-minutes: 2        # 开单后多久做术前评估
+    arrange-dwell-minutes: 3     # 评估通过后多久安排手术
+    surgery-min-minutes: 45      # 手术时长下界
+    surgery-max-minutes: 90      # 手术时长上界
+    observe-minutes: 60          # 术后观察多久可登记离院（仿真压缩口径）
+    follow-delay-minutes: 10     # 离院后多久登记 24h 随访（仿真压缩口径）
+    cancel-ratio: 0.08           # 待评估单取消比例
+    eval-fail-ratio: 0.08        # 术前评估不通过比例（留在待评估可重评）
+    readmit-ratio: 0.05          # 非计划再入院比例
+    cooldown-minutes: 15         # 单步失败冷却
+
+  # ───────────── 床旁设备接入巡检：随机给在院患者接上床旁设备（输液泵共享池）─────────────
+  # 病区患者监护页上的床旁设备必须走 HIS 真链路：病区护士借用申请 → 护士长审批 → 设备科发放（自动绑到住院号，
+  # 监控页立刻出现该患者的泵与遥测）→ 出院或治疗结束 → 护士申请归还 → 设备科验收（解绑，泵回共享池）。
+  # 巡检每轮随缘挑几位在院、当前没有泵的患者发放；在用台数维持在一个小范围内（不会把共享池薅空）。
+  # 泵的上电/下机跟着 HIS 在用绑定走（BindWatcher 每 10 秒对账），这里只管业务单据。
+  bedside-watch:
+    enabled: true
+    interval-seconds: 60          # 巡检节拍（秒）
+    min-active: 2                 # 共享池里至少保持这么多台在用（低于就补）
+    max-active: 4                 # 同时挂在患者床旁的泵上限
+    assign-probability: 0.6       # 在用台数没到上限时，每轮尝试补 1~2 台的概率
+    min-hold-minutes: 20          # 一台泵至少用满多少分钟才会随机「治疗结束」归还
+    return-probability: 0.12      # 用满时长后，每轮随机让一位患者归还的概率
 
   # ───────────── 普通科间 / 药学 / 其他会诊闭环：受邀科室医师接诊 → 出结论 → 回写病历 ─────────────
   # 营养会诊走 nutrition 链路；这里只收口类别 1/3/4。接诊与完成都用受邀本科室医师会话，
@@ -1479,7 +1520,7 @@ cs-sim:
   infusion:
     auto-start: true             # 随进程自动开输液室（配合上面的 auto-start 一起用）
     nurse-dept-id: 19580005      # 输液室归口科室（处方由该科医生开、护士接单，HIS 按科室数据范围校验）
-    nurse-username: luweibin     # 心血管内科护士：medtech:infusion:*（接单签到/皮试/巡视/结束）
+    nurse-username: luweibin     # 门诊输液护士(10056)@门诊部19580096：medtech:infusion:*（接单签到/分座/皮试/巡视/结束）；552 拆岗后 10014 住院护士不再有该权限
     # 输液单来源是医生开的静滴处方：挂号 → 接诊 → 医生开方 → 缴费 → 输液站待接单队列签到。
     # 下面 with-treatment / treatment-item-* 是旧的「护士开治疗单、打卡计费」参数，已不再使用，
     # 保留只是让旧配置文件不报未知字段。

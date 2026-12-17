@@ -53,6 +53,8 @@ public final class InpatientWardActor {
     public static final String STAGE_NURSING_RECORDED = "NURSING_RECORDED";
     public static final String STAGE_ORDERS_EXECUTED = "ORDERS_EXECUTED";
     public static final String STAGE_BILLED = "BILLED";
+    /** 出院预审/出院评估/出院记录已签，等到计划出院时刻办理出院。 */
+    public static final String STAGE_DISCHARGE_READY = "DISCHARGE_READY";
     public static final String STAGE_SETTLED = "SETTLED";
     public static final String STAGE_DISCHARGED = "DISCHARGED";
 
@@ -106,6 +108,12 @@ public final class InpatientWardActor {
         public boolean insured;
         public String insuranceType;
         public String admitTime = "";
+        /** 计划住院日（天）：按收治科室标准住院日/临床路径日数随机抽样，见 {@link WardStayPlan}。 */
+        public int plannedLosDays;
+        /** 计划出院时刻（TS，落在 08:00~11:30 / 14:00~16:30 出院窗口内）。 */
+        public String plannedDischargeAt = "";
+        /** 出院预审（评估已签）与出院记录已保存并签名：到此只差到点结算办理出院。 */
+        public boolean dischargeDocsReady;
         /** 医生/护士证书是否就绪：不可用时医嘱段跳过，护理文书照常造。 */
         public boolean certReady;
         public int assessCount;
@@ -127,6 +135,21 @@ public final class InpatientWardActor {
 
         public LocalDateTime lastStage() {
             return parseTs(lastStageAt);
+        }
+
+        /** 计划出院时刻；老上下文没有这个字段时返回 null，由状态机退回旧的固定时长口径。 */
+        public LocalDateTime plannedDischargeTime() {
+            return parseTs(plannedDischargeAt);
+        }
+
+        /** 已住院天数（按日历日：入院当天算第 1 天）。 */
+        public int stayDays() {
+            LocalDateTime at = admitAt();
+            if (at == null) {
+                return 1;
+            }
+            long d = ChronoUnit.DAYS.between(at.toLocalDate(), LocalDate.now()) + 1;
+            return (int) Math.max(1, d);
         }
     }
 
@@ -229,7 +252,11 @@ public final class InpatientWardActor {
         String patientNo = created.data().path("patientNo").asText("");
         AllergyWriter.write(http, nurse, patientId, allergy);
 
-        LocalDateTime admitAt = LocalDateTime.now().withNano(0);
+        // 住院日按科室标准日随机抽，入院时间按计划住院日回填到过去：
+        // 在院患者因此错峰分布在最近 1~45 天，而不是全部「今天刚入院」。
+        int losDays = WardStayPlan.plannedLosDays(wardDeptName, 0);
+        LocalDateTime admitAt = WardStayPlan.backdatedAdmitAt(LocalDateTime.now(), losDays);
+        LocalDateTime planDischargeAt = WardStayPlan.plannedDischargeAt(admitAt, losDays);
         WardContext ctx = new WardContext();
         ctx.patientId = patientId;
         ctx.patientNo = patientNo;
@@ -252,6 +279,8 @@ public final class InpatientWardActor {
         ctx.insured = insType != null;
         ctx.insuranceType = insType;
         ctx.admitTime = admitAt.format(TS);
+        ctx.plannedLosDays = losDays;
+        ctx.plannedDischargeAt = planDischargeAt.format(TS);
         ctx.lastStageAt = admitAt.format(TS);
         ctx.certReady = certReady;
 
@@ -275,7 +304,8 @@ public final class InpatientWardActor {
         if (ctx.admissionId <= 0) {
             return new AdmitOutcome(null, "入院办理未返回住院 ID");
         }
-        log.info("仿真新收住院：{} 床位 {} admissionId={}", ctx.patientName, ctx.bedNo, ctx.admissionId);
+        log.info("仿真新收住院：{} 床位 {} admissionId={} 入院 {} 计划住院 {} 天 计划出院 {}",
+                ctx.patientName, ctx.bedNo, ctx.admissionId, ctx.admitTime, ctx.plannedLosDays, ctx.plannedDischargeAt);
         return new AdmitOutcome(ctx, null);
     }
 
@@ -315,6 +345,13 @@ public final class InpatientWardActor {
         // 按入院诊断入临床路径：入径记录推送到「医疗质量 → 临床路径」，第 1 天路径步骤同时作为入院当日临时医嘱开立
         PathwayPlan.Plan pathway = PathwayPlan.resolve(http, doctor, ctx.admissionId, ctx.deptId,
                 ctx.diagnosisCode, ctx.diagnosisName, admitAt.toLocalDate());
+        // 入径成功：按路径标准日数重定计划住院日与出院时刻（保留原出院窗口时刻，只换日期）
+        if (pathway != null && pathway.totalDays >= 2) {
+            int los = WardStayPlan.plannedLosDays(ctx.deptName, pathway.totalDays);
+            ctx.plannedLosDays = los;
+            ctx.plannedDischargeAt = WardStayPlan.plannedDischargeAt(
+                    admitAt, los, ctx.plannedDischargeTime()).format(TS);
+        }
         List<String[]> pathItems = new ArrayList<>();
         if (pathway != null) {
             Map<String, String[]> picked = new LinkedHashMap<>();
@@ -515,11 +552,18 @@ public final class InpatientWardActor {
         if (execIds.isEmpty()) {
             return StageResult.skip(STAGE_ORDERS_EXECUTED, "待执行队列为空");
         }
+        // 执行时刻跟入院时间走：历史回填入院的患者，入院当日医嘱的执行时间落在入院后 50 分钟；
+        // 刚入院的患者不晚于「当前时间 - 10 分钟」（与真账「医当下执行、当下计费」一致）。
+        LocalDateTime execAt = ctx.admitAt().plusMinutes(50);
+        LocalDateTime execCap = LocalDateTime.now().minusMinutes(10).withNano(0);
+        if (execAt.isAfter(execCap)) {
+            execAt = execCap;
+        }
         ObjectNode body = http.mapper().createObjectNode();
         ArrayNode arr = body.putArray("execIds");
         execIds.forEach(arr::add);
         body.put("execStatus", 2);
-        body.put("execTime", LocalDateTime.now().minusMinutes(10).format(ISO));
+        body.put("execTime", execAt.format(ISO));
         body.put("execNote", "仿真：护士按计划执行");
         CallResult r = http.post("/patient/inpatient/order/exec/complete", nurse.token(), body.toString());
         if (r.bizCode() != 200) {
@@ -549,6 +593,138 @@ public final class InpatientWardActor {
         extra.put("totalAmount", r.data().path("totalAmount").decimalValue());
         extra.put("itemCount", r.data().path("itemCount").asInt(0));
         return StageResult.pass(STAGE_BILLED, "日清单核对完成（" + extra.get("itemCount") + " 项）", extra);
+    }
+
+    /**
+     * 出院前文书链（临床路径走到出院节点前 12 小时做）：
+     * <ol>
+     *   <li>出院预审：调 HIS 的评估草稿接口，由 HIS 按诊断标准项逐条判定达标情况；</li>
+     *   <li>出院评估：医生确认人工项并签名（必需项有未达标就不签、不出院，把卡点原样返回）；</li>
+     *   <li>出院记录（病案文书 type=7）：保存并走提交软签。</li>
+     * </ol>
+     * 三步都过置 {@code ctx.dischargeDocsReady=true}，此后只等计划出院时刻到点结算。
+     */
+    public StageResult prepareDischargeDocs(WardContext ctx) {
+        RoleSession doctor = doctorOf(ctx);
+        RoleSession nurse = pool.one("nurse");
+        if (doctor == null) {
+            return StageResult.fail(STAGE_DISCHARGE_READY, "找不到主管医生岗位", null);
+        }
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        int stayDays = ctx.stayDays();
+        String diagnosisName = diagnosisOf(ctx);
+
+        // ① 出院预审：HIS 按标准项逐条判定（草稿不入库，只做预判）
+        CallResult draft = http.post("/patient/inpatient/discharge/assessment/draft?admissionId=" + ctx.admissionId,
+                doctor.token(), "{}");
+        if (draft.bizCode() != 200) {
+            return StageResult.fail(STAGE_DISCHARGE_READY, "出院预审失败：" + draft.message(), draft);
+        }
+        JsonNode data = draft.data();
+        ArrayNode confirmed = http.mapper().createArrayNode();
+        List<String> unmet = new ArrayList<>();
+        int metCount = 0;
+        for (JsonNode it : data.path("items")) {
+            ObjectNode copy = it.deepCopy();
+            if (!copy.has("met") || copy.path("met").isNull()) {
+                copy.put("met", true);
+                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+            }
+            if (copy.path("met").asBoolean(false)) {
+                metCount++;
+            }
+            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                unmet.add(copy.path("name").asText(""));
+            }
+            confirmed.add(copy);
+        }
+        if (!unmet.isEmpty()) {
+            return StageResult.fail(STAGE_DISCHARGE_READY,
+                    "出院预审未通过，HIS 不放行：" + String.join("、", unmet), null);
+        }
+
+        // ② 出院评估：医生签名（HIS 要求签名串与登录医师姓名一致，且只有主管医生能签）
+        ObjectNode save = http.mapper().createObjectNode();
+        save.put("admissionId", ctx.admissionId);
+        save.put("assessTime", now.format(TS));
+        save.put("conclusion", 1);
+        save.put("conclusionNote", "住院 " + stayDays + " 天，症状缓解、生命体征平稳，符合出院标准");
+        save.put("itemsJson", confirmed.toString());
+        save.put("signature", doctor.realName());
+        CallResult sign = http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
+        if (sign.bizCode() != 200) {
+            return StageResult.fail(STAGE_DISCHARGE_READY, "出院评估签署失败：" + sign.message(), sign);
+        }
+
+        // ③ 出院记录（病历文书 type=7）：已有已签名的就跳过保存，没有就保存 + 提交软签
+        long recordId = 0;
+        CallResult list = http.get("/patient/inpatient/record/listPage?admissionId=" + ctx.admissionId
+                + "&recordType=7&pageNum=1&pageSize=10", doctor.token());
+        if (list.bizCode() == 200) {
+            for (JsonNode n : list.data().path("records")) {
+                if (n.path("recordType").asInt(0) == 7) {
+                    recordId = n.path("id").asLong(0);
+                    if (n.path("signStatus").asInt(0) == 1) {
+                        ctx.dischargeDocsReady = true;
+                        return StageResult.pass(STAGE_DISCHARGE_READY,
+                                "出院预审通过（达标 " + metCount + "/" + confirmed.size() + " 项），出院评估已签，出院记录已签",
+                                Map.of("assessmentId", sign.data().asText(""), "recordId", recordId));
+                    }
+                }
+            }
+        }
+        if (recordId <= 0) {
+            ObjectNode rec = http.mapper().createObjectNode();
+            rec.put("admissionId", ctx.admissionId);
+            rec.put("recordType", 7);
+            rec.put("recordTitle", "出院记录");
+            rec.put("recordTime", now.format(TS));
+            rec.put("chiefComplaint", diagnosisName + "相关症状入院");
+            rec.put("presentIllness", "患者因" + diagnosisName + "入院，入院后完善相关检查，予对症支持治疗。");
+            rec.put("pastHistory", "既往体健，否认高血压、糖尿病等慢性病史");
+            rec.put("allergyHistory", "否认药物及食物过敏史");
+            rec.put("diagnosisName", WardDiagnosis.dischargeName(diagnosisName));
+            rec.put("diagnosisCode", ctx.diagnosisCode);
+            rec.put("courseNote", "住院 " + stayDays + " 天，予抗感染及对症支持治疗，症状好转，体温正常，复查指标改善，符合出院标准。");
+            rec.put("treatmentPlan", "出院医嘱：注意休息，清淡饮食；按时服药；不适随诊，1 周后门诊复查。");
+            rec.put("remark", "仿真：按临床路径出院前书写");
+            CallResult rs = http.post("/patient/inpatient/record/save", doctor.token(), rec.toString());
+            if (rs.bizCode() != 200) {
+                return StageResult.fail(STAGE_DISCHARGE_READY, "出院记录保存失败：" + rs.message(), rs);
+            }
+            recordId = rs.data().path("id").asLong(0);
+        }
+
+        ObjectNode submit = http.mapper().createObjectNode();
+        ArrayNode ids = submit.putArray("ids");
+        ids.add(recordId);
+        submit.put("pin", signPin);
+        submit.put("remark", "出院记录：主管医师签名");
+        CallResult sub = http.post("/patient/inpatient/record/submit", doctor.token(), submit.toString());
+        if (sub.httpStatus() == 409 && sub.bizCode() != 200) {
+            // 质控否决项：仿真按临床规则仍提交（留痕由 HIS 记）
+            submit.put("forceSubmit", true);
+            sub = http.post("/patient/inpatient/record/submit", doctor.token(), submit.toString());
+        }
+        if (sub.bizCode() != 200) {
+            return StageResult.fail(STAGE_DISCHARGE_READY, "出院记录签名失败：" + sub.message(), sub);
+        }
+        ctx.dischargeDocsReady = true;
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("assessmentId", sign.data().asText(""));
+        extra.put("recordId", recordId);
+        extra.put("metCount", metCount);
+        extra.put("itemCount", confirmed.size());
+        return StageResult.pass(STAGE_DISCHARGE_READY,
+                "出院预审通过（达标 " + metCount + "/" + confirmed.size() + " 项），出院评估已签，出院记录已签", extra);
+    }
+
+    private static String diagnosisOf(WardContext ctx) {
+        if (ctx.diagnosisName != null && !ctx.diagnosisName.isBlank()) {
+            return ctx.diagnosisName;
+        }
+        return WardDiagnosis.pick(ctx.deptName, ctx.wardName,
+                ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name();
     }
 
     /**

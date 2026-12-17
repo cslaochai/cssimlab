@@ -106,6 +106,12 @@ public class InpatientWardService {
         List<SimRunInstance> running = persist == null ? List.of() : persist.listRunning(BIZ);
         List<Map<String, Object>> actions = new ArrayList<>();
 
+        // 0. 纳管：HIS 里在院、但状态机没有在途实例的仿真患者（进程重启遗留/历史存量）——
+        //    以 HIS 入院单为准补一个 BILLED 实例并回填计划住院日/出院时刻，之后跟其他人一样按计划出院。
+        if (running.size() < cfg.getMaxInWard()) {
+            adoptInWard(pool, running, cfg, actions);
+        }
+
         // 1. 准入新收：在途未超上限，本轮按配额收人。
         int admitBudget = Math.max(0, cfg.getNewAdmitPerRound());
         if (running.size() < cfg.getMaxInWard()) {
@@ -335,6 +341,13 @@ public class InpatientWardService {
     /** 单个在途实例：先对账 HIS，再按阶段推进。 */
     private void advanceOne(SimRunInstance inst, WardContext ctx,
                             BizSimProperties.InpatientWard cfg, List<Map<String, Object>> actions) {
+        String curStage = inst.getStage() == null ? "" : inst.getStage();
+        // 在院患者不是每轮都回读 HIS：没到巡视/预审/出院时点的直接跳过（在院几百人时省掉大把无谓回读）
+        if ((InpatientWardActor.STAGE_BILLED.equals(curStage)
+                || InpatientWardActor.STAGE_DISCHARGE_READY.equals(curStage))
+                && !dueForDischargeWork(curStage, ctx, cfg)) {
+            return;
+        }
         HisState state = actor.fetchHisState(ctx);
         switch (state) {
             case DISCHARGED -> {
@@ -428,6 +441,10 @@ public class InpatientWardService {
                 res = dischargeOrRound(inst, ctx, cfg, actions);
                 nextStage = InpatientWardActor.STAGE_BILLED;
             }
+            case InpatientWardActor.STAGE_DISCHARGE_READY -> {
+                res = dischargeWhenDue(ctx, cfg);
+                nextStage = InpatientWardActor.STAGE_DISCHARGE_READY;
+            }
             default -> {
                 actions.add(action(stage, ctx.patientName, ctx.bedNo, false, "未知阶段，跳过", null, null));
                 return;
@@ -479,26 +496,210 @@ public class InpatientWardService {
     }
 
     /**
-     * BILLED 阶段：满住院时长就结算出院，否则补一批巡视文书。
+     * BILLED 阶段（在院观察）：按「临床路径计划出院时刻」分三段走——
+     * <ol>
+     *   <li>住院期内：补齐首日巡视文书（三测/护理记录 3 轮），之后安静在院；</li>
+     *   <li>计划出院前 {@code dischargePrepLeadHours} 小时：出院预审（HIS 标准项草稿）→ 医生签出院评估 →
+     *       写出院记录（病案文书 type=7）并提交签名，转入 DISCHARGE_READY；</li>
+     *   <li>到计划出院时刻：结算 → 出院 → 床位释放 → 结束临床路径。</li>
+     * </ol>
      *
-     * <p>注意：这里的时长只是仿真「什么时候去点出院」的节奏触发器，不是出院门禁。
-     * 能不能出院由 HIS 出院接口校验（未结算拦截、重复出院拦截、死亡一致性等都在 HIS）；
-     * 被 HIS 拒了就记失败冷却，不在仿真侧强行放行。
+     * <p>能不能出院由 HIS 出院接口校验（评估/结算/重复出院等门闩都在 HIS）；被拒就记失败冷却，不在仿真侧强行放行。
      */
     private InpatientWardActor.StageResult dischargeOrRound(SimRunInstance inst, WardContext ctx,
                                                             BizSimProperties.InpatientWard cfg,
                                                             List<Map<String, Object>> actions) {
-        LocalDateTime admitAt = ctx.admitAt();
-        long hours = admitAt == null ? Long.MAX_VALUE
-                : Duration.between(admitAt, LocalDateTime.now()).toHours();
-        if (hours >= cfg.getDischargeAfterHours()) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime planAt = plannedDischargeOf(ctx, cfg);
+        if (planAt == null) {
+            return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_BILLED, "缺少入院时间，算不出计划出院时刻");
+        }
+        // ① 到点出院：文书还没签的先补一轮文书（下一轮再结算），已签的直接结算出院
+        if (!now.isBefore(planAt)) {
+            if (!ctx.dischargeDocsReady) {
+                InpatientWardActor.StageResult docs = actor.prepareDischargeDocs(ctx);
+                if (!docs.ok()) {
+                    return docs;
+                }
+                return InpatientWardActor.StageResult.pass(InpatientWardActor.STAGE_DISCHARGE_READY,
+                        docs.message() + "；已到计划出院时间（" + planAt.format(TS) + "），下一轮结算出院",
+                        docs.extra());
+            }
             return actor.settleAndDischarge(ctx);
         }
+        // ② 临近出院：出院预审 + 出院评估签名 + 出院记录
+        LocalDateTime prepAt = planAt.minusHours(Math.max(1, cfg.getDischargePrepLeadHours()));
+        if (!now.isBefore(prepAt)) {
+            if (ctx.dischargeDocsReady) {
+                return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_DISCHARGE_READY,
+                        "出院文书已签，拟于 " + planAt.format(TS) + " 办理出院");
+            }
+            return actor.prepareDischargeDocs(ctx);
+        }
+        // ③ 住院期内：补首日巡视文书，补齐后等待计划出院
         if (ctx.roundIndex >= 3) {
             return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_BILLED,
-                    "巡视文书已补齐，等待住院时长达标出院（已住 " + hours + " 小时）");
+                    "在院观察：住院第 " + ctx.stayDays() + " 天 / 计划 " + ctx.plannedLosDays
+                            + " 天，拟 " + planAt.format(TS) + " 出院");
         }
         return actor.nursingRound(ctx, InpatientWardActor.STAGE_BILLED, ctx.roundIndex);
+    }
+
+    /** DISCHARGE_READY：出院文书已签，等到计划出院时刻结算办理出院。 */
+    private InpatientWardActor.StageResult dischargeWhenDue(WardContext ctx, BizSimProperties.InpatientWard cfg) {
+        LocalDateTime planAt = plannedDischargeOf(ctx, cfg);
+        if (planAt == null || LocalDateTime.now().isBefore(planAt)) {
+            return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_DISCHARGE_READY,
+                    "出院文书已签，拟于 " + (planAt == null ? "-" : planAt.format(TS)) + " 办理出院");
+        }
+        if (!ctx.dischargeDocsReady) {
+            return actor.prepareDischargeDocs(ctx);
+        }
+        return actor.settleAndDischarge(ctx);
+    }
+
+    /** 计划出院时刻：优先用上下文里按临床路径/科室标准日抽样出的计划出院时刻，旧上下文退回固定时长口径。 */
+    private LocalDateTime plannedDischargeOf(WardContext ctx, BizSimProperties.InpatientWard cfg) {
+        LocalDateTime plan = ctx.plannedDischargeTime();
+        if (plan != null) {
+            return plan;
+        }
+        LocalDateTime admit = ctx.admitAt();
+        return admit == null ? null : admit.plusHours(cfg.getDischargeAfterHours());
+    }
+
+    /** 这一刻是否轮到推进这个在院实例（没到点的不回读 HIS、不占巡检时间）。 */
+    private boolean dueForDischargeWork(String stage, WardContext ctx, BizSimProperties.InpatientWard cfg) {
+        LocalDateTime planAt = plannedDischargeOf(ctx, cfg);
+        if (planAt == null) {
+            return true;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (InpatientWardActor.STAGE_DISCHARGE_READY.equals(stage)) {
+            return !now.isBefore(planAt);
+        }
+        if (ctx.roundIndex < 3) {
+            return true;
+        }
+        return !now.isBefore(planAt.minusHours(Math.max(1, cfg.getDischargePrepLeadHours())));
+    }
+
+    // ── 在院未纳管患者的补纳（重启遗留 / 历史存量）──────────────
+
+    /**
+     * 把「HIS 在院、但状态机没有在途实例」的仿真患者补成 RUNNING 实例（stage=BILLED）：
+     * 用 HIS 入院单的入院时间做已住院时长，按科室标准住院日抽计划住院日与计划出院时刻（落在过去则尽快走
+     * 预审→出院），此后每轮巡检与正常新收患者一样按临床路径推进出院。
+     */
+    private void adoptInWard(RolePool pool, List<SimRunInstance> running,
+                             BizSimProperties.InpatientWard cfg, List<Map<String, Object>> actions) {
+        if (persist == null) {
+            return;
+        }
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.one("cashier");
+        }
+        if (reader == null) {
+            return;
+        }
+        Set<Long> covered = new java.util.HashSet<>();
+        for (SimRunInstance inst : running) {
+            WardContext c = parseCtx(inst.getDetailJson());
+            if (c != null && c.admissionId > 0) {
+                covered.add(c.admissionId);
+            }
+        }
+        int budget = Math.max(0, cfg.getMaxInWard() - running.size());
+        if (budget <= 0) {
+            return;
+        }
+        int adopted = 0;
+        int pages = Math.max(1, cfg.getDailyChargePages());
+        for (int pageNum = 1; pageNum <= pages && adopted < budget; pageNum++) {
+            CallResult r = http.get("/patient/inpatient/listPage?admitStatus=1&pageNum=" + pageNum
+                    + "&pageSize=200", reader.token());
+            if (r.bizCode() != 200) {
+                log.warn("纳管在院患者：在院列表第 {} 页读取失败：{}", pageNum, r.message());
+                break;
+            }
+            JsonNode records = r.data().path("records");
+            if (!records.isArray() || records.isEmpty()) {
+                break;
+            }
+            for (JsonNode n : records) {
+                if (adopted >= budget) {
+                    break;
+                }
+                long admissionId = n.path("admissionId").asLong(0);
+                long patientId = n.path("patientId").asLong(0);
+                if (admissionId <= 0 || patientId <= 0 || covered.contains(admissionId)) {
+                    continue;
+                }
+                try {
+                    WardContext ctx = ctxFromHisRow(n);
+                    String next = "在院观察：住院第 " + ctx.stayDays() + " 天 / 计划 " + ctx.plannedLosDays
+                            + " 天，拟 " + ctx.plannedDischargeAt + " 出院";
+                    Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_BILLED, next);
+                    if (instanceId == null) {
+                        continue;
+                    }
+                    SimRunInstance created = persist.getInstance(instanceId);
+                    if (created != null) {
+                        running.add(created);
+                    }
+                    covered.add(admissionId);
+                    adopted++;
+                    actions.add(action("纳管", ctx.patientName, ctx.bedNo, true,
+                            "在院患者纳管（入院 " + ctx.admitTime + "，计划住院 " + ctx.plannedLosDays + " 天）",
+                            null, null));
+                } catch (Exception e) {
+                    log.warn("纳管住院 {} 失败：{}", admissionId, e.getMessage());
+                }
+            }
+        }
+        if (adopted > 0) {
+            log.info("住院状态机纳管在院未覆盖患者 {} 人", adopted);
+        }
+    }
+
+    /** 用 HIS 在院列表的一行还原编排上下文（计划住院日/计划出院时刻按入院时间重新抽样）。 */
+    private WardContext ctxFromHisRow(JsonNode n) {
+        WardContext ctx = new WardContext();
+        ctx.admissionId = n.path("admissionId").asLong(0);
+        ctx.patientId = n.path("patientId").asLong(0);
+        ctx.patientNo = n.path("patientNo").asText("");
+        ctx.patientName = n.path("patientName").asText("");
+        ctx.deptId = n.path("deptId").asLong(0);
+        ctx.deptName = n.path("deptName").asText("");
+        ctx.wardId = n.path("wardId").asLong(0);
+        ctx.wardName = n.path("wardName").asText("");
+        ctx.bedId = n.path("bedId").asLong(0);
+        ctx.bedNo = n.path("bedNo").asText("");
+        ctx.doctorId = n.path("doctorId").asLong(0);
+        ctx.doctorName = n.path("doctorName").asText("");
+        ctx.gender = n.path("gender").asInt(0);
+        int age = n.path("age").asInt(0);
+        ctx.ageDays = age > 0 ? age * 365 : -1;
+        ctx.diagnosisName = n.path("diagnosis").asText("");
+        ctx.diagnosisCode = n.path("diagnosisCode").asText("");
+        String ins = n.path("insuranceType").asText("");
+        ctx.insured = ins != null && !ins.isBlank() && !"0".equals(ins) && !"自费".equals(ins);
+        ctx.insuranceType = ins;
+        String admitText = n.path("admitTime").asText("");
+        LocalDateTime admitAt = parseTs(admitText.length() >= 19
+                ? admitText.substring(0, 19).replace('T', ' ') : admitText);
+        if (admitAt == null) {
+            admitAt = LocalDateTime.now().withNano(0);
+        }
+        ctx.admitTime = admitAt.format(TS);
+        ctx.plannedLosDays = com.cs.simlab.biz.journey.WardStayPlan.plannedLosDays(ctx.deptName, 0);
+        ctx.plannedDischargeAt = com.cs.simlab.biz.journey.WardStayPlan
+                .plannedDischargeAt(admitAt, ctx.plannedLosDays).format(TS);
+        ctx.certReady = true;
+        ctx.lastStageAt = admitAt.format(TS);
+        ctx.note = "在院未纳管患者，补纳为 BILLED 实例";
+        return ctx;
     }
 
     // ── 留痕与看板 ──────────────────────────────────────────
@@ -534,6 +735,7 @@ public class InpatientWardService {
         m.put("config", Map.of(
                 "maxInWard", props.getInpatientWard().getMaxInWard(),
                 "dischargeAfterHours", props.getInpatientWard().getDischargeAfterHours(),
+                "dischargePrepLeadHours", props.getInpatientWard().getDischargePrepLeadHours(),
                 "watchMinutes", props.getInpatientWard().getWatchMinutes()));
         m.put("watch", lastWatch);
 
@@ -550,8 +752,12 @@ public class InpatientWardService {
                 row.put("nextAction", inst.getNextAction());
                 row.put("admissionId", ctx == null ? null : ctx.admissionId);
                 row.put("admitTime", ctx == null ? inst.getStartTime() : ctx.admitTime);
+                row.put("plannedLosDays", ctx == null ? null : ctx.plannedLosDays);
+                row.put("plannedDischargeAt", ctx == null ? null : ctx.plannedDischargeAt);
+                row.put("dischargeDocsReady", ctx != null && ctx.dischargeDocsReady);
                 if (ctx != null && ctx.admitAt() != null) {
                     row.put("hoursInWard", Duration.between(ctx.admitAt(), LocalDateTime.now()).toHours());
+                    row.put("stayDays", ctx.stayDays());
                 }
                 patients.add(row);
             }
@@ -590,7 +796,8 @@ public class InpatientWardService {
             case InpatientWardActor.STAGE_ASSESSED -> "待首班护理文书";
             case InpatientWardActor.STAGE_NURSING_RECORDED -> "待执行医嘱并计费";
             case InpatientWardActor.STAGE_ORDERS_EXECUTED -> "待核对住院日清单";
-            case InpatientWardActor.STAGE_BILLED -> "在院巡视，等待出院条件";
+            case InpatientWardActor.STAGE_BILLED -> "在院观察，按临床路径计划等待出院";
+            case InpatientWardActor.STAGE_DISCHARGE_READY -> "出院预审/评估/出院记录已签，到点办理出院";
             default -> "待推进";
         };
     }

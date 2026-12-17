@@ -1,7 +1,8 @@
 package com.cs.simlab.common.scenario;
 
+import com.cs.simlab.common.util.SimRand;
+
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.Map;
@@ -71,7 +72,7 @@ public final class VarContext {
             return;
         }
         long jitter = (long) (baseMs * 0.3);
-        long sleep = baseMs + ThreadLocalRandom.current().nextLong(-jitter, jitter + 1);
+        long sleep = baseMs + SimRand.r().nextLong(-jitter, jitter + 1);
         if (sleep <= 0) {
             return;
         }

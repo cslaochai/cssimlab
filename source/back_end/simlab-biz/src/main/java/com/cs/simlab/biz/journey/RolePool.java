@@ -1,5 +1,7 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
@@ -57,6 +59,8 @@ public final class RolePool {
             Map.entry("bloodbank", "10022"),
             Map.entry("medtech", "10017"),
             Map.entry("nurse", "10014"),
+            // 门诊输液护士(10056)：护士角色拆分(552)后 medtech:infusion:* 只授给这个岗位，10014 住院护士已收回
+            Map.entry("infusionnurse", "10056"),
             Map.entry("nurse2", "10014"),
             Map.entry("assetnurse", "10014"),
             Map.entry("headnurse", "10021"),
@@ -376,7 +380,7 @@ public final class RolePool {
         if (list.size() == 1) {
             return list.get(0);
         }
-        return list.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size()));
+        return list.get(SimRand.r().nextInt(list.size()));
     }
 
     public boolean has(String role) {
@@ -434,22 +438,95 @@ public final class RolePool {
             return cached;
         }
         if (employeeId <= 0 || userDirectory == null || props == null) {
+            log.warn("按工号补登主管医师跳过：empId={} dir={} props={}", employeeId, userDirectory != null, props != null);
             return null;
         }
         UserDirectory.Staff st = userDirectory.staffByEmpId(employeeId);
-        if (st == null || st.userName() == null || st.userName().isBlank()) {
+        if (st == null) {
+            log.warn("按工号补登主管医师跳过：empId={} 人员目录无此在职员工（st=null）", employeeId);
             return null;
         }
+        String userName = st.userName();
+        if (userName == null || userName.isBlank()) {
+            // 兜底：账号列表按真实姓名匹配（同名多人时要求工号可对上）
+            for (UserDirectory.Account a : userDirectory.accounts()) {
+                if (a.status() == 1 && a.userName() != null && !a.userName().isBlank()
+                        && a.realName().equals(st.empName())
+                        && (a.empId() <= 0 || a.empId() == employeeId)) {
+                    userName = a.userName();
+                    break;
+                }
+            }
+        }
+        if (userName == null || userName.isBlank()) {
+            log.warn("按工号补登主管医师跳过：empId={} 无可用登录名（st={}）", employeeId, st);
+            return null;
+        }
+        // 急诊医生（10019）转 ICU 后仍是住院单主治：出院评估/出院办理都认 10019；有执业医生岗优先 10013
+        String roleCode = st.hasRole("10013") ? "10013"
+                : st.hasRole("10037") ? "10037"
+                : st.hasRole("10019") ? "10019" : "10013";
         try {
-            RoleSession s = loginWithFallback(st.userName(), props.getPassword(),
-                    "doctor", "10013", st.deptId());
+            RoleSession s = loginWithFallback(userName, props.getPassword(),
+                    "doctor", roleCode, st.deptId());
             byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
-            log.info("按工号补登主管医师：{}（员工 {}，科室 {}）", s.realName(), employeeId, st.deptId());
+            log.info("按工号补登主管医师：{}（员工 {}，账号 {}，角色 {}，科室 {}）",
+                    s.realName(), employeeId, userName, roleCode, st.deptId());
             return s;
         } catch (Exception e) {
-            log.warn("按工号补登主管医师 {} 失败：{}", employeeId, e.getMessage());
+            log.warn("按工号补登主管医师 {} 失败（账号 {} 角色 {}）：{}", employeeId, userName, roleCode, e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 取科主任（10037）会话：用于主管医师为急诊医生（10019，无住院病历权限）时，
+     * 按 HIS「科主任可代为主持出院评估」口径完成评估与出院办理。
+     */
+    public synchronized RoleSession loginChiefDoctor() {
+        for (RoleSession s : doctors()) {
+            if ("10037".equals(s.roleCode())) {
+                return s;
+            }
+        }
+        if (userDirectory == null || props == null) {
+            log.warn("补登科主任跳过：目录或配置为空");
+            return null;
+        }
+        int chiefCount = 0;
+        for (UserDirectory.Staff st : userDirectory.staff()) {
+            if (!st.hasRole("10037")) {
+                continue;
+            }
+            chiefCount++;
+            log.info("科主任候选：{}（员工 {}，账号 {}，角色 {}，科室 {}）", st.empName(), st.empId(),
+                    st.userName(), st.roleCodes(), st.deptId());
+            String userName = st.userName();
+            if (userName == null || userName.isBlank()) {
+                for (UserDirectory.Account a : userDirectory.accounts()) {
+                    if (a.status() == 1 && a.userName() != null && !a.userName().isBlank()
+                            && a.realName().equals(st.empName())) {
+                        userName = a.userName();
+                        break;
+                    }
+                }
+            }
+            if (userName == null || userName.isBlank()) {
+                continue;
+            }
+            try {
+                RoleSession s = loginWithFallback(userName, props.getPassword(),
+                        "doctor", "10037", st.deptId());
+                byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
+                log.info("补登科主任会话：{}（员工 {}，账号 {}，科室 {}）",
+                        s.realName(), st.empId(), userName, st.deptId());
+                return s;
+            } catch (Exception e) {
+                log.warn("补登科主任 {} 失败：{}", userName, e.getMessage());
+            }
+        }
+        log.warn("补登科主任结束：候选 {} 人，均无可用账号", chiefCount);
+        return null;
     }
 
     /**
@@ -551,7 +628,10 @@ public final class RolePool {
                 log.info("病区护理岗位已就绪：{}（科室 {}，角色 {}）", s.realName(), deptId, s.roleCode());
                 return s;
             } catch (Exception e) {
-                wardNurseMissed.add(deptId);
+                // HIS 暂时不可达（ConnectException）不能记成「本科室没账号」，否则 HIS 恢复后也永远补不上
+                if (e.getMessage() == null || !e.getMessage().contains("ConnectException")) {
+                    wardNurseMissed.add(deptId);
+                }
                 log.warn("科室 {} 护理岗位登录/切岗失败：{}", deptId, e.getMessage());
                 return null;
             }

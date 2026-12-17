@@ -1,10 +1,11 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 住院主诊断按「收治科室」取，而不是全院都写社区获得性肺炎。
@@ -235,7 +236,7 @@ public final class WardDiagnosis {
         }
         // 首条是该科最常见住院病种，给 3 份权重（约五成），其余均分，避免病种看起来完全随机
         int n = usable.size();
-        int idx = ThreadLocalRandom.current().nextInt(n + 2);
+        int idx = SimRand.r().nextInt(n + 2);
         return usable.get(idx < 3 ? 0 : idx - 2);
     }
 

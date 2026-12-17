@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
@@ -33,7 +35,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -234,7 +235,7 @@ public class InspectionSimService {
             job.imagingArrived = true;
             int min = Math.max(0, props.getInspectionSim().getReportDelayMinMinutes());
             int max = Math.max(min, props.getInspectionSim().getReportDelayMaxMinutes());
-            int minutes = max == min ? min : ThreadLocalRandom.current().nextInt(min, max + 1);
+            int minutes = max == min ? min : SimRand.r().nextInt(min, max + 1);
             Instant reportAt = Instant.now().plus(Duration.ofMinutes(minutes));
             // 只提前不推后：设备扫得慢、原兜底更早时保留更早的时点
             if (rescan || job.dueAt == null || reportAt.isBefore(job.dueAt)) {
@@ -465,7 +466,7 @@ public class InspectionSimService {
         BizSimProperties.InspectionSim cfg = props.getInspectionSim();
         int min = Math.max(1, cfg.getDurationMinMinutes());
         int max = Math.max(min, cfg.getDurationMaxMinutes());
-        return ThreadLocalRandom.current().nextInt(min, max + 1);
+        return SimRand.r().nextInt(min, max + 1);
     }
 
     // ── 看板 ────────────────────────────────────────────────
@@ -604,7 +605,7 @@ public class InspectionSimService {
 
         static Finding of(String itemName, String bodyPart, double abnormalRatio) {
             String text = (itemName == null ? "" : itemName) + " " + (bodyPart == null ? "" : bodyPart);
-            boolean abnormal = ThreadLocalRandom.current().nextDouble() < abnormalRatio;
+            boolean abnormal = SimRand.r().nextDouble() < abnormalRatio;
             Category category = match(text);
             return abnormal ? category.abnormal() : category.normal();
         }
@@ -721,7 +722,7 @@ public class InspectionSimService {
         }
 
         private static String pick(List<String> options) {
-            return options.get(ThreadLocalRandom.current().nextInt(options.size()));
+            return options.get(SimRand.r().nextInt(options.size()));
         }
     }
 }

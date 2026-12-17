@@ -1,34 +1,63 @@
 package com.cs.simlab.web;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.biz.journey.InpatientWardActor.WardContext;
+import java.util.Random;
 import com.cs.simlab.biz.journey.NutritionActor;
+import java.util.Random;
 import com.cs.simlab.biz.journey.NutritionActor.Act;
+import java.util.Random;
 import com.cs.simlab.biz.journey.RolePool;
+import java.util.Random;
 import com.cs.simlab.biz.journey.RoleSession;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.cs.simlab.persist.SimPersistService;
+import java.util.Random;
 import com.cs.simlab.persist.entity.SimRunInstance;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
+import java.util.Random;
 import org.springframework.stereotype.Service;
 
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.time.LocalDateTime;
+import java.util.Random;
 import java.time.LocalTime;
+import java.util.Random;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 import java.util.ArrayDeque;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.Deque;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.LinkedHashSet;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 营养科链路的状态机（筛查 → 膳食医嘱 → 营养科接收 → 订餐 → 配餐/配送/签收 → 会诊 → 月报），
@@ -245,7 +274,7 @@ public class NutritionService {
                     continue;
                 }
             }
-            boolean accept = ThreadLocalRandom.current().nextDouble() < cfg().getDietAcceptRatio();
+            boolean accept = SimRand.r().nextDouble() < cfg().getDietAcceptRatio();
             Act a = actor.dietConfirm(nutri.token(), planId, accept,
                     accept ? null : "饮食类型与病情不符，请核对后重新提交");
             record(actions, a, patientName, admissionId, accept ? "营养科接收膳食方案" : "营养科退回膳食方案");
@@ -420,7 +449,7 @@ public class NutritionService {
         // 调整与接收分成两轮，是为了留下「营养师改过类型」的痕迹，而不是一步变绿。
         if (confirm == 0 && !wantCode.equals(currentCode)) {
             boolean placeholder = currentCode.isBlank() || "TO_DETERMINE".equals(currentCode);
-            if (placeholder || ThreadLocalRandom.current().nextDouble() < 0.6) {
+            if (placeholder || SimRand.r().nextDouble() < 0.6) {
                 Act a = actor.dietAdjust(nutri.token(), planId, p.admissionId, wantCode,
                         "营养科核对会诊结论，饮食类型调整为「" + wantCode + "」");
                 record(actions, a, p, currentCode + " → " + wantCode);
@@ -433,7 +462,7 @@ public class NutritionService {
         }
 
         if (confirm == 0) {
-            boolean accept = ThreadLocalRandom.current().nextDouble() < cfg().getDietAcceptRatio();
+            boolean accept = SimRand.r().nextDouble() < cfg().getDietAcceptRatio();
             Act a = actor.dietConfirm(nutri.token(), planId, accept,
                     accept ? null : "饮食类型与病情不符，请核对后重新提交");
             record(actions, a, p, accept ? "营养科接收" : "营养科退回");
@@ -455,7 +484,7 @@ public class NutritionService {
                 })
                 .findFirst().orElse(null);
         boolean wantConsult = highRisk
-                || ThreadLocalRandom.current().nextDouble() < cfg().getConsultExtraRatio();
+                || SimRand.r().nextDouble() < cfg().getConsultExtraRatio();
         if (open == null) {
             if (!wantConsult) {
                 return null;
@@ -656,7 +685,7 @@ public class NutritionService {
                     || createdAt.plusMinutes(cfg().getReferralAuditMinutes()).isAfter(LocalDateTime.now())) {
                 continue;
             }
-            if (ThreadLocalRandom.current().nextDouble() < cfg().getReferralCancelRatio()) {
+            if (SimRand.r().nextDouble() < cfg().getReferralCancelRatio()) {
                 Act a = actor.referralCancel(opd.token(), id, "家属放弃转诊，继续在本院治疗");
                 if (a.ok()) {
                     bump("referralsCancelled");
@@ -691,13 +720,13 @@ public class NutritionService {
         }
 
         // 新开一单：转诊是低频事件，按概率来，且只挑还在院的患者。
-        boolean wantNew = ThreadLocalRandom.current().nextDouble() < cfg().getReferralPerRoundRatio();
+        boolean wantNew = SimRand.r().nextDouble() < cfg().getReferralPerRoundRatio();
         if (wantNew && !patients.isEmpty()) {
-            WardContext p = patients.get(ThreadLocalRandom.current().nextInt(patients.size()));
-            boolean up = ThreadLocalRandom.current().nextDouble() < cfg().getReferralUpRatio();
+            WardContext p = patients.get(SimRand.r().nextInt(patients.size()));
+            boolean up = SimRand.r().nextDouble() < cfg().getReferralUpRatio();
             String hospital = up
-                    ? UP_HOSPITALS[ThreadLocalRandom.current().nextInt(UP_HOSPITALS.length)]
-                    : DOWN_HOSPITALS[ThreadLocalRandom.current().nextInt(DOWN_HOSPITALS.length)];
+                    ? UP_HOSPITALS[SimRand.r().nextInt(UP_HOSPITALS.length)]
+                    : DOWN_HOSPITALS[SimRand.r().nextInt(DOWN_HOSPITALS.length)];
             String reason = up
                     ? "患者诊断「" + p.diagnosisName + "」，本院条件有限，建议转上级医院进一步诊治"
                     : "患者诊断「" + p.diagnosisName + "」，病情稳定，转基层医疗机构继续康复治疗";
@@ -981,7 +1010,7 @@ public class NutritionService {
      * <p>年龄分固定 0：服务端会按患者实际年龄兜底校验，人没到 70 岁却打 1 分会被打回。
      */
     private static int[] nrs2002() {
-        ThreadLocalRandom r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         int impair = r.nextInt(10) < 4 ? r.nextInt(3) : 0;
         int severity = r.nextInt(10) < 3 ? r.nextInt(2) + 2 : r.nextInt(3);
         return new int[]{impair, severity};
@@ -1013,7 +1042,7 @@ public class NutritionService {
         if (total >= 3) {
             return "HIGH_PROTEIN";
         }
-        return ThreadLocalRandom.current().nextInt(6) == 0 ? "SOFT" : "NORMAL";
+        return SimRand.r().nextInt(6) == 0 ? "SOFT" : "NORMAL";
     }
 
     private static String dietCodeOfId(List<JsonNode> meals, long id) {
@@ -1038,7 +1067,7 @@ public class NutritionService {
     }
 
     private static double rnd(double min, double max) {
-        return Math.round((ThreadLocalRandom.current().nextDouble(min, max)) * 10) / 10.0;
+        return Math.round((SimRand.r().nextDouble(min, max)) * 10) / 10.0;
     }
 
     private static List<Long> cap(List<Long> ids, int budget) {

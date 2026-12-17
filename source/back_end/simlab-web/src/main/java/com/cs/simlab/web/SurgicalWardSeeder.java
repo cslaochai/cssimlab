@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.RolePool;
@@ -166,7 +168,7 @@ public class SurgicalWardSeeder {
             }
             // 入院时间写昨天：择期患者是提前收进来的，体检化验访视都在这之前做完
             LocalDateTime admitAt = LocalDateTime.now()
-                    .minusHours(22 + (long) (Math.random() * 26))
+                    .minusHours(22 + (long) (SimRand.r().nextDouble() * 26))
                     .withSecond(0).withNano(0);
             if (admit(nurse, patientId, wardId, bedId, deptId, team.getSurgeonId(), admitAt, dx)) {
                 made++;

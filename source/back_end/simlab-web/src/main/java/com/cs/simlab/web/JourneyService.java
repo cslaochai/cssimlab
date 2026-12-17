@@ -26,6 +26,7 @@ import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.loop.LoopLoader;
 import com.cs.simlab.common.loop.LoopSpec;
 import com.cs.simlab.common.metric.MetricsRegistry;
+import com.cs.simlab.device.device.DeviceRuntime;
 import com.cs.simlab.device.device.InfusionDevice;
 import com.cs.simlab.device.engine.DevicePlatformEngine;
 import org.slf4j.Logger;
@@ -67,7 +68,6 @@ public class JourneyService {
     private final DevicePlatformEngine devices;
     /** 上一次轮询到的在用绑定（设备编号），用来 diff 出手工换绑。 */
     private final java.util.Set<String> boundDevices = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private boolean bindStateReady;
     private final MetricsRegistry metrics = new MetricsRegistry();
     private final Random random;
     /** 留痕持久化：实例/环节落 hn_simlab；留痕库不可用时不影响仿真主流程。 */
@@ -1069,8 +1069,13 @@ public class JourneyService {
     }
 
     /**
-     * 护士在 HIS 页面上手工换绑时，仿真器也跟着动：绑定集合里新增的泵开始上报，
-     * 被解绑的泵进充电桩。10 秒一轮，按编号 diff，不依赖业务单据。
+     * 绑定巡检：HIS 里「在用绑定」是唯一事实，仿真器只跟着它走——
+     * 新绑上患者的泵上电开输（不管运行时是不是早就按台账建好了，都要重新上岗），
+     * 没有挂在任何患者身上的泵一律下机待命，不在共享池里空转出数。
+     * 10 秒一轮，按编号 diff，不依赖业务单据。
+     *
+     * <p>读绑定用设备科（全院数据范围）的会话：病区护士是本科室数据范围，
+     * 只看得到本科室的绑定，拿它做全院对账会把别科患者的在用泵误判为没人领。
      */
     public synchronized Map<String, Object> syncBindings() {
         if (devices == null || !devices.isProducer()) {
@@ -1080,14 +1085,21 @@ public class JourneyService {
             if (pool == null) {
                 init();
             }
-            RoleSession any = pool.one("assetnurse");
-            if (any == null) {
-                any = pool.one("nurse");
+            RoleSession reader = pool.one("asset");
+            if (reader == null) {
+                reader = pool.one("admin");
             }
-            if (any == null) {
+            if (reader == null) {
+                reader = pool.one("assetnurse");
+            }
+            if (reader == null) {
                 return Map.of("skipped", "没有可用岗位读取绑定");
             }
-            List<Map<String, Object>> binds = activeInfusionBinds(any);
+            List<Map<String, Object>> binds = fetchActiveInfusionBinds(reader);
+            if (binds == null) {
+                // 读不到绑定（HIS 重启/网络抖动）时不能当成"没人绑"去停机，本轮跳过
+                return Map.of("skipped", "读取 HIS 在用绑定失败");
+            }
             java.util.Set<String> now = new java.util.LinkedHashSet<>();
             Map<String, String> beds = new LinkedHashMap<>();
             for (Map<String, Object> b : binds) {
@@ -1099,30 +1111,26 @@ public class JourneyService {
                 beds.putIfAbsent(no, str(b.get("bedNo")));
             }
             Map<String, Object> result = new LinkedHashMap<>();
-            if (!bindStateReady) {
-                boundDevices.clear();
-                boundDevices.addAll(now);
-                bindStateReady = true;
-                result.put("initialized", now.size());
-                return result;
-            }
             List<String> adopted = new ArrayList<>();
             for (String no : now) {
                 if (boundDevices.contains(no)) {
                     continue;
                 }
-                if (!devices.has(no)) {
-                    devices.adoptInfusion(no, beds.getOrDefault(no, ""), 45, 300);
+                // adoptInfusion 对已有运行时会重新上岗（recommission）：闲着/下机过的泵要清掉 retired 才出数
+                if (devices.adoptInfusion(no, beds.getOrDefault(no, ""), 45, 300) != null) {
                     adopted.add(no);
                 }
             }
             List<String> retired = new ArrayList<>();
-            for (String no : new ArrayList<>(boundDevices)) {
-                if (now.contains(no)) {
+            for (DeviceRuntime d : devices.runtimes()) {
+                if (d.getType() == null || !"infusion".equals(d.getType())) {
                     continue;
                 }
-                if (devices.has(no)) {
-                    devices.swapOutInfusion(no, "HIS 已解除绑定，设备回收/送充电");
+                String no = d.getId();
+                if (now.contains(no) || d.isRetired()) {
+                    continue;
+                }
+                if (devices.swapOutInfusion(no, "共享池待用（未绑定患者），下机待命")) {
                     retired.add(no);
                 }
             }
@@ -1139,6 +1147,20 @@ public class JourneyService {
             log.warn("绑定同步失败：{}", e.getMessage());
             return Map.of("error", String.valueOf(e.getMessage()));
         }
+    }
+
+    /** 读 HIS 在用输液泵绑定（全院口径）；接口不通返回 null，调用方据此跳过本轮而不是当成空集合。 */
+    private List<Map<String, Object>> fetchActiveInfusionBinds(RoleSession session) {
+        CallResult r = http.post("/iot/bind/listActiveBinds", session.token(), "{\"deviceType\":\"infusion\"}");
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return null;
+        }
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (var n : r.data()) {
+            Map<String, Object> row = http.mapper().convertValue(n, Map.class);
+            list.add(row);
+        }
+        return list;
     }
 
     /**

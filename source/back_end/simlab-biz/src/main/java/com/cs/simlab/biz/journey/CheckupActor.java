@@ -1,5 +1,7 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -49,7 +51,7 @@ public final class CheckupActor {
     private final Random random;
 
     public CheckupActor(JsonHttp http) {
-        this(http, new Random());
+        this(http, SimRand.r());
     }
 
     public CheckupActor(JsonHttp http, Random random) {

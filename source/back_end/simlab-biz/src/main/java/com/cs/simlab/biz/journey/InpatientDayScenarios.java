@@ -1,24 +1,46 @@
 package com.cs.simlab.biz.journey;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
+import java.util.Random;
 import com.cs.simlab.biz.persona.AllergyFactory;
+import java.util.Random;
 import com.cs.simlab.biz.persona.DeptProfile;
+import java.util.Random;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.util.Random;
 import java.math.BigDecimal;
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.time.LocalDateTime;
+import java.util.Random;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 
 /**
@@ -505,7 +527,7 @@ public final class InpatientDayScenarios {
 
     /** 病种住院天数区间：肺炎 6~10 天，心衰 8~14 天，髋部骨折 8~16 天，其余 7~12 天。 */
     private int sampleLos(String icdCode) {
-        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        Random rnd = SimRand.r();
         if (icdCode != null && icdCode.startsWith("J18")) {
             return 6 + rnd.nextInt(5);
         }

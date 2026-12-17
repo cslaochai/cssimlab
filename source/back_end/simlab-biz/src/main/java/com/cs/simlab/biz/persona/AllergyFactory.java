@@ -1,11 +1,12 @@
 package com.cs.simlab.biz.persona;
 
+import com.cs.simlab.common.util.SimRand;
+
 import java.time.LocalDate;
 import java.time.Period;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 /**
@@ -171,11 +172,11 @@ public final class AllergyFactory {
     }
 
     public static Profile of(Persona persona) {
-        return of(persona.birthDate(), persona.gender(), ThreadLocalRandom.current());
+        return of(persona.birthDate(), persona.gender(), SimRand.r());
     }
 
     public static Profile of(LocalDate birthDate, int gender) {
-        return of(birthDate, gender, ThreadLocalRandom.current());
+        return of(birthDate, gender, SimRand.r());
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
@@ -21,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -972,7 +973,7 @@ public final class NurseRosterService {
             return a.assignedDays < b.assignedDays;
         }
         // 全部平手时别按名单顺序挑，否则全院几百个病区同一步调
-        return ThreadLocalRandom.current().nextBoolean();
+        return SimRand.r().nextBoolean();
     }
 
     // ───────────────────────── 写入与流转 ─────────────────────────
@@ -1300,7 +1301,7 @@ public final class NurseRosterService {
 
         NurseState(Nurse nurse) {
             this.nurse = nurse;
-            this.bias = ThreadLocalRandom.current().nextInt(0, 481);
+            this.bias = SimRand.r().nextInt(0, 481);
         }
 
         /** shift 跨零点（16:00-23:00 不跨，00:00-08:00 不跨，但 22:00-06:00 会）时按 +1 天算。 */

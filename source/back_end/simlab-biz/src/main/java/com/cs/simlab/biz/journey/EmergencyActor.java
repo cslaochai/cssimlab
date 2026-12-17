@@ -1,21 +1,37 @@
 package com.cs.simlab.biz.journey;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.persona.AllergyFactory;
+import java.util.Random;
 import com.cs.simlab.biz.persona.Persona;
+import java.util.Random;
 import com.cs.simlab.biz.persona.PersonaFactory;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
 
+import java.util.Random;
 import java.time.LocalDate;
+import java.util.Random;
 import java.time.LocalDateTime;
+import java.util.Random;
 import java.time.Period;
+import java.util.Random;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 急诊动线的执行手：一次动作 = 一次 HIS 接口调用，状态正本在 HIS。
@@ -732,7 +748,7 @@ public final class EmergencyActor {
 
     /** 分级抽样：I 3% / II 12% / III 55% / IV 30%。 */
     public static int pickLevel(double l1, double l2, double l3) {
-        double r = ThreadLocalRandom.current().nextDouble();
+        double r = SimRand.r().nextDouble();
         if (r < l1) {
             return 1;
         }
@@ -757,7 +773,7 @@ public final class EmergencyActor {
             default -> List.of("右踝扭伤 2 小时", "全身皮疹伴瘙痒 1 天", "咽痛 2 天", "手指割伤，要求换药",
                     "血压偏高，要求复测");
         };
-        return pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+        return pool.get(SimRand.r().nextInt(pool.size()));
     }
 
     /** 初步诊断跟着主诉走，别出现「扭伤」配「急性心梗」这种自相矛盾的组合。 */
@@ -856,7 +872,7 @@ public final class EmergencyActor {
 
     /** 生命体征 JSON（HIS 侧按同一份数据算 MEWS，仿真不自己算分）。 */
     public static String vitalsOf(int level) {
-        ThreadLocalRandom r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         int spo2;
         int sbp;
         int dbp;
@@ -915,7 +931,7 @@ public final class EmergencyActor {
     }
 
     public static int consciousnessOf(int level) {
-        ThreadLocalRandom r = ThreadLocalRandom.current();
+        Random r = SimRand.r();
         return switch (level) {
             case 1 -> r.nextInt(3, 5);
             case 2 -> r.nextInt(1, 3);

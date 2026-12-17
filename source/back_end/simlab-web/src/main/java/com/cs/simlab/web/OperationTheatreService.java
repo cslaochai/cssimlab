@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
@@ -380,7 +382,7 @@ public class OperationTheatreService {
             }
             Template t = templateFor(cand.team(), today.size(), genderOf(cand.admission()));
             boolean emergency = night
-                    || java.util.concurrent.ThreadLocalRandom.current().nextDouble() < c.getEmergencyRate();
+                    || SimRand.r().nextDouble() < c.getEmergencyRate();
             Slot slot = pickSlot(occ, cand, t, now, night, emergency, anesLoad);
             if (slot == null) {
                 notes.add(night ? "值班间今夜的空档也排满了" : "今天的台已排到 day-end 或手术间排满");

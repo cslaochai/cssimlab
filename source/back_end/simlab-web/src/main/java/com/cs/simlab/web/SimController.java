@@ -45,6 +45,7 @@ public class SimController {
     private final MerchantOnboardService merchantOnboard;
     private final NutritionService nutrition;
     private final ConsultService consult;
+    private final DaySurgeryService daySurgery;
     private final CheckupService checkup;
     private final TransferService transfer;
     private final BizSimProperties props;
@@ -59,6 +60,7 @@ public class SimController {
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          MerchantOnboardService merchantOnboard, NutritionService nutrition,
                          ConsultService consult,
+                         DaySurgeryService daySurgery,
                          CheckupService checkup,
                          TransferService transfer,
                          BizSimProperties props, ObjectMapper objectMapper) {
@@ -78,6 +80,7 @@ public class SimController {
         this.merchantOnboard = merchantOnboard;
         this.nutrition = nutrition;
         this.consult = consult;
+        this.daySurgery = daySurgery;
         this.checkup = checkup;
         this.transfer = transfer;
         this.props = props;
@@ -553,6 +556,34 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", nutrition.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 日间手术闭环：只读观察台（在途轮次、当日计数、各科室医生/护士岗位与最近动作）。 */
+    @GetMapping("/day-surgery/status")
+    public Map<String, Object> daySurgeryStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", daySurgery.status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 日间手术闭环：手动推一轮（评估/安排/完成/离院/随访 + 补新登记），仅 IDE/直连联调用。 */
+    @PostMapping("/day-surgery/sweep")
+    public Map<String, Object> daySurgerySweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", daySurgery.sweep());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

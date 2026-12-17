@@ -115,6 +115,9 @@ public class BizSimProperties {
     /** 营养科链路：在院患者的筛查→膳食方案→营养科接收→订餐生成→配餐配送签收→会诊→月报，外加双向转诊。 */
     private Nutrition nutrition = new Nutrition();
 
+    /** 日间手术链路：医生按科室开单/评估/安排/完成，病区护士离院与随访，全程真实岗位账号走 HIS 接口。 */
+    private DaySurgery daySurgery = new DaySurgery();
+
     /** ICU 专科监护链路：在院患者入 ICU → 按间隔登记床边监护记录 → 到点出科，让 ICU 看板与床边监护仪有活数据。 */
     private IcuWatch icuWatch = new IcuWatch();
 
@@ -235,6 +238,14 @@ public class BizSimProperties {
 
     public void setNutrition(Nutrition nutrition) {
         this.nutrition = nutrition;
+    }
+
+    public DaySurgery getDaySurgery() {
+        return daySurgery;
+    }
+
+    public void setDaySurgery(DaySurgery daySurgery) {
+        this.daySurgery = daySurgery;
     }
 
     public Consult getConsult() {
@@ -1772,6 +1783,12 @@ public class BizSimProperties {
         this.seed = seed;
     }
 
+    /** 配置绑定完成后把统一随机源按 cs-sim.seed 重置一次：0 = 每次启动不同，正数 = 可复现。 */
+    @jakarta.annotation.PostConstruct
+    void initSimRand() {
+        com.cs.simlab.common.util.SimRand.configure(seed);
+    }
+
     public int getAutoConcurrency() {
         return autoConcurrency;
     }
@@ -2355,8 +2372,10 @@ public class BizSimProperties {
         private int newAdmitPerRound = 1;
         /** 相邻两个阶段的最小间隔（分钟，仿真压缩口径）：不到间隔本轮停在原阶段。 */
         private int minStageGapMinutes = 2;
-        /** 入院满多少小时（仿真口径）才允许结算出院：之前只做护理巡视与执行。 */
+        /** 入院满多少小时（仿真口径）才允许结算出院：旧上下文没有计划出院时刻时的兜底口径。 */
         private int dischargeAfterHours = 26;
+        /** 计划出院前多少小时开始走出院预审 → 出院评估签名 → 出院记录（病案文书 type=7）→ 到点办理出院。 */
+        private int dischargePrepLeadHours = 12;
         /** 单个阶段动作失败后的冷却（分钟）：别每轮都撞同一个报错。 */
         private int cooldownMinutes = 30;
         /** 连续多少轮回读 HIS 都查不到该住院单，按失联兜底收尾（避免实例永久挂在途）。 */
@@ -2391,6 +2410,8 @@ public class BizSimProperties {
         public void setMinStageGapMinutes(int minStageGapMinutes) { this.minStageGapMinutes = minStageGapMinutes; }
         public int getDischargeAfterHours() { return dischargeAfterHours; }
         public void setDischargeAfterHours(int dischargeAfterHours) { this.dischargeAfterHours = dischargeAfterHours; }
+        public int getDischargePrepLeadHours() { return dischargePrepLeadHours; }
+        public void setDischargePrepLeadHours(int dischargePrepLeadHours) { this.dischargePrepLeadHours = dischargePrepLeadHours; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
@@ -2478,6 +2499,93 @@ public class BizSimProperties {
         public void setReferralFinishMinutes(int referralFinishMinutes) { this.referralFinishMinutes = referralFinishMinutes; }
         public double getReferralCancelRatio() { return referralCancelRatio; }
         public void setReferralCancelRatio(double referralCancelRatio) { this.referralCancelRatio = referralCancelRatio; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 日间手术链路：预约登记 → 术前评估 → 手术安排 → 完成手术 → 术后观察 → 离院 → 24h 随访。
+     *
+     * <p>仿真按真实岗位走：开单/评估/安排/完成用术中科室的医师账号（10013），离院/随访用
+     * 本科室病区护士或护士长账号（10014/10021）。系统管理员不参与任何写操作。
+     * 推进节奏取 HIS 单据自己的时间字段，进程重启接着原单继续。
+     */
+    public static class DaySurgery {
+        /** 总开关：关掉不新开单、也不推进在办单。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）。 */
+        private int tickMinutes = 2;
+        /** 启动后首轮延迟（秒）。 */
+        private int firstDelaySeconds = 45;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 参与日间手术仿真的科室（与 HIS 准入目录的 dept_id 对齐）。 */
+        private java.util.List<Long> deptIds = new java.util.ArrayList<>(java.util.List.of(19580013L, 19580020L, 19580030L));
+        /** 单轮最多新开几张登记单。 */
+        private int maxNewPerRound = 1;
+        /** 每科每天最多新开几张（自然日重置）。 */
+        private int maxNewPerDay = 6;
+        /** 每科同时在办（待评估/评估通过/已安排/术后观察）上限。 */
+        private int maxOpenPerDept = 12;
+        /** 开单后多久才做术前评估（分钟）。 */
+        private int evalDwellMinutes = 2;
+        /** 评估通过后多久才安排手术（分钟）。 */
+        private int arrangeDwellMinutes = 3;
+        /** 手术时长下界（分钟）。 */
+        private int surgeryMinMinutes = 45;
+        /** 手术时长上界（分钟）。 */
+        private int surgeryMaxMinutes = 90;
+        /** 术后观察多久可登记离院（分钟）。 */
+        private int observeMinutes = 60;
+        /** 离院/转住院后多久做 24h 随访（分钟，仿真压缩口径）。 */
+        private int followDelayMinutes = 10;
+        /** 待评估单取消比例（患者改期/不符合条件）。 */
+        private double cancelRatio = 0.08;
+        /** 术前评估不通过比例（仍留在待评估，下一轮可重评）。 */
+        private double evalFailRatio = 0.08;
+        /** 离院方式为非计划再入院的比例（其余按时离院）。 */
+        private double readmitRatio = 0.05;
+        /** 单步失败冷却（分钟）。 */
+        private int cooldownMinutes = 15;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public java.util.List<Long> getDeptIds() { return deptIds; }
+        public void setDeptIds(java.util.List<Long> deptIds) { this.deptIds = deptIds == null ? new java.util.ArrayList<>() : deptIds; }
+        public int getMaxNewPerRound() { return maxNewPerRound; }
+        public void setMaxNewPerRound(int maxNewPerRound) { this.maxNewPerRound = maxNewPerRound; }
+        public int getMaxNewPerDay() { return maxNewPerDay; }
+        public void setMaxNewPerDay(int maxNewPerDay) { this.maxNewPerDay = maxNewPerDay; }
+        public int getMaxOpenPerDept() { return maxOpenPerDept; }
+        public void setMaxOpenPerDept(int maxOpenPerDept) { this.maxOpenPerDept = maxOpenPerDept; }
+        public int getEvalDwellMinutes() { return evalDwellMinutes; }
+        public void setEvalDwellMinutes(int evalDwellMinutes) { this.evalDwellMinutes = evalDwellMinutes; }
+        public int getArrangeDwellMinutes() { return arrangeDwellMinutes; }
+        public void setArrangeDwellMinutes(int arrangeDwellMinutes) { this.arrangeDwellMinutes = arrangeDwellMinutes; }
+        public int getSurgeryMinMinutes() { return surgeryMinMinutes; }
+        public void setSurgeryMinMinutes(int surgeryMinMinutes) { this.surgeryMinMinutes = surgeryMinMinutes; }
+        public int getSurgeryMaxMinutes() { return surgeryMaxMinutes; }
+        public void setSurgeryMaxMinutes(int surgeryMaxMinutes) { this.surgeryMaxMinutes = surgeryMaxMinutes; }
+        public int getObserveMinutes() { return observeMinutes; }
+        public void setObserveMinutes(int observeMinutes) { this.observeMinutes = observeMinutes; }
+        public int getFollowDelayMinutes() { return followDelayMinutes; }
+        public void setFollowDelayMinutes(int followDelayMinutes) { this.followDelayMinutes = followDelayMinutes; }
+        public double getCancelRatio() { return cancelRatio; }
+        public void setCancelRatio(double cancelRatio) { this.cancelRatio = cancelRatio; }
+        public double getEvalFailRatio() { return evalFailRatio; }
+        public void setEvalFailRatio(double evalFailRatio) { this.evalFailRatio = evalFailRatio; }
+        public double getReadmitRatio() { return readmitRatio; }
+        public void setReadmitRatio(double readmitRatio) { this.readmitRatio = readmitRatio; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }

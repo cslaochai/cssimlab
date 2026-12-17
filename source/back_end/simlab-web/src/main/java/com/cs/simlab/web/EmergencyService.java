@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.EmergencyActor;
 import com.cs.simlab.biz.journey.EmergencyActor.StageResult;
@@ -24,7 +26,6 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -295,7 +296,7 @@ public class EmergencyService {
                 }
                 // 候诊超时：先按概率复评上调，再在下一轮接诊
                 if (!v.reevaluated && v.level > 1
-                        && ThreadLocalRandom.current().nextDouble() < cfg.getReevalRatio()) {
+                        && SimRand.r().nextDouble() < cfg.getReevalRatio()) {
                     res = actor.reevaluate(v);
                     path = "/emergency/reevaluate";
                     if (res.ok() && !res.skipped()) {
@@ -318,7 +319,7 @@ public class EmergencyService {
                             "诊治中（已 " + treated + " 秒 / " + cfg.getTreatSeconds() + " 秒）", null, null));
                     return;
                 }
-                double roll = ThreadLocalRandom.current().nextDouble();
+                double roll = SimRand.r().nextDouble();
                 if (shouldTryIcu(v, cfg)) {
                     // 危重/病情恶化：直接收入 ICU 病区（待分床），由 ICU 分床入科接手
                     res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
@@ -367,7 +368,7 @@ public class EmergencyService {
                     }
                 }
                 if (res == null) {
-                    if (ThreadLocalRandom.current().nextDouble() < 0.6) {
+                    if (SimRand.r().nextDouble() < 0.6) {
                         res = actor.admit(v);
                         path = "/emergency/admit";
                     } else {
@@ -418,7 +419,7 @@ public class EmergencyService {
         if (cfg.getIcuAdmitRatio() <= 0) {
             return false;
         }
-        return v.level <= 2 || ThreadLocalRandom.current().nextDouble() < cfg.getIcuAdmitRatio();
+        return v.level <= 2 || SimRand.r().nextDouble() < cfg.getIcuAdmitRatio();
     }
 
     // ── 候诊兜底巡查 ────────────────────────────────────────
@@ -594,7 +595,7 @@ public class EmergencyService {
                 continue;
             }
 
-            double roll = ThreadLocalRandom.current().nextDouble();
+            double roll = SimRand.r().nextDouble();
             StageResult res;
             if (roll < cfg.getDeathRatio()) {
                 res = actor.closeById(doctor, id, no, 6);
@@ -726,13 +727,13 @@ public class EmergencyService {
 
             StageResult res;
             if (cfg.getOverdueDeathRatio() > 0 && hardStop
-                    && ThreadLocalRandom.current().nextDouble() < cfg.getOverdueDeathRatio()) {
+                    && SimRand.r().nextDouble() < cfg.getOverdueDeathRatio()) {
                 res = actor.closeById(doctor, id, no, 6);
                 if (res.ok()) {
                     diedN++;
                     died.increment();
                 }
-            } else if (level <= 2 || ThreadLocalRandom.current().nextDouble() < cfg.getOverdueAdmitRatio()) {
+            } else if (level <= 2 || SimRand.r().nextDouble() < cfg.getOverdueAdmitRatio()) {
                 // I/II 级不论配比一律先试收住院；取不到床再改离院，不留挂着
                 res = actor.admitById(doctor, id, no, row.path("diagnosis").asText(""));
                 if (res.ok()) {
@@ -845,7 +846,7 @@ public class EmergencyService {
         appendStep(instanceId, res, "/emergency/register");
 
         // 复评：II 级以下按概率上调一级
-        if (v.level > 1 && ThreadLocalRandom.current().nextDouble() < Math.max(0.4, cfg.getReevalRatio())) {
+        if (v.level > 1 && SimRand.r().nextDouble() < Math.max(0.4, cfg.getReevalRatio())) {
             res = actor.reevaluate(v);
             steps.add(step("/emergency/reevaluate", res));
             appendStep(instanceId, res, "/emergency/reevaluate");
@@ -863,7 +864,7 @@ public class EmergencyService {
         }
         accepted.increment();
 
-        double roll = ThreadLocalRandom.current().nextDouble();
+        double roll = SimRand.r().nextDouble();
         res = null;
         if (shouldTryIcu(v, cfg)) {
             res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());

@@ -1,5 +1,7 @@
 package com.cs.simlab.web;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
@@ -28,7 +30,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 住院转科管理仿真：按天滚动造「转出科室医师发起 → 转入科室医师接收（或转出科室撤销）」。
@@ -459,7 +460,7 @@ public class TransferService {
         int ageDays = age * 365;
 
         // 意愿：ICU 患者转回普通病区（类型 4）；普通患者里少量转入 ICU（类型 3，有床才成）
-        int roll = ThreadLocalRandom.current().nextInt(100);
+        int roll = SimRand.r().nextInt(100);
         boolean toIcu = !fromIcu && roll < (int) Math.round(c.getIcuInRatio() * 100);
         String fromGroup = groupOf(fromDeptName);
 
@@ -563,7 +564,7 @@ public class TransferService {
                 }
             });
         }
-        return free.isEmpty() ? null : free.get(ThreadLocalRandom.current().nextInt(free.size()));
+        return free.isEmpty() ? null : free.get(SimRand.r().nextInt(free.size()));
     }
 
     // ── 转科业务文案：理由 / 撤销原因 / 接收备注 ────────────────

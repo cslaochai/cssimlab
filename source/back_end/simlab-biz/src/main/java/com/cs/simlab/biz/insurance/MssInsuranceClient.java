@@ -1,24 +1,43 @@
 package com.cs.simlab.biz.insurance;
 
+import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
+
+import java.util.Random;
 import com.cs.simlab.biz.auth.Sm2Encryptor;
+import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
+import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
+import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
+import java.util.Random;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Random;
 import org.slf4j.Logger;
+import java.util.Random;
 import org.slf4j.LoggerFactory;
 
+import java.util.Random;
 import java.math.BigDecimal;
+import java.util.Random;
 import java.time.LocalTime;
+import java.util.Random;
 import java.time.format.DateTimeFormatter;
+import java.util.Random;
 import java.util.ArrayDeque;
+import java.util.Random;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.Deque;
+import java.util.Random;
 import java.util.LinkedHashMap;
+import java.util.Random;
 import java.util.List;
+import java.util.Random;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 医保局端（CSMIS）参保开户，兼一个内存台账给看板看。
@@ -91,13 +110,13 @@ public class MssInsuranceClient {
                 return type;
             }
             // 新患者按参保概率随机：未抽中的按自费建档，不在医保侧开户，也不计入开户失败。
-            if (!forceEnroll && ThreadLocalRandom.current().nextDouble() >= cfg.getInsuredRatio()) {
+            if (!forceEnroll && SimRand.r().nextDouble() >= cfg.getInsuredRatio()) {
                 return selfPay(idCard, name);
             }
-            boolean employee = age >= 18 && (age >= 60 || ThreadLocalRandom.current().nextDouble() < cfg.getEmployeeRatio());
+            boolean employee = age >= 18 && (age >= 60 || SimRand.r().nextDouble() < cfg.getEmployeeRatio());
             String insuranceType = employee ? "2" : "3";
             BigDecimal balance = employee
-                    ? BigDecimal.valueOf(ThreadLocalRandom.current().nextInt(
+                    ? BigDecimal.valueOf(SimRand.r().nextInt(
                             cfg.getEmployeeAccountMin(), cfg.getEmployeeAccountMax() + 1))
                     : BigDecimal.ZERO;
             ObjectNode body = http.mapper().createObjectNode();
@@ -116,11 +135,11 @@ public class MssInsuranceClient {
             body.put("insuredDate", java.time.LocalDate.now().toString());
             body.put("unitName", unitName(employee, age));
             body.put("payBase", employee
-                    ? BigDecimal.valueOf(ThreadLocalRandom.current().nextInt(62, 159) * 100L)
+                    ? BigDecimal.valueOf(SimRand.r().nextInt(62, 159) * 100L)
                     : BigDecimal.ZERO);
             body.put("payMonths", employee
-                    ? 12 + ThreadLocalRandom.current().nextInt(168)
-                    : ThreadLocalRandom.current().nextInt(36));
+                    ? 12 + SimRand.r().nextInt(168)
+                    : SimRand.r().nextInt(36));
             body.put("treatStatus", 1);
             CallResult saved = http.post("/insure/person/save", t, body.toString());
             if (saved.bizCode() != 200) {
@@ -248,7 +267,7 @@ public class MssInsuranceClient {
         };
         String[] schools = {"长沙市雅礼中学", "湖南师范大学附属中学", "长沙市长郡中学"};
         String[] communities = {"岳麓区麓谷社区", "雨花区侯家塘社区", "芙蓉区五里牌社区", "天心区坡子街社区"};
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        Random rnd = SimRand.r();
         if (employee) {
             return employers[rnd.nextInt(employers.length)];
         }

@@ -1,5 +1,7 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.common.util.SimRand;
+
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -274,7 +276,7 @@ public final class MasterDataService {
             }
         }
         if (!near.isEmpty()) {
-            return near.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(near.size()));
+            return near.get(SimRand.r().nextInt(near.size()));
         }
         if (deptId != null) {
             // 本科室没有两小时内开诊的号段：在本科室范围内轮转，仍然不跨科
@@ -287,7 +289,7 @@ public final class MasterDataService {
             if (own.isEmpty()) {
                 return null;
             }
-            return own.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(own.size()));
+            return own.get(SimRand.r().nextInt(own.size()));
         }
         int i = Math.floorMod(slotCursor.getAndIncrement(), list.size());
         return list.get(i);
@@ -350,7 +352,7 @@ public final class MasterDataService {
             }
         }
         List<SlotInfo> use = near.isEmpty() ? match : near;
-        return use.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(use.size()));
+        return use.get(SimRand.r().nextInt(use.size()));
     }
 
     public Drug drug(RoleSession admin) {

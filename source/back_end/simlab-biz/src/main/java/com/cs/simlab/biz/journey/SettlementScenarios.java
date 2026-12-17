@@ -21,12 +21,12 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * 财务结算域：住院预交金、费用记账与红冲、中途结算、出院结算（含欠费）、
+ * 财务结算域：费用记账与红冲、中途结算、出院结算（含欠费）、
  * 退费申请审批链、发票开具/作废/重开、财务日结（落库+审核+对账）。
  *
  * <p>门诊收费（挂号/诊间/退费/发票）在 {@link FinanceScenarios} 与 {@link MoneyEdgeScenarios} 里跑过，
- * 但住院这一段只有「出院前结清」一条顺风路径，中途结算、预交金抵扣、欠费出账、
- * 退费申请审批、日结落库都没进过包。这里补的就是「钱从账户进账单、再从账单退回账户」这一整段。
+ * 但住院这一段只有「出院前结清」一条顺风路径，中途结算、欠费出账、
+ * 退费申请审批、日结落库都没进过包。本系统不设住院预交金：出院结算出账单后直接缴费（或挂欠费）。
  *
  * <p>每条用例自带造数：开一位在院患者 → 记账 → 结算/收款 → 出院，失败路径断言「第二次必须被拦」。
  */
@@ -73,10 +73,9 @@ public final class SettlementScenarios {
 
     public List<Map<String, Object>> runAll() {
         List<Map<String, Object>> out = new ArrayList<>();
-        out.add(guard("住院预交金充退闭环", "充值 2000 → 余额 2000 → 退 500 → 余额 1500；余额/个账不能当预交金来源", this::prepayLoop));
         out.add(guard("费用记账幂等与红冲", "同源重复记账不重复入账；红冲后可再冲、超量必拒", this::feeBookAndReverse));
         out.add(guard("住院中途结算", "记账 3 行 → 中途结算 → 全额收款 → 账单结清", this::midStaySettle));
-        out.add(guard("出院结算（余额抵扣+欠费出账）", "余额抵一部分、差额挂欠费；未付清仍可出院", this::dischargeSettle));
+        out.add(guard("出院结算（欠费出账）", "记账 1500 → 出账单应缴 1500 → 挂欠费；未付清仍可出院", this::dischargeSettle));
         out.add(guard("退费申请审批执行链", "未审批禁执行、审批通过可执行、执行后二次执行被拒", this::refundApplyChain));
         out.add(guard("出院结算撤销重结", "按行退被拒；整单撤销后原单作废；无待结算费用时重新结算被拒", this::dischargeReverse));
         out.add(guard("发票开具/作废/重开", "一账单一有效票；重复开票被拒；作废后可重开", this::invoiceLifecycle));
@@ -90,51 +89,6 @@ public final class SettlementScenarios {
         out.add(guard("DRG 分组模拟（批量/单条）", "最近病案首页批量入组落库；单条重跑覆盖不新增", this::drgSimulate));
         out.add(guard("DRG/DIP 按病种付费结算", "出院结算账单测算落库；特例单议申请→提交→审核", this::medpaySettle));
         return out;
-    }
-
-    // ── 预交金 ─────────────────────────────────────────────
-
-    private String prepayLoop() {
-        Placement p = place();
-        if (p == null) {
-            return "SKIP:" + lastReason;
-        }
-        RoleSession cashier = pool.one("cashier");
-        if (cashier == null) {
-            return "FAIL:缺收费员账号";
-        }
-        try {
-            String err = prepay(cashier, p.admissionId, 1, new BigDecimal("2000"), "仿真：入院预交金充值");
-            if (err != null) {
-                return "FAIL:" + err;
-            }
-            BigDecimal balance = balance(cashier, p.admissionId);
-            if (balance.compareTo(new BigDecimal("2000")) != 0) {
-                return "FAIL:充值 2000 后余额是 " + balance;
-            }
-            err = prepay(cashier, p.admissionId, 2, new BigDecimal("500"), "仿真：退部分预交金");
-            if (err != null) {
-                return "FAIL:退预交金失败：" + err;
-            }
-            balance = balance(cashier, p.admissionId);
-            if (balance.compareTo(new BigDecimal("1500")) != 0) {
-                return "FAIL:退 500 后余额是 " + balance + "，应为 1500";
-            }
-            // 院内余额/医保个账不能当预交金来源：日结会凭空多出一块现金
-            ObjectNode bad = http.mapper().createObjectNode();
-            bad.put("admissionId", p.admissionId);
-            bad.put("prepayType", 1);
-            bad.put("amount", new BigDecimal("100"));
-            bad.put("payMethod", 5);
-            bad.put("remark", "边角：余额当预交金来源");
-            CallResult badR = http.post("/charge/inpatient/account/prepay/save", cashier.token(), bad.toString());
-            if (badR.bizCode() == 200) {
-                return "FAIL:用院内余额充预交金被接受（现金抽屉会凭空多 100）";
-            }
-            return null;
-        } finally {
-            settleAndDischarge(p, 1);
-        }
     }
 
     // ── 记账 ───────────────────────────────────────────────
@@ -266,11 +220,8 @@ public final class SettlementScenarios {
             return "FAIL:缺收费员账号";
         }
         try {
-            String err = prepay(cashier, p.admissionId, 1, new BigDecimal("1000"), "仿真：出院结算前预交");
-            if (err != null) {
-                return "FAIL:" + err;
-            }
             long s1 = p.admissionId * 10 + 5;
+            String err;
             err = bookOrErr(cashier, p, 7, "床位费", new BigDecimal("150"), new BigDecimal("5"), s1);
             if (err != null) {
                 return "FAIL:" + err;
@@ -282,23 +233,19 @@ public final class SettlementScenarios {
             ObjectNode settle = http.mapper().createObjectNode();
             settle.put("admissionId", p.admissionId);
             settle.put("settleMode", 1);
-            settle.put("remark", "仿真：出院结算（余额抵扣）");
+            settle.put("remark", "仿真：出院结算（欠费出账）");
             CallResult r = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
             if (r.bizCode() != 200) {
                 return "FAIL:出院结算失败：" + r.message();
             }
             long billId = r.data().path("id").asLong();
             BigDecimal payable = new BigDecimal(r.data().path("payableAmount").asText("0"));
-            BigDecimal used = new BigDecimal(r.data().path("balanceUsed").asText("0"));
             BigDecimal arrears = new BigDecimal(r.data().path("arrearsAmount").asText("0"));
             if (payable.compareTo(new BigDecimal("1500")) != 0) {
                 return "FAIL:出院结算应缴 " + payable + "，记账合计应为 1500";
             }
-            if (used.compareTo(new BigDecimal("1000")) != 0) {
-                return "FAIL:预交金抵扣 " + used + "，应抵 1000";
-            }
-            if (arrears.compareTo(new BigDecimal("500")) != 0) {
-                return "FAIL:欠费 " + arrears + "，应为 500";
+            if (arrears.compareTo(new BigDecimal("1500")) != 0) {
+                return "FAIL:欠费 " + arrears + "，未缴费应为 1500";
             }
             lastDischargeBillId = billId;
             lastDischargeAdmissionId = p.admissionId;
@@ -1012,25 +959,6 @@ public final class SettlementScenarios {
                              BigDecimal price, BigDecimal quantity, long sourceId) {
         CallResult r = book(cashier, p, itemType, itemName, price, quantity, sourceId);
         return r.bizCode() == 200 ? null : "记账失败 " + r.bizCode() + " " + r.message();
-    }
-
-    private String prepay(RoleSession cashier, long admissionId, int type, BigDecimal amount, String remark) {
-        ObjectNode b = http.mapper().createObjectNode();
-        b.put("admissionId", admissionId);
-        b.put("prepayType", type);
-        b.put("amount", amount);
-        b.put("payMethod", 1);
-        b.put("remark", remark);
-        CallResult r = http.post("/charge/inpatient/account/prepay/save", cashier.token(), b.toString());
-        return r.bizCode() == 200 ? null : r.message();
-    }
-
-    private BigDecimal balance(RoleSession cashier, long admissionId) {
-        CallResult r = http.get("/charge/inpatient/account/prepay/balance?admissionId=" + admissionId, cashier.token());
-        if (r.bizCode() != 200) {
-            return BigDecimal.ZERO;
-        }
-        return new BigDecimal(r.data().path("balance").asText("0"));
     }
 
     private CallResult pay(RoleSession cashier, long billId, BigDecimal amount) {

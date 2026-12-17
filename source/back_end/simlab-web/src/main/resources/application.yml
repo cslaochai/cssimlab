@@ -362,6 +362,9 @@ cs-sim:
     admit-per-round: 1            # 每轮最多新收 1 位
     record-interval-seconds: 45   # 两次床边监护记录最小间隔
     discharge-after-minutes: 90   # 在科满 90 分钟出科（仿真压缩口径）
+    # ICU 出科转普通病区后，按「恢复期 5~7 天」压缩为 5~7 分钟办理出院结算
+    post-icu-discharge-min-minutes: 5
+    post-icu-discharge-max-minutes: 7
     cooldown-minutes: 10
 
   # ───────────── 普通科间 / 药学 / 其他会诊闭环：受邀科室医师接诊 → 出结论 → 回写病历 ─────────────
@@ -458,6 +461,8 @@ cs-sim:
     observe-ratio: 0.22
     admit-ratio: 0.18
     death-ratio: 0.02
+    # 急诊危重（I/II 级）直接收入 ICU 病区待分床；其余分级按此概率模拟病情恶化转 ICU
+    icu-admit-ratio: 0.25
     cooldown-minutes: 15          # 单步失败冷却
     max-not-found-rounds: 3       # 连续多少轮回读查无此记录，按失联兜底收尾
     # 留观兜底：进程重启会把在途实例标成 INTERRUPTED，HIS 侧的单还占着床却没人推，

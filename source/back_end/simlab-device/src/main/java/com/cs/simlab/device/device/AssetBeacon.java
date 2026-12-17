@@ -33,6 +33,9 @@ public class AssetBeacon extends DeviceRuntime {
     /** 位置跳转强度按"每小时几次"配，换算成本设备的每 tick 概率。 */
     private final double moveProb;
 
+    /** 离位设备每 tick 被送回授权区的概率：稳态离位率约 1/(1+9)≈10%，即少量设备在外流转。 */
+    private static final double RETURN_PROB = 0.9;
+
     public AssetBeacon(DevicePlatformProperties props, ScheduledExecutorService scheduler,
                       String id, String assetName, String homeArea) throws MqttException {
         super(props, scheduler, "asset", id, props.getAssetIntervalMs());
@@ -106,7 +109,14 @@ public class AssetBeacon extends DeviceRuntime {
     @Override
     protected void step() {
         if (chance(moveProb)) {
-            String next = AREAS.get(rnd.nextInt(AREAS.size()));
+            String next;
+            boolean away = homeArea != null && AREAS.contains(homeArea) && !homeArea.equals(area);
+            if (away) {
+                // 已离位：被借走/推错楼层的设备最终会被送回授权区，否则全院子信标会被随机游走洗成一片离位
+                next = chance(RETURN_PROB) ? homeArea : AREAS.get(rnd.nextInt(AREAS.size()));
+            } else {
+                next = AREAS.get(rnd.nextInt(AREAS.size()));
+            }
             if (!next.equals(area)) {
                 log.info("{} 位置变化：{} → {}", id, area, next);
                 area = next;

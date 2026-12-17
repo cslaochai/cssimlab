@@ -6,7 +6,10 @@ import com.cs.simlab.biz.journey.InfusionRunner;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.persist.SimPersistService;
+import com.cs.simlab.persist.entity.SimRunInstance;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -18,6 +21,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,6 +72,8 @@ public class InfusionService {
     private final List<Map<String, Object>> recent = new CopyOnWriteArrayList<>();
     private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
     private volatile String boardError = "";
+    /** 本进程正在跑的输液号：断点续跑扫描时跳过，避免同一个患者被两个线程同时推巡视。 */
+    private final Set<String> activeNos = ConcurrentHashMap.newKeySet();
 
     public InfusionService(BizSimProperties props, JourneyService journey, SimPersistService persist,
                            SimTickScheduler ticker) {
@@ -76,6 +83,75 @@ public class InfusionService {
         this.persist = persist;
         this.ticker = ticker;
         this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x1F3D5B79L);
+    }
+
+    @PostConstruct
+    public void init() {
+        // 断点续跑节拍：进程重启后认出库里还挂在「输注中/巡视」阶段的输液实例，用检查点字段接着走
+        ticker.registerAdaptive("infusion-resume", 45, 60, this::resumeTick);
+    }
+
+    /**
+     * 断点续跑一轮：扫 RUNNING 的 INFUSION 实例，带 ck 检查点且未被本进程接管的，
+     * 交给虚拟线程从时间戳断点继续（停机期间错过的巡视不补做）。
+     */
+    private long resumeTick() {
+        if (persist == null) {
+            return 60;
+        }
+        try {
+            for (SimRunInstance inst : persist.listRunning("INFUSION")) {
+                String refNo = inst.getRefNo() == null ? "" : inst.getRefNo();
+                if (!refNo.isBlank() && activeNos.contains(refNo)) {
+                    continue;
+                }
+                if (inst.getDetailJson() == null || !inst.getDetailJson().contains("ckInfusionStartAt")) {
+                    continue;
+                }
+                Map<String, Object> data;
+                try {
+                    data = http.mapper().readValue(inst.getDetailJson(),
+                            new TypeReference<LinkedHashMap<String, Object>>() {});
+                } catch (Exception e) {
+                    continue;
+                }
+                if (truthy(data.get("ckFinished"))) {
+                    continue;
+                }
+                String key = refNo.isBlank() ? "inst-" + inst.getId() : refNo;
+                if (!activeNos.add(key)) {
+                    continue;
+                }
+                log.info("输液断点续跑：认出实例 {}（输液号 {}，已巡视 {}/{}）", inst.getId(), refNo,
+                        data.get("ckDoneRounds"), data.get("ckRounds"));
+                workers.submit(() -> {
+                    active.increment();
+                    try {
+                        InfusionRunner runner = new InfusionRunner(props, http, journey.masterData(), journey.pool());
+                        runner.setSink(newPersistSink());
+                        record(runner.resume(data, newPersistSink()));
+                    } catch (Exception e) {
+                        failed.increment();
+                        addFailure(String.valueOf(data.getOrDefault("patientName", "-")), "断点续跑异常",
+                                e.getClass().getSimpleName() + ": " + e.getMessage());
+                        log.warn("输液断点续跑异常：{}", e.getMessage());
+                    } finally {
+                        active.decrement();
+                        activeNos.remove(key);
+                    }
+                });
+            }
+        } catch (Exception e) {
+            log.debug("输液断点续跑扫描异常：{}", e.getMessage());
+        }
+        return 60;
+    }
+
+    private static boolean truthy(Object v) {
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        return v != null && ("true".equalsIgnoreCase(v.toString()) || "1".equals(v.toString()));
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -249,6 +325,7 @@ public class InfusionService {
             recent.remove(recent.size() - 1);
         }
         persistRun(run, data, status);
+        activeNos.remove(String.valueOf(data.getOrDefault("infusionNo", "")));
     }
 
     /**
@@ -264,6 +341,9 @@ public class InfusionService {
             try {
                 String patient = String.valueOf(data.getOrDefault("patientName", "-"));
                 String infusionNo = String.valueOf(data.getOrDefault("infusionNo", ""));
+                if (!infusionNo.isBlank()) {
+                    activeNos.add(infusionNo);
+                }
                 String idem = "INFUSION:" + (infusionNo.isBlank() ? patient : infusionNo);
                 String detailJson = http.mapper().writeValueAsString(data);
                 Long id = instId.get();

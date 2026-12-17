@@ -38,6 +38,7 @@ public class SimController {
     private final ImagingSodService imagingSod;
     private final InpatientWardService wardService;
     private final EmergencyService emergencyService;
+    private final IcuService icuService;
     private final BagNurseService bagNurse;
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
@@ -53,7 +54,7 @@ public class SimController {
                          InfusionService infusion, RobotDispatchDemandService robotDispatch,
                          InspectionSimService inspectionSim, MwlDispatcher mwlDispatcher,
                          ImagingSodService imagingSod,
-                         InpatientWardService wardService, EmergencyService emergencyService,
+                         InpatientWardService wardService, EmergencyService emergencyService, IcuService icuService,
                          BagNurseService bagNurse,
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          MerchantOnboardService merchantOnboard, NutritionService nutrition,
@@ -70,6 +71,7 @@ public class SimController {
         this.imagingSod = imagingSod;
         this.wardService = wardService;
         this.emergencyService = emergencyService;
+        this.icuService = icuService;
         this.bagNurse = bagNurse;
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
@@ -385,7 +387,7 @@ public class SimController {
         return out;
     }
 
-    /** 财务结算域：住院预交金、记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
+    /** 财务结算域：记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
     @PostMapping("/journey/settlement")
     public Map<String, Object> journeySettlement() {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -679,6 +681,23 @@ public class SimController {
     }
 
     /**
+     * 设备维保巡检：立即扫一轮（在用设备里按保养周期挑到期的，设备科登记保养）。
+     * 平时每天 07:30 由节拍自己跑，这个口子只给联调时立刻看结果。
+     */
+    @PostMapping("/journey/maintain/sweep")
+    public Map<String, Object> maintainSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.sweepEquipmentMaintain());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
      * 急诊动线：立即巡检一轮（按配额登记 + 在途推进复评/接诊/结局）。
      * 平时由定时节拍自己跑，这个口子用于联调时立刻看到变化。
      */
@@ -715,6 +734,25 @@ public class SimController {
     @GetMapping("/emergency/status")
     public Map<String, Object> emergencyStatus() {
         return emergencyService.statusMap();
+    }
+
+    /** ICU 专科监护链路：手动推一轮（入科/监护/出科/出科后恢复期出院）。 */
+    @PostMapping("/icu/sweep")
+    public Map<String, Object> icuSweep() {
+        try {
+            return icuService.sweep();
+        } catch (Exception e) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+            return out;
+        }
+    }
+
+    /** ICU 观察台：最近巡检动作 + 出科后恢复期出院队列状态（只读）。 */
+    @GetMapping("/icu/status")
+    public Map<String, Object> icuStatus() {
+        return icuService.status();
     }
 
     /**

@@ -425,6 +425,34 @@ public final class RolePool {
     }
 
     /**
+     * 按员工工号取医生会话，池里没有就按全院人员目录补登该医生的账号。
+     * 用于主管医师本人办理出院/文书等必须是经治医生本人的动作（急诊转 ICU、ICU 转出后诸如此类）。
+     */
+    public synchronized RoleSession loginDoctorByEmployeeId(long employeeId) {
+        RoleSession cached = doctorByEmployeeId(employeeId);
+        if (cached != null) {
+            return cached;
+        }
+        if (employeeId <= 0 || userDirectory == null || props == null) {
+            return null;
+        }
+        UserDirectory.Staff st = userDirectory.staffByEmpId(employeeId);
+        if (st == null || st.userName() == null || st.userName().isBlank()) {
+            return null;
+        }
+        try {
+            RoleSession s = loginWithFallback(st.userName(), props.getPassword(),
+                    "doctor", "10013", st.deptId());
+            byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
+            log.info("按工号补登主管医师：{}（员工 {}，科室 {}）", s.realName(), employeeId, st.deptId());
+            return s;
+        } catch (Exception e) {
+            log.warn("按工号补登主管医师 {} 失败：{}", employeeId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
      * 按员工工号找急诊医生（10019）会话。
      *
      * <p>急诊不按科室排班矩阵登录，走账号清单里的 erdoctor；多医生轮转后，同一个患者的

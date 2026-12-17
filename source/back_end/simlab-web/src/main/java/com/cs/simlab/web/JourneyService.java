@@ -86,6 +86,8 @@ public class JourneyService {
     private volatile PharmacyStockSweeper stockSweeper;
     /** 采购需求巡检器；首次巡检时按当时的岗位池建一次。 */
     private volatile ProcurementSweeper procurementSweeper;
+    /** 设备维保巡检器；首次巡检时按当时的岗位池建一次。 */
+    private volatile com.cs.simlab.biz.journey.EquipmentMaintainSweeper maintainSweeper;
     /** 超时催办办理器；首次巡检时按当时的岗位池建一次。 */
     private volatile DraftOverdueSweeper draftSweeper;
     /** 最近一轮催办办理汇总，看板只读展示。 */
@@ -444,7 +446,7 @@ public class JourneyService {
         return collect(money.runAll());
     }
 
-    /** 财务结算域：住院预交金、记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
+    /** 财务结算域：记账/红冲、中途与出院结算、退费申请、发票、财务日结。 */
     public synchronized Map<String, Object> settlement() {
         init();
         com.cs.simlab.biz.journey.EdgeScenarios base =
@@ -1304,6 +1306,75 @@ public class JourneyService {
             case "EQUIPMENT" -> "/equipment/equipment/listPage";
             default -> "/purchase/upsert";
         };
+    }
+
+    /**
+     * 设备维保巡检：把到了保养周期的在用设备登记一遍保养，档案里的「下次维保日期」随之往后推。
+     *
+     * <p>这件事只能由「设备科登记保养」来推动：档案上的下次维保日期是最近维保日期 + 周期现算的，
+     * 没人登记就永远逾期。一天最多做几台，跟真实设备科的排期产能对上。
+     */
+    public Map<String, Object> sweepEquipmentMaintain() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        com.cs.simlab.biz.journey.EquipmentMaintainSweeper sweeper = this.maintainSweeper;
+        if (sweeper == null) {
+            sweeper = new com.cs.simlab.biz.journey.EquipmentMaintainSweeper(props, http, current);
+            this.maintainSweeper = sweeper;
+        }
+        try {
+            com.cs.simlab.biz.journey.EquipmentMaintainSweeper.Report report = sweeper.sweep();
+            recordMaintain(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("due", report.due());
+            m.put("maintained", report.maintained());
+            m.put("failed", report.failed());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            return m;
+        } catch (Exception e) {
+            log.warn("设备维保巡检失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
+     * 维保巡检结果写留痕：一台设备一个环节，观察台按 MAINTAIN 实例回看「哪台该保养、做完没有」。
+     * 扫到设备但一台都没到期也要落一条实例——它是节拍器按日判重的依据。
+     */
+    private void recordMaintain(com.cs.simlab.biz.journey.EquipmentMaintainSweeper.Report report) {
+        if (persist == null || report.scanned() <= 0) {
+            return;
+        }
+        try {
+            int failed = (int) report.failed();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "MAINTAIN", "设备维保巡检", null, null, null, null, null, null,
+                    "维保巡检", null, "MAINTAIN:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (com.cs.simlab.biz.journey.EquipmentMaintainSweeper.Action a : report.actions()) {
+                steps.add(new SimPersistService.StepRecord(
+                        a.subject(), "asset", "/equipment/maintain/create", null, null,
+                        a.ok(), null, a.detail()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "维保巡检", failed == 0 ? null : failed + " 台未登记成功", null,
+                    "在用 " + report.scanned() + " 台，到期 " + report.due()
+                            + " 台，本轮登记保养 " + report.maintained() + " 台");
+            persist.bumpDaily("MAINTAIN", "total", 1, null);
+            persist.bumpDaily("MAINTAIN", "maintained", report.maintained(), null);
+            persist.bumpDaily("MAINTAIN", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 维保巡检留痕失败: {}", e.getMessage());
+        }
     }
 
     /**

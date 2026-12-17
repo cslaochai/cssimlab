@@ -222,6 +222,7 @@ public class InpatientWardService {
                 if (chargedToday.contains(key)) {
                     continue;
                 }
+                try {
                 String admitText = n.path("admitTime").asText("");
                 LocalDate admitDate;
                 try {
@@ -250,6 +251,7 @@ public class InpatientWardService {
                         + "&beginDate=" + admitDate + "&endDate=" + todayDate, reader.token());
                 if (bill.bizCode() != 200) {
                     failed++;
+                    log.warn("住院 {} 日清单回读失败：code={} msg={}", admissionId, bill.bizCode(), bill.message());
                     if (errors.size() < 3) {
                         errors.add("住院 " + admissionId + " 日清单回读失败：" + bill.message());
                     }
@@ -304,6 +306,10 @@ public class InpatientWardService {
                         errors.add("住院 " + admissionId + " 补日清单失败（" + admitDate + "~" + todayDate + " 缺 "
                                 + missing.size() + " 天，成功 " + gotTotal + " 笔）");
                     }
+                }
+                } catch (Exception e) {
+                    failed++;
+                    log.warn("住院 {} 入径/补日清单异常：{}", admissionId, e.toString());
                 }
             }
             chargePageCursor.set(pageNum % pages + 1);

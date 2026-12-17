@@ -777,6 +777,15 @@ public class BizSimProperties {
         private String procurementWatchAt = "00:30";
         /** 进程刚起来时先等几分钟再跑首轮，避开岗位池还没登录的空窗。 */
         private int procurementStartupDelayMinutes = 3;
+        /**
+         * 设备维保巡检：每天由设备科把到了保养周期的在用设备登记一遍保养，
+         * 让档案上的「下次维保日期」随真实动作往后推，而不是永远逾期。
+         */
+        private boolean maintainWatch = true;
+        /** 每天几点跑（HH:mm），默认上午上班后设备科开始排期保养。 */
+        private String maintainWatchAt = "07:30";
+        /** 进程刚起来时先等几分钟再跑首轮，避开岗位池还没登录的空窗。 */
+        private int maintainStartupDelayMinutes = 3;
         /** 覆盖天数：全院可用量撑不到这么多天就触发采购。 */
         private int procurementCoverDays = 7;
         /** 消耗速度的统计窗口（天）：按这段时间的发药/领用量算日均。 */
@@ -1051,6 +1060,12 @@ public class BizSimProperties {
         }
 
         public boolean isProcurementWatch() { return procurementWatch; }
+
+        public boolean isMaintainWatch() { return maintainWatch; }
+
+        public String getMaintainWatchAt() { return maintainWatchAt; }
+
+        public int getMaintainStartupDelayMinutes() { return maintainStartupDelayMinutes; }
 
         public void setProcurementWatch(boolean procurementWatch) { this.procurementWatch = procurementWatch; }
 
@@ -2296,8 +2311,16 @@ public class BizSimProperties {
         private int recordIntervalSeconds = 45;
         /** 在科满多少分钟（仿真口径）后出科。 */
         private int dischargeAfterMinutes = 90;
+        /** ICU 出科转入普通病区后，住院满多少分钟（仿真压缩 1 天≈1 分钟，即 5~7 天）办理出院结算。 */
+        private int postIcuDischargeMinMinutes = 5;
+        private int postIcuDischargeMaxMinutes = 7;
         /** 单步失败冷却（分钟）。 */
         private int cooldownMinutes = 10;
+
+        public int getPostIcuDischargeMinMinutes() { return postIcuDischargeMinMinutes; }
+        public void setPostIcuDischargeMinMinutes(int v) { this.postIcuDischargeMinMinutes = v; }
+        public int getPostIcuDischargeMaxMinutes() { return postIcuDischargeMaxMinutes; }
+        public void setPostIcuDischargeMaxMinutes(int v) { this.postIcuDischargeMaxMinutes = v; }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -3031,6 +3054,11 @@ public class BizSimProperties {
         private double observeRatio = 0.22;
         private double admitRatio = 0.18;
         private double deathRatio = 0.02;
+        /**
+         * 急诊转 ICU 的配比：I/II 级危重患者必转 ICU 病区（待分床），
+         * 其余分级按此概率模拟「病情突然恶化收入 ICU」。
+         */
+        private double icuAdmitRatio = 0.25;
 
         /** 单步失败冷却（分钟）：别每轮撞同一个报错。 */
         private int cooldownMinutes = 15;
@@ -3087,6 +3115,8 @@ public class BizSimProperties {
         public void setAdmitRatio(double admitRatio) { this.admitRatio = admitRatio; }
         public double getDeathRatio() { return deathRatio; }
         public void setDeathRatio(double deathRatio) { this.deathRatio = deathRatio; }
+        public double getIcuAdmitRatio() { return icuAdmitRatio; }
+        public void setIcuAdmitRatio(double icuAdmitRatio) { this.icuAdmitRatio = icuAdmitRatio; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }

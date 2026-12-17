@@ -404,6 +404,56 @@ public final class EmergencyActor {
                         + "（住院单 " + v.admissionId + "）", r);
     }
 
+    /**
+     * 急诊危重患者直接收入 ICU 病区：只办入院登记（途径=急诊）、不占床，
+     * 患者进入 HIS「ICU 待入科患者」池，由 ICU 分床入科接管。
+     */
+    public StageResult admitToIcu(Visit v, long icuDeptId) {
+        RoleSession doctor = doctorOf(v);
+        if (doctor == null) {
+            return StageResult.fail(v.stage, "缺急诊医生岗位账号", null);
+        }
+        CallResult wards = http.get("/emergency/wardSelectList", doctor.token());
+        if (wards.bizCode() != 200 || wards.data() == null || !wards.data().isArray()) {
+            return StageResult.fail(v.stage, "急诊转 ICU 被拒：病区列表读取失败 " + wards.message(), wards);
+        }
+        JsonNode icuWard = null;
+        for (JsonNode w : wards.data()) {
+            String deptName = w.path("deptName").asText("");
+            String wardName = w.path("wardName").asText("");
+            if (w.path("deptId").asLong(0) == icuDeptId
+                    || deptName.contains("ICU") || deptName.contains("重症")
+                    || wardName.contains("ICU") || wardName.contains("重症")) {
+                icuWard = w;
+                break;
+            }
+        }
+        if (icuWard == null) {
+            return StageResult.fail(v.stage, "急诊转 ICU 被拒：未找到重症医学科病区", null);
+        }
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", v.emergencyId);
+        body.put("wardId", icuWard.path("wardId").asLong(0));
+        // 不传 bedId：急诊只办入院，床位由 ICU 病区/护士长在待入科池分床
+        body.put("diagnosis", "急性心力衰竭");
+        RoleSession icuDoctor = pool == null ? null : pool.loginDoctorForDept(icuDeptId);
+        if (icuDoctor != null) {
+            body.put("admitDoctorId", icuDoctor.employeeId());
+        }
+        CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
+        if (r.bizCode() != 200) {
+            return StageResult.fail(v.stage, "急诊转 ICU 被拒：" + r.message(), r);
+        }
+        v.admissionId = parseLong(r.data().asText("0"));
+        v.stage = STAGE_ADMITTED;
+        v.outcome = "转住院（ICU）";
+        v.lastActionAt = LocalDateTime.now().format(TS);
+        log.info("[急诊仿真] 转 ICU {} {} admissionId={}", v.emergencyNo, v.patientName, v.admissionId);
+        return StageResult.pass(STAGE_ADMITTED,
+                "急诊转 ICU：" + icuWard.path("wardName").asText("重症医学科(ICU)病区")
+                        + " 待分床（住院单 " + v.admissionId + "）", r);
+    }
+
     /** 离院：状态 5，留观床同时交还，诊查费兜底出账。 */
     public StageResult discharge(Visit v) {
         return finish(v, 5, STAGE_DISCHARGED, "离院");

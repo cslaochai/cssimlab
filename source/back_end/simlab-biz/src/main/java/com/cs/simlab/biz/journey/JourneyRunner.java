@@ -45,7 +45,8 @@ public final class JourneyRunner {
     private final MssInsuranceClient insurance;
     /** 扫码收款（HIS 出码 → chaipay 付款 → HIS 入账）；关掉或没配就是纯现金收费。 */
     private final ChaipayPayer qrPayer;
-    private final java.util.Random random = new java.util.Random();
+    /** 固定种子：患者画像、体征、站点停留时长可复现（0 = 每次不同）。 */
+    private final java.util.Random random;
 
     /** 药房在架可用药品集合，5 分钟复用一次，避免每开一张方都翻一遍库存。 */
     private volatile Set<Long> stockedDrugIds;
@@ -60,6 +61,7 @@ public final class JourneyRunner {
         this.metrics = metrics;
         this.insurance = insurance;
         this.qrPayer = new ChaipayPayer(props, http, metrics);
+        this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x51A7C3E9L);
     }
 
     /** 一步的执行记录，端到端调试时直接打在响应里。 */
@@ -1576,8 +1578,7 @@ public final class JourneyRunner {
         }
         int min = range.get(0);
         int max = range.size() > 1 ? range.get(1) : min;
-        int seconds = max <= min ? min
-                : min + java.util.concurrent.ThreadLocalRandom.current().nextInt(max - min + 1);
+        int seconds = max <= min ? min : min + random.nextInt(max - min + 1);
         try {
             Thread.sleep(seconds * 1000L);
         } catch (InterruptedException e) {

@@ -51,6 +51,8 @@ public final class InfusionRunner {
     private final MasterDataService master;
     private final RolePool pool;
     private final BizSimProperties.Infusion cfg;
+    /** 固定种子：主药挑选、皮试阳性/中途取消/不良反应抽签可复现（0 = 每次不同）。 */
+    private final java.util.Random random;
     /** 进度留痕回调：可空，单测/离线跑时不挂。 */
     private InfusionProgressSink sink;
 
@@ -74,6 +76,7 @@ public final class InfusionRunner {
         this.master = master;
         this.pool = pool;
         this.cfg = props.getInfusion();
+        this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x7E2A91C3L);
     }
 
     public record Step(String step, boolean ok, int code, String message, long ms) {
@@ -263,9 +266,9 @@ public final class InfusionRunner {
                 return cleanup(infusionId, "开始输注", started.message(), data, steps);
             }
             long infusionStartAt = System.currentTimeMillis();
-            emit("输注中", "待巡视", data, null);
 
-            // ⑩ 巡视 + 等输液结束（这里是真等：按倍速折算）
+            // ⑩ 巡视 + 等输液结束：所有进度落在 data 的 ck* 检查点字段里（随留痕落库），
+            //    进程重启后 resume() 用同一套字段从时间戳断点接着走，不依赖线程栈
             double scale = Math.max(0.5, cfg.getTimeScale());
             long totalMs = Math.max(20_000L, (long) (durationMinutes * 60_000L / scale));
             int roundMs = (int) Math.max(8_000L,
@@ -274,8 +277,89 @@ public final class InfusionRunner {
             boolean cancelMid = rnd() < cfg.getCancelRatio();
             int plannedCancelAt = cancelMid ? Math.max(1, rounds / 3) : Integer.MAX_VALUE;
             long stepMs = totalMs / (rounds + 1);
-            for (int i = 1; i <= rounds; i++) {
-                sleep(stepMs);
+            boolean adverse = rnd() < cfg.getAdverseRatio();
+
+            data.put("ckRegistId", visit.registId());
+            data.put("ckDrugName", rx.mainDrug());
+            data.put("ckDrugSummary", rx.drugSummary());
+            data.put("ckDripRate", drip.getDripRate());
+            data.put("ckVolume", drip.getVolume());
+            data.put("ckRounds", rounds);
+            data.put("ckStepMs", stepMs);
+            data.put("ckPlannedCancelAt", plannedCancelAt);
+            data.put("ckInfusionStartAt", infusionStartAt);
+            data.put("ckNextRoundAt", infusionStartAt + stepMs);
+            data.put("ckDoneRounds", 0);
+            data.put("ckAdverse", adverse);
+            data.put("ckFinished", false);
+            // 检查点先落库再发「输注中」：哪怕在等第一轮巡视时进程被杀，重启也能认回来
+            emit("输注中", "待巡视", data, null);
+            return driveTreatment(data, steps);
+        } catch (Exception e) {
+            log.warn("输液会话异常：{}", e.getMessage());
+            return cleanup(infusionId, "异常", e.getClass().getSimpleName() + " " + e.getMessage(), data, steps);
+        }
+    }
+
+    /**
+     * 断点续跑：进程重启后由输液服务扫库里 RUNNING、处于输注阶段且带 ck 检查点的实例，
+     * 用落库的 data 重新进入输注尾段。已在主流程里的实例不会被传进来（服务侧按输液号去重）。
+     */
+    public Run resume(Map<String, Object> data, InfusionProgressSink sink) {
+        this.sink = sink;
+        List<Step> steps = new ArrayList<>();
+        try {
+            return driveTreatment(data, steps);
+        } catch (Exception e) {
+            log.warn("输液会话续跑异常：{}", e.getMessage());
+            return cleanup(num(data, "infusionId", 0), "续跑异常",
+                    e.getClass().getSimpleName() + " " + e.getMessage(), data, steps);
+        }
+    }
+
+    /**
+     * 输注尾段状态机：巡视 → 中途取消/结束输注 → 输液费收款。
+     * 每一轮开始前先看 {@code ckNextRoundAt} 时间戳，到点才发请求；进度先写回 data 再 emit 落库。
+     */
+    private Run driveTreatment(Map<String, Object> data, List<Step> steps) {
+        long infusionId = num(data, "infusionId", 0);
+        String infusionNo = String.valueOf(data.getOrDefault("infusionNo", ""));
+        long registId = num(data, "ckRegistId", 0);
+        String drugName = String.valueOf(data.getOrDefault("ckDrugName", ""));
+        BizSimProperties.Infusion.Drug drip = dripProfile(drugName);
+        int rounds = (int) num(data, "ckRounds", 1);
+        int plannedCancelAt = (int) num(data, "ckPlannedCancelAt", Integer.MAX_VALUE);
+        long stepMs = Math.max(1000L, num(data, "ckStepMs", 10_000L));
+        long infusionStartAt = num(data, "ckInfusionStartAt", System.currentTimeMillis());
+        long nextRoundAt = num(data, "ckNextRoundAt", infusionStartAt + stepMs);
+        int done = (int) num(data, "ckDoneRounds", 0);
+        boolean adverse = truthy(data.get("ckAdverse"));
+
+        RoleSession nurse = nurseSession();
+        RoleSession cashier = pool.one("cashier");
+        if (nurse == null) {
+            return cleanup(infusionId, "巡视", "缺门诊输液护士账号（" + cfg.getNurseUsername() + "）", data, steps);
+        }
+
+        // 停机期间错过的巡视不补做：按时间戳把轮次推进到当前应到的点（不越过取消计划点）
+        long now = System.currentTimeMillis();
+        int due = (int) Math.min(rounds, Math.max(done, (now - infusionStartAt) / stepMs));
+        if (plannedCancelAt != Integer.MAX_VALUE) {
+            due = Math.min(due, Math.max(done, plannedCancelAt));
+        }
+        if (due > done) {
+            done = due;
+            nextRoundAt = infusionStartAt + (long) done * stepMs;
+            data.put("ckDoneRounds", done);
+            data.put("ckNextRoundAt", nextRoundAt);
+        }
+
+        try {
+            while (done < rounds) {
+                if (!sleepUntil(nextRoundAt)) {
+                    return cleanup(infusionId, "巡视", "会话被中断", data, steps);
+                }
+                int i = ++done;
                 double leftRatio = 1.0 - (double) i / (rounds + 1);
                 int remain = Math.max(0, (int) Math.round(drip.getVolume() * leftRatio));
                 ObjectNode rd = http.mapper().createObjectNode();
@@ -287,8 +371,11 @@ public final class InfusionRunner {
                 if (!ok(r)) {
                     return cleanup(infusionId, "巡视", r.message(), data, steps);
                 }
+                nextRoundAt += stepMs;
                 data.put("remainingMl", remain);
                 data.put("round", i);
+                data.put("ckDoneRounds", done);
+                data.put("ckNextRoundAt", nextRoundAt);
                 Step roundStep = steps.get(steps.size() - 1);
                 boolean nearEmpty = remain <= 20 && i < rounds;
                 if (nearEmpty) {
@@ -306,17 +393,19 @@ public final class InfusionRunner {
                     c.put("cancelReason", "输液中患者要求停止，转急诊留观");
                     CallResult cr = call("中途取消", "/medicaltech/infusionRoom/cancel", nurse, c, steps);
                     data.put("status", "中途取消");
+                    data.put("ckFinished", true);
                     data.put("durationSec", (System.currentTimeMillis() - infusionStartAt) / 1000);
                     log.info("输液患者 {}：输液中取消（{}），座位 {} 释放", infusionNo, c.get("cancelReason").asText(),
                             data.get("seatNo"));
                     return new Run(ok(cr), "中途取消", "", data, List.copyOf(steps));
                 }
             }
-            sleep(Math.max(5_000L, stepMs));
-            int roundsDone = rounds;
+            // 最后一轮之后还有等量时间的一档（原实现 sleep(max(5s, stepMs))），同样按时间戳等到点
+            if (!sleepUntil(nextRoundAt)) {
+                return cleanup(infusionId, "结束输注", "会话被中断", data, steps);
+            }
 
             // ⑪ 结束输注：HIS 在这一步按处方记静脉输液费（幂等，失败留痕不拦流程）
-            boolean adverse = rnd() < cfg.getAdverseRatio();
             ObjectNode fin = http.mapper().createObjectNode();
             fin.put("infusionId", infusionId);
             fin.put("adverseFlag", adverse ? 1 : 0);
@@ -328,8 +417,9 @@ public final class InfusionRunner {
                 return cleanup(infusionId, "结束输注", finished.message(), data, steps);
             }
             data.put("status", "已完成");
-            data.put("rounds", roundsDone);
+            data.put("rounds", rounds);
             data.put("adverse", adverse);
+            data.put("ckFinished", true);
             data.put("durationSec", (System.currentTimeMillis() - infusionStartAt) / 1000);
 
             int chargeStatus = finished.data().path("chargeStatus").asInt(0);
@@ -345,17 +435,45 @@ public final class InfusionRunner {
             emit("结束输注", chargedOk ? "待缴费" : "待补记费", data, null);
 
             // ⑫ 缴输液费：记账行还是要收费窗口收一次款，未收到的钱在日结里是缺口
-            if (chargedOk) {
-                payEncounter(visit.registId(), 0, "缴输液费", cashier, steps);
+            if (chargedOk && cashier != null) {
+                payEncounter(registId, 0, "缴输液费", cashier, steps);
             }
 
-            log.info("输液患者 {}（{}岁）座位 {} 完成：{}，巡视 {} 次，用时 {}s", infusionNo, age, data.get("seatNo"),
-                    rx.drugSummary(), roundsDone, data.get("durationSec"));
+            log.info("输液患者 {}（{}岁）座位 {} 完成：{}，巡视 {} 次，用时 {}s", infusionNo, data.get("age"),
+                    data.get("seatNo"), drugName, rounds, data.get("durationSec"));
             return new Run(true, "已完成", "", data, List.copyOf(steps));
         } catch (Exception e) {
             log.warn("输液会话异常：{}", e.getMessage());
             return cleanup(infusionId, "异常", e.getClass().getSimpleName() + " " + e.getMessage(), data, steps);
         }
+    }
+
+    /** 分段睡到目标时刻（每段最多 15 秒），到点返回 true；线程被中断返回 false。 */
+    private boolean sleepUntil(long targetMs) {
+        while (true) {
+            long left = targetMs - System.currentTimeMillis();
+            if (left <= 0) {
+                return true;
+            }
+            try {
+                Thread.sleep(Math.min(left, 15_000L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private static long num(Map<String, Object> d, String key, long def) {
+        Object v = d.get(key);
+        return v instanceof Number n ? n.longValue() : def;
+    }
+
+    private static boolean truthy(Object v) {
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        return v != null && ("true".equalsIgnoreCase(v.toString()) || "1".equals(v.toString()));
     }
 
     // ── 就诊：挂号 → 缴费 → 签到分诊 → 接诊 ──────────────────────
@@ -677,7 +795,7 @@ public final class InfusionRunner {
             }
             // 目录里没有抗菌药族：仍按普通注射液跑一遍皮试链路（皮试药名取主药名，HIS 只做展示）
         }
-        return usable.get(ThreadLocalRandom.current().nextInt(usable.size()));
+        return usable.get(random.nextInt(usable.size()));
     }
 
     private MasterDataService.Drug pickSolvent(List<MasterDataService.Drug> catalog) {
@@ -994,7 +1112,7 @@ public final class InfusionRunner {
     }
 
     private double rnd() {
-        return ThreadLocalRandom.current().nextDouble();
+        return random.nextDouble();
     }
 
     private void sleep(long ms) {

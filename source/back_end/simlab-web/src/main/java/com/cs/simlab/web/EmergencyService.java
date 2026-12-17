@@ -319,18 +319,33 @@ public class EmergencyService {
                     return;
                 }
                 double roll = ThreadLocalRandom.current().nextDouble();
-                if (roll < cfg.getDeathRatio()) {
-                    res = actor.die(v);
-                    path = "/emergency/updateStatus";
-                } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
-                    res = actor.observe(v);
-                    path = "/emergency/updateStatus";
-                } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
-                    res = actor.admit(v);
+                if (shouldTryIcu(v, cfg)) {
+                    // 危重/病情恶化：直接收入 ICU 病区（待分床），由 ICU 分床入科接手
+                    res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
                     path = "/emergency/admit";
+                    if (res.ok()) {
+                        // 已转 ICU，不再走普通住院/离院出口
+                    } else {
+                        log.warn("[急诊仿真] 转 ICU 失败，回退普通出口：{}", res.message());
+                        res = null;
+                    }
                 } else {
-                    res = actor.discharge(v);
-                    path = "/emergency/updateStatus";
+                    res = null;
+                }
+                if (res == null) {
+                    if (roll < cfg.getDeathRatio()) {
+                        res = actor.die(v);
+                        path = "/emergency/updateStatus";
+                    } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
+                        res = actor.observe(v);
+                        path = "/emergency/updateStatus";
+                    } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
+                        res = actor.admit(v);
+                        path = "/emergency/admit";
+                    } else {
+                        res = actor.discharge(v);
+                        path = "/emergency/updateStatus";
+                    }
                 }
             }
             case EmergencyActor.STAGE_OBSERVED -> {
@@ -342,12 +357,23 @@ public class EmergencyService {
                             "留观中（已 " + inObs + " 分钟 / " + cfg.getObserveMinutes() + " 分钟）", null, null));
                     return;
                 }
-                if (ThreadLocalRandom.current().nextDouble() < 0.6) {
-                    res = actor.admit(v);
+                res = null;
+                if (shouldTryIcu(v, cfg)) {
+                    res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
                     path = "/emergency/admit";
-                } else {
-                    res = actor.discharge(v);
-                    path = "/emergency/updateStatus";
+                    if (!res.ok()) {
+                        log.warn("[急诊仿真] 留观转 ICU 失败，回退普通出口：{}", res.message());
+                        res = null;
+                    }
+                }
+                if (res == null) {
+                    if (ThreadLocalRandom.current().nextDouble() < 0.6) {
+                        res = actor.admit(v);
+                        path = "/emergency/admit";
+                    } else {
+                        res = actor.discharge(v);
+                        path = "/emergency/updateStatus";
+                    }
                 }
             }
             default -> {
@@ -385,6 +411,14 @@ public class EmergencyService {
             persist.updateProgress(inst.getId(), nextStage, nextActionOf(nextStage), ctxJson(v));
         }
         actions.add(action(nextStage, v.patientName, true, res.message(), res.bizCode(), res.httpStatus()));
+    }
+
+    /** 是否直接收入 ICU：I/II 级危重必转，其余按配置比例模拟病情恶化。 */
+    private boolean shouldTryIcu(Visit v, BizSimProperties.Emergency cfg) {
+        if (cfg.getIcuAdmitRatio() <= 0) {
+            return false;
+        }
+        return v.level <= 2 || ThreadLocalRandom.current().nextDouble() < cfg.getIcuAdmitRatio();
     }
 
     // ── 候诊兜底巡查 ────────────────────────────────────────
@@ -830,14 +864,24 @@ public class EmergencyService {
         accepted.increment();
 
         double roll = ThreadLocalRandom.current().nextDouble();
-        if (roll < cfg.getDeathRatio()) {
-            res = actor.die(v);
-        } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
-            res = actor.observe(v);
-        } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
-            res = actor.admit(v);
-        } else {
-            res = actor.discharge(v);
+        res = null;
+        if (shouldTryIcu(v, cfg)) {
+            res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
+            if (!res.ok()) {
+                log.warn("[急诊仿真] once 转 ICU 失败，回退普通出口：{}", res.message());
+                res = null;
+            }
+        }
+        if (res == null) {
+            if (roll < cfg.getDeathRatio()) {
+                res = actor.die(v);
+            } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
+                res = actor.observe(v);
+            } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
+                res = actor.admit(v);
+            } else {
+                res = actor.discharge(v);
+            }
         }
         steps.add(step(res.stage(), res));
         appendStep(instanceId, res, res.stage());

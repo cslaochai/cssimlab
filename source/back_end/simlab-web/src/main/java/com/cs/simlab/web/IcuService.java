@@ -3,16 +3,20 @@ package com.cs.simlab.web;
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.ChaipayPayer;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -49,6 +53,20 @@ public class IcuService {
     private final JourneyService journey;
     private final JsonHttp http;
     private final ObjectMapper mapper = new ObjectMapper();
+    private final ChaipayPayer qrPayer;
+
+    /** ICU 出科后转入普通病区、等待「恢复期（压缩 5~7 分钟≈5~7 天）」满后出院结算的患者。 */
+    private final Map<Long, PostIcu> postIcu = new ConcurrentHashMap<>();
+    private boolean postIcuSeeded;
+    private int postIcuDischarged;
+
+    private static final class PostIcu {
+        long admissionId;
+        String patientName;
+        LocalDateTime outAt;
+        LocalDateTime dueAt;
+        int attempts;
+    }
 
     /** 单步失败冷却：键是「动作@id」，别每轮都撞同一个报错。 */
     private final Map<String, LocalDateTime> cooldown = new ConcurrentHashMap<>();
@@ -62,6 +80,7 @@ public class IcuService {
         this.props = props;
         this.journey = journey;
         this.http = new JsonHttp(props.getBaseUrl());
+        this.qrPayer = new ChaipayPayer(props, http, null);
     }
 
     private BizSimProperties.IcuWatch cfg() {
@@ -105,6 +124,9 @@ public class IcuService {
             return out;
         }
 
+        // 启动首轮：把最近刚出科、仍在普通病区在院的患者纳入「恢复期后出院」队列，进程重启不丢
+        seedPostIcu(nurse, now, actions);
+
         // 2. 到点出科：在科满设定分钟数，按转归出科
         List<JsonNode> remaining = new ArrayList<>();
         for (JsonNode stay : active) {
@@ -136,11 +158,16 @@ public class IcuService {
             admitted++;
         }
 
+        // 5. ICU 出科后转普通病区的患者：恢复期满（压缩 5~7 分钟）办理结算出院
+        int dischargedAfterIcu = processPostIcu(pool, nurse, now, actions);
+
         out.put("round", roundNo);
         out.put("at", lastRoundAt.format(TS));
         out.put("inIcu", remaining.size());
         out.put("recorded", recorded);
         out.put("admitted", admitted);
+        out.put("postIcuPending", postIcu.size());
+        out.put("dischargedAfterIcu", dischargedAfterIcu);
         out.put("actions", actions);
         lastNote = actions.isEmpty() ? "本轮无需推进" : String.valueOf(actions.get(actions.size() - 1).get("summary"));
         remember(actions);
@@ -222,6 +249,7 @@ public class IcuService {
                 return false;
             }
             List<JsonNode> candidates = new ArrayList<>();
+            List<JsonNode> erCandidates = new ArrayList<>();
             for (JsonNode a : candRes.data()) {
                 long admissionId = a.path("admissionId").asLong(0);
                 long patientId = a.path("patientId").asLong(0);
@@ -233,9 +261,16 @@ public class IcuService {
                     continue;
                 }
                 candidates.add(a);
+                // 急诊转 ICU 病区（待分床）的患者优先收：保证「急诊→ICU→普通病房→出院」链路闭合
+                if (a.path("admitWay").asInt(0) == 2) {
+                    erCandidates.add(a);
+                }
             }
             if (candidates.isEmpty()) {
                 return false;
+            }
+            if (!erCandidates.isEmpty()) {
+                candidates = erCandidates;
             }
 
             ThreadLocalRandom rnd = ThreadLocalRandom.current();
@@ -243,13 +278,14 @@ public class IcuService {
             JsonNode cand = candidates.get(rnd.nextInt(candidates.size()));
             long admissionId = cand.path("admissionId").asLong();
             String bedNo = bed.path("bedNo").asText("");
+            String candDiag = cand.path("diagnosis").asText("");
 
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("admissionId", String.valueOf(admissionId));
             body.put("bedId", bed.path("bedId").asText());
             body.put("careLevel", pickCareLevel(rnd));
             body.put("inTime", now.format(TS));
-            body.put("inDiag", IN_DIAGS[rnd.nextInt(IN_DIAGS.length)]);
+            body.put("inDiag", candDiag.isBlank() ? IN_DIAGS[rnd.nextInt(IN_DIAGS.length)] : candDiag);
             body.put("inGcs", rnd.nextInt(11, 16));
             body.put("remark", "仿真自动入科");
             CallResult r = http.post("/patient/icu/stay/upsert", nurse.token(), mapper.writeValueAsString(body));
@@ -395,17 +431,21 @@ public class IcuService {
             body.put("outGcs", outGcs);
             if (dest == 1 || dest == 2) {
                 // 转普通/专科病房＝真正转回病区：HIS 出科会写 ICU转出单并占目标床，必须带 toBedId
-                String toBedId = pickFreeWardBed(nurse, actions);
-                if (toBedId == null) {
+                JsonNode toBed = pickFreeWardBed(nurse, actions);
+                if (toBed == null) {
                     return false;
                 }
-                body.put("toBedId", toBedId);
+                body.put("toBedId", toBed.path("bedId").asText());
             }
             CallResult r = http.post("/patient/icu/stay/out", nurse.token(), mapper.writeValueAsString(body));
             if (r.bizCode() != 200) {
                 markFail("OUT@" + stayId, now);
                 fail(actions, "OUT", stayId, "出科失败：" + r.message(), stay.path("bedNo").asText(""));
                 return false;
+            }
+            long admissionId = stay.path("admissionId").asLong(0);
+            if (admissionId > 0 && (dest == 1 || dest == 2)) {
+                schedulePostIcu(admissionId, stay.path("patientName").asText(""), now);
             }
             actions.add(action("OUT", stayId, "出科", stay.path("patientName").asText("") + " " + reason, stayId));
             return true;
@@ -417,7 +457,7 @@ public class IcuService {
     }
 
     /** 任选一张非 ICU 的空闲普通病床（出科转回病区用）；没有空闲床返回 null。 */
-    private String pickFreeWardBed(RoleSession nurse, List<Map<String, Object>> actions) {
+    private JsonNode pickFreeWardBed(RoleSession nurse, List<Map<String, Object>> actions) {
         try {
             CallResult res = http.get("/patient/inpatient/bed/list?bedStatus=1", nurse.token());
             if (res.bizCode() == 401 || res.bizCode() == 403) {
@@ -427,7 +467,7 @@ public class IcuService {
                 fail(actions, "OUT", null, "可转入普通病床读取失败：" + res.message(), null);
                 return null;
             }
-            List<String> free = new ArrayList<>();
+            List<JsonNode> free = new ArrayList<>();
             for (JsonNode b : res.data()) {
                 if ("ICU".equals(b.path("bedType").asText(""))) {
                     continue;
@@ -437,7 +477,7 @@ public class IcuService {
                 }
                 String bedId = b.path("bedId").asText("");
                 if (!bedId.isBlank()) {
-                    free.add(bedId);
+                    free.add(b);
                 }
             }
             if (free.isEmpty()) {
@@ -448,6 +488,313 @@ public class IcuService {
             fail(actions, "OUT", null, "可转入普通病床读取异常：" + e.getMessage(), null);
             return null;
         }
+    }
+
+    // ── ICU 出科后：普通病区恢复期结束 → 出院结算 ──────────────────────
+
+    /** 把 ICU 出科患者排入恢复期队列（5~7 分钟压缩代表 5~7 天）。 */
+    private void schedulePostIcu(long admissionId, String patientName, LocalDateTime outAt) {
+        if (admissionId <= 0 || postIcu.containsKey(admissionId)) {
+            return;
+        }
+        BizSimProperties.IcuWatch c = cfg();
+        int min = Math.max(1, c.getPostIcuDischargeMinMinutes());
+        int max = Math.max(min, c.getPostIcuDischargeMaxMinutes());
+        int wait = min + ThreadLocalRandom.current().nextInt(max - min + 1);
+        PostIcu p = new PostIcu();
+        p.admissionId = admissionId;
+        p.patientName = patientName == null ? "" : patientName;
+        p.outAt = outAt;
+        p.dueAt = outAt.plusMinutes(wait);
+        postIcu.putIfAbsent(admissionId, p);
+        log.info("ICU 后恢复期登记：{} admissionId={}，{} 分钟后办理出院结算",
+                p.patientName, admissionId, wait);
+    }
+
+    /**
+     * 进程重启补种：回读最近 2 小时内出科（转普通/专科病房）且 admissionId 有效的记录，
+     * 把仍在恢复期队列里的患者补回来，避免重启丢队列。
+     */
+    private void seedPostIcu(RoleSession nurse, LocalDateTime now, List<Map<String, Object>> actions) {
+        if (postIcuSeeded) {
+            return;
+        }
+        postIcuSeeded = true;
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("status", 2);
+            body.put("pageNum", 1);
+            body.put("pageSize", 20);
+            CallResult r = http.post("/patient/icu/stay/listPage", nurse.token(), mapper.writeValueAsString(body));
+            if (r.bizCode() != 200 || r.data() == null) {
+                return;
+            }
+            LocalDateTime cutoff = now.minusMinutes(120);
+            for (JsonNode s : r.data().path("records")) {
+                long admissionId = s.path("admissionId").asLong(0);
+                if (admissionId <= 0 || postIcu.containsKey(admissionId)) {
+                    continue;
+                }
+                int dest = s.path("outDest").asInt(0);
+                if (dest != 1 && dest != 2) {
+                    continue;
+                }
+                LocalDateTime outAt = parseTime(s.path("outTime").asText(""));
+                if (outAt == null || outAt.isBefore(cutoff)) {
+                    continue;
+                }
+                schedulePostIcu(admissionId, s.path("patientName").asText(""), outAt);
+            }
+        } catch (Exception e) {
+            log.debug("ICU 后恢复期队列补种失败：{}", e.getMessage());
+        }
+    }
+
+    /** 处理到期的 ICU 后恢复期患者：走 HIS 出院评估、结算、收款、出院全链路。 */
+    private int processPostIcu(RolePool pool, RoleSession icuNurse, LocalDateTime now,
+                               List<Map<String, Object>> actions) {
+        int done = 0;
+        for (PostIcu p : new ArrayList<>(postIcu.values())) {
+            if (now.isBefore(p.dueAt) || inCooldown("POSTICU@" + p.admissionId, now)) {
+                continue;
+            }
+            if (dischargeFromWard(pool, icuNurse, p, now, actions)) {
+                postIcu.remove(p.admissionId);
+                postIcuDischarged++;
+                done++;
+            } else {
+                markFail("POSTICU@" + p.admissionId, now);
+            }
+        }
+        return done;
+    }
+
+    /** 单患者：恢复期结束 → 出院评估签名 → 住院结算（医保分账/扫码收款）→ 出院。 */
+    private boolean dischargeFromWard(RolePool pool, RoleSession icuNurse, PostIcu p, LocalDateTime now,
+                                      List<Map<String, Object>> actions) {
+        p.attempts++;
+        try {
+            JsonNode rec = findAdmission(icuNurse, p.admissionId, p.patientName);
+            if (rec == null) {
+                fail(actions, "POSTICU", p.admissionId, "回读住院单失败，稍后重试", null);
+                return false;
+            }
+            if (rec.path("admitStatus").asInt(1) == 0) {
+                actions.add(action("POSTICU", p.admissionId, "出院结算",
+                        p.patientName + " 已办理出院（由住院链路先行办结）", null));
+                return true;
+            }
+            long deptId = rec.path("deptId").asLong(0);
+            long patientId = rec.path("patientId").asLong(0);
+            String name = rec.path("patientName").asText(p.patientName);
+            String diagnosis = rec.path("diagnosis").asText("好转");
+            if (diagnosis == null || diagnosis.isBlank()) {
+                diagnosis = "病情好转";
+            }
+            RoleSession doctor = pool.loginDoctorByEmployeeId(rec.path("doctorId").asLong(0));
+            if (doctor == null) {
+                doctor = pool.loginDoctorForDept(deptId);
+            }
+            if (doctor == null) {
+                doctor = pool.one("doctor");
+            }
+            RoleSession cashier = pool.one("cashier");
+            RoleSession nurse = pool.wardNurseFor(deptId);
+            if (nurse == null) {
+                nurse = pool.one("nurse");
+            }
+            if (doctor == null || cashier == null || nurse == null) {
+                fail(actions, "POSTICU", p.admissionId, "缺出院环节岗位会话（医生/收费员/护士）", null);
+                return false;
+            }
+
+            // 1. 出院评估：草稿 → 人工项确认 → 经治医师签名
+            CallResult draft = http.post("/patient/inpatient/discharge/assessment/draft?admissionId="
+                    + p.admissionId, doctor.token(), "{}");
+            if (draft.bizCode() != 200 || draft.data() == null) {
+                fail(actions, "POSTICU", p.admissionId, "出院评估草稿失败：" + draft.message(), null);
+                return false;
+            }
+            ArrayNode confirmed = mapper.createArrayNode();
+            List<String> unmet = new ArrayList<>();
+            for (JsonNode it : draft.data().path("items")) {
+                ObjectNode copy = it.deepCopy();
+                if (!copy.has("met") || copy.path("met").isNull()) {
+                    copy.put("met", true);
+                    copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+                }
+                if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                    unmet.add(copy.path("name").asText(""));
+                }
+                confirmed.add(copy);
+            }
+            if (!unmet.isEmpty()) {
+                fail(actions, "POSTICU", p.admissionId, "出院标准未达标：" + String.join("、", unmet), null);
+                return false;
+            }
+            ObjectNode save = mapper.createObjectNode();
+            save.put("admissionId", p.admissionId);
+            save.put("conclusion", 1);
+            save.put("conclusionNote", "ICU 转出后恢复良好，生命体征平稳，符合出院标准");
+            save.put("itemsJson", confirmed.toString());
+            save.put("signature", "SIM-" + doctor.realName() + "-" + now.format(TS));
+            CallResult sign = http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
+            if (sign.bizCode() != 200) {
+                fail(actions, "POSTICU", p.admissionId, "出院评估签名失败：" + sign.message(), null);
+                return false;
+            }
+
+            // 2. 住院结算：出账 → 医保分账（如参保）→ 收剩余应缴
+            boolean insured = hasInsurance(rec.path("insuranceType").asText(""));
+            ObjectNode settle = mapper.createObjectNode();
+            settle.put("admissionId", p.admissionId);
+            settle.put("settleMode", insured ? 2 : 1);
+            settle.put("remark", "仿真：ICU 转出普通病区恢复期结束，办理出院结算");
+            CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
+            if (s.bizCode() != 200) {
+                fail(actions, "POSTICU", p.admissionId, "住院结算失败：" + s.message(), null);
+                return false;
+            }
+            long billId = s.data() == null ? 0 : s.data().path("id").asLong(0);
+            if (billId > 0) {
+                boolean insuredSettled = false;
+                if (insured) {
+                    insuredSettled = insuranceSplit(pool.one("insurance"), billId, actions);
+                }
+                collectRemainder(cashier, billId, insured ? "ICU 后出院个人自付" : "ICU 后出院结算收款", actions);
+                if (insured && insuredSettled) {
+                    insuranceDeclare(pool.one("insurance"), patientId, billId, actions);
+                }
+            }
+
+            // 3. 办理出院（走 HIS 校验并释放普通病床）
+            ObjectNode dis = mapper.createObjectNode();
+            dis.put("admissionId", p.admissionId);
+            dis.put("dischargeTime", now.format(TS));
+            dis.put("dischargeDoctorId", doctor.employeeId());
+            dis.put("dischargeWay", 1);
+            dis.put("deathFlag", 0);
+            dis.put("dischargeDiagnosis", diagnosis + "（好转）");
+            dis.put("dischargeSummary", "患者自 ICU 转出后继续专科治疗及对症支持，病情恢复良好，复查指标改善，"
+                    + "符合出院标准，嘱规律用药、门诊随访。");
+            CallResult d = http.post("/patient/inpatient/discharge", nurse.token(), dis.toString());
+            if (d.bizCode() != 200) {
+                fail(actions, "POSTICU", p.admissionId, "出院办理失败：" + d.message(), null);
+                return false;
+            }
+            actions.add(action("POSTICU", p.admissionId, "出院结算",
+                    name + " 普通病区恢复期结束，完成结算并出院", null));
+            log.info("ICU 后出院：{} admissionId={} 已完成出院评估/结算/出院", name, p.admissionId);
+            return true;
+        } catch (Exception e) {
+            fail(actions, "POSTICU", p.admissionId, "出院环节异常：" + e.getMessage(), null);
+            return false;
+        }
+    }
+
+    /** 全院住院列表里按 admissionId 找记录（在院优先，其次已出院；admin 读全院，失败退回 ICU 护士）。 */
+    private JsonNode findAdmission(RoleSession fallback, long admissionId, String patientName) {
+        String kw = "";
+        if (patientName != null && !patientName.isBlank()) {
+            try {
+                kw = "&patientName=" + java.net.URLEncoder.encode(patientName, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                kw = "";
+            }
+        }
+        String adminTok = adminTokenOr(fallback.token());
+        for (String token : new String[]{adminTok, fallback.token()}) {
+            for (int status : new int[]{1, 0}) {
+                CallResult r = http.get("/patient/inpatient/listPage?admitStatus=" + status
+                        + "&pageNum=1&pageSize=50" + kw, token);
+                if (r.bizCode() == 401 || r.bizCode() == 403) {
+                    break;
+                }
+                if (r.bizCode() != 200 || r.data() == null) {
+                    continue;
+                }
+                for (JsonNode n : r.data().path("records")) {
+                    if (n.path("admissionId").asLong(0) == admissionId) {
+                        return n;
+                    }
+                }
+            }
+            if (!token.equals(adminTok)) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasInsurance(String insuranceType) {
+        return insuranceType != null && !insuranceType.isBlank() && !"自费".equals(insuranceType);
+    }
+
+    private boolean insuranceSplit(RoleSession insurance, long billId, List<Map<String, Object>> actions) {
+        if (insurance == null) {
+            fail(actions, "POSTICU", null, "缺医保结算员会话（role: insurance）", null);
+            return false;
+        }
+        CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, insurance.token(), "{}");
+        if (pre.bizCode() != 200) {
+            fail(actions, "POSTICU", null, "医保预结算失败：" + pre.message(), null);
+            return false;
+        }
+        CallResult formal = http.post("/charge/insurance/formalSettle?billId=" + billId, insurance.token(), "{}");
+        if (formal.bizCode() != 200) {
+            fail(actions, "POSTICU", null, "医保正式结算失败：" + formal.message(), null);
+            return false;
+        }
+        return true;
+    }
+
+    private void collectRemainder(RoleSession cashier, long billId, String label,
+                                  List<Map<String, Object>> actions) {
+        BigDecimal remain = qrPayer.remainingDue(cashier, billId);
+        if (remain == null || remain.signum() <= 0) {
+            return;
+        }
+        if (qrPayer.enabled()) {
+            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+            if (qr.booked() || qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+                return;
+            }
+            BigDecimal left = qrPayer.remainingDue(cashier, billId);
+            if (left != null) {
+                remain = left;
+            }
+            if (remain.signum() <= 0) {
+                return;
+            }
+        }
+        CallResult p = qrPayer.payCash(cashier, billId, remain);
+        if (p.bizCode() != 200) {
+            log.warn("ICU 后出院{}现金收款失败：{}", label, p.message());
+        }
+    }
+
+    private void insuranceDeclare(RoleSession insurance, long patientId, long billId,
+                                  List<Map<String, Object>> actions) {
+        if (insurance == null) {
+            return;
+        }
+        CallResult page = http.get("/charge/settlement/listPage?patientId=" + patientId
+                + "&pageNum=1&pageSize=20", insurance.token());
+        if (page.bizCode() != 200) {
+            return;
+        }
+        long settlementId = 0;
+        for (JsonNode n : page.data().path("records")) {
+            if (n.path("billId").asLong(0) == billId) {
+                settlementId = parseLong(n.path("id").asText("0"));
+                break;
+            }
+        }
+        if (settlementId <= 0) {
+            return;
+        }
+        http.post("/charge/settlement/settle?id=" + settlementId, insurance.token(), "{}");
+        http.post("/charge/settlement/upload?id=" + settlementId, insurance.token(), "{}");
     }
 
     private static int pickCareLevel(ThreadLocalRandom rnd) {
@@ -469,6 +816,14 @@ public class IcuService {
             pool = journey.pool();
         }
         return pool;
+    }
+
+    private static long parseLong(String s) {
+        try {
+            return Long.parseLong(s == null ? "0" : s.trim());
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     private static LocalDateTime parseTime(String s) {
@@ -534,6 +889,8 @@ public class IcuService {
         out.put("round", roundNo);
         out.put("at", lastRoundAt == null ? null : lastRoundAt.format(TS));
         out.put("note", lastNote);
+        out.put("postIcuPending", postIcu.size());
+        out.put("postIcuDischarged", postIcuDischarged);
         out.put("recent", new ArrayList<>(recent));
         return out;
     }

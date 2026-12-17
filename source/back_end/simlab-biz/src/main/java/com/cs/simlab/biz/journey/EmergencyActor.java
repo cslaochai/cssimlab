@@ -344,7 +344,7 @@ public final class EmergencyActor {
         if (doctor == null) {
             return StageResult.fail(STAGE_ACCEPTED, "缺急诊医生岗位账号", null);
         }
-        JsonNode bed = freeBed(doctor.token(), true);
+        JsonNode bed = freeBed(doctor.token(), true, v.age, v.age * 365, v.gender, v.diagnosis);
         if (bed == null) {
             return StageResult.fail(STAGE_ACCEPTED, "急诊病区没有空闲留观床（床位是硬约束）", null);
         }
@@ -377,15 +377,19 @@ public final class EmergencyActor {
         if (doctor == null) {
             return StageResult.fail(STAGE_OBSERVED, "缺急诊医生岗位账号", null);
         }
-        JsonNode bed = freeBed(doctor.token(), false);
+        JsonNode bed = freeBed(doctor.token(), false, v.age, v.age * 365, v.gender, v.diagnosis);
         if (bed == null) {
-            return StageResult.fail(STAGE_OBSERVED, "没有空闲住院床位（先腾床或加床）", null);
+            return StageResult.fail(STAGE_OBSERVED, "没有收得下该患者的空闲住院床位（先腾床或加床）", null);
         }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("id", v.emergencyId);
         body.put("wardId", bed.path("wardId").asLong(0));
         body.put("bedId", bed.path("bedId").asLong(0));
-        body.put("diagnosis", v.diagnosis);
+        // 入院诊断按落地病区的科室取：急诊预检结论（急腹症、眩晕综合征、急诊待查）
+        // 只是分诊依据，直接写进入院诊断会出现「多发伤待排」住神经内科这种错配
+        WardDiagnosis.Case admitDx = WardDiagnosis.pick(bed.path("deptName").asText(""),
+                bed.path("wardName").asText(""), v.age * 365, v.gender);
+        body.put("diagnosis", admitDx.name());
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(v.stage, "转住院被拒：" + r.message(), r);
@@ -527,7 +531,7 @@ public final class EmergencyActor {
      * 按急诊记录 ID 直接转留观（状态 3）：诊治中兜底用，床位是硬约束，取不到床返回失败由上层改离院。
      */
     public StageResult observeById(RoleSession doctor, long emergencyId, String emergencyNo) {
-        JsonNode bed = freeBed(doctor.token(), true);
+        JsonNode bed = freeBed(doctor.token(), true, 30, 30 * 365, 0, null);
         if (bed == null) {
             return StageResult.fail(STAGE_ACCEPTED, "急诊病区没有空闲留观床（床位是硬约束）", null);
         }
@@ -563,7 +567,7 @@ public final class EmergencyActor {
 
     /** 按急诊记录 ID 直接转住院：超时留观兜底用，床位是硬约束，取不到就返回失败由上层改离院。 */
     public StageResult admitById(RoleSession doctor, long emergencyId, String emergencyNo, String diagnosis) {
-        JsonNode bed = freeBed(doctor.token(), false);
+        JsonNode bed = freeBed(doctor.token(), false, 30, 30 * 365, 0, null);
         if (bed == null) {
             return StageResult.fail(STAGE_OBSERVED, "没有空闲住院床位", null);
         }
@@ -596,36 +600,66 @@ public final class EmergencyActor {
     // ── 选床 ───────────────────────────────────────────────────
 
     /**
-     * 找一张空闲床：留观优先本科室（急诊内科）病区，转住院优先专科病区。
-     * 都不合适时退回任意空闲床——床位是硬约束，宁可收进别科，也别把流程卡死。
+     * 找一张空闲床：留观只进急诊病区；转住院在「收得下这位患者」的专科病区里按空床数加权抽。
+     *
+     * <p>以前转住院取的是「第一个有空床的病区」，结果踝关节扭伤、过敏性皮炎的成年人被收进
+     * 新生儿科一病区——病区与诊断、年龄全对不上。现在年龄/性别卡不过去的病区直接不参与。
      */
-    private JsonNode freeBed(String token, boolean observation) {
+    private JsonNode freeBed(String token, boolean observation, int ageYears, int ageDays, int gender,
+                            String erDiagnosis) {
         CallResult wards = http.get("/emergency/wardSelectList", token);
         if (wards.bizCode() != 200 || !wards.data().isArray()) {
             return null;
         }
-        JsonNode fallback = null;
-        for (JsonNode ward : wards.data()) {
-            long deptId = ward.path("deptId").asLong(0);
-            boolean erWard = deptId == 19580048L || deptId == 19580049L || deptId == 19580051L;
-            if (observation != erWard) {
-                // 留观要急诊病区，转住院要专科病区：先按这个偏好找，找不到再退回任意床
-                if (fallback != null) {
+        List<JsonNode> list = new java.util.ArrayList<>();
+        wards.data().forEach(list::add);
+        if (observation) {
+            // 留观床只在急诊内科/外科/儿科病区里找，找不到就是没有留观床
+            for (JsonNode ward : list) {
+                long deptId = ward.path("deptId").asLong(0);
+                boolean erWard = deptId == 19580048L || deptId == 19580049L || deptId == 19580051L;
+                if (!erWard) {
                     continue;
                 }
+                JsonNode bed = firstFreeBed(token, ward.path("wardId").asLong(0));
+                if (bed != null) {
+                    return bed;
+                }
             }
-            JsonNode bed = firstFreeBed(token, ward.path("wardId").asLong(0));
-            if (bed == null) {
-                continue;
+            return null;
+        }
+        // 转住院：先按急诊诊断对应到科室（结石不该收进神经内科），
+        // 该科室没有空床或收不下这个年龄性别，再退回「只按年龄性别合适」的病区里抽
+        List<JsonNode> pool = list;
+        String hint = deptHintOf(erDiagnosis);
+        if (hint != null) {
+            List<JsonNode> preferred = new java.util.ArrayList<>();
+            for (JsonNode ward : list) {
+                if (ward.path("deptName").asText("").contains(hint)) {
+                    preferred.add(ward);
+                }
             }
-            if (observation == erWard) {
-                return bed;
-            }
-            if (fallback == null) {
-                fallback = bed;
+            if (!preferred.isEmpty()) {
+                pool = preferred;
             }
         }
-        return fallback;
+        for (int i = 0; i < 12 && !pool.isEmpty(); i++) {
+            JsonNode ward = WardPicker.pickFitting(pool, ageYears, ageDays, gender);
+            if (ward == null) {
+                break;
+            }
+            pool.remove(ward);
+            JsonNode bed = firstFreeBed(token, ward.path("wardId").asLong(0));
+            if (bed != null) {
+                // 把病区所属科室带回去：转住院时的入院诊断要按落地科室取，
+                // 不能拿急诊预检的「急诊待查」直接进病案首页
+                if (bed instanceof com.fasterxml.jackson.databind.node.ObjectNode on) {
+                    on.put("deptName", ward.path("deptName").asText(""));
+                }
+                return bed;
+            }
+        }
+        return null;
     }
 
     private JsonNode firstFreeBed(String token, long wardId) {
@@ -718,6 +752,41 @@ public final class EmergencyActor {
             return "手部开放性伤口";
         }
         return "急诊待查";
+    }
+
+    /** 急诊诊断 → 收治科室关键词：转住院时先往这个科送，送不进去再退回通用抽签。 */
+    private static String deptHintOf(String diagnosis) {
+        if (diagnosis == null || diagnosis.isBlank()) {
+            return null;
+        }
+        if (diagnosis.contains("冠脉") || diagnosis.contains("心肌")) {
+            return "心血管内科";
+        }
+        if (diagnosis.contains("脑血管") || diagnosis.contains("意识障碍") || diagnosis.contains("眩晕")) {
+            return "神经内科";
+        }
+        if (diagnosis.contains("多发伤") || diagnosis.contains("开放性") || diagnosis.contains("扭伤")) {
+            return "骨科";
+        }
+        if (diagnosis.contains("呼吸衰竭")) {
+            return "重症医学科";
+        }
+        if (diagnosis.contains("急腹症")) {
+            return "普通外科";
+        }
+        if (diagnosis.contains("结石")) {
+            return "泌尿外科";
+        }
+        if (diagnosis.contains("发热") || diagnosis.contains("肺炎")) {
+            return "呼吸内科";
+        }
+        if (diagnosis.contains("皮炎") || diagnosis.contains("皮疹")) {
+            return "皮肤科";
+        }
+        if (diagnosis.contains("咽炎")) {
+            return "耳鼻咽喉科";
+        }
+        return null;
     }
 
     /** 绿色通道由主诉关键词命中，和 HIS 分诊台同一套口径（胸痛/卒中/创伤）。 */

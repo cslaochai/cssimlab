@@ -238,10 +238,16 @@ def pick_patients(n=24, min_age=18, max_age=80):
 
 
 def seed_day_surgery(reset=False):
-    t = sess("admin", 10012, 1958001)
+    # 按岗位真实账号走完整闭环：医生开单/评估/安排/完成/取消，病区护士离院/随访
+    # 医生账号直接取 DS_ITEMS 的 doctor_id → sys_user.user_name；护士取同科室 10014 账号
+    DS_NURSE = {19580013: "kanghua", 19580020: "hemengyi", 19580030: "momeinan"}
+    DS_DOC_USER = {897001071: "xiaoweicai", 897001072: "luoxiangyong",
+                   897001120: "xubaoxin", 897001197: "guozhangfeng"}
     if reset:
         c = db(); cur = c.cursor()
-        cur.execute("select id from biz_day_surgery_apply where date(create_time)='2026-12-13' and del_flag=0")
+        cur.execute("""select id from biz_day_surgery_apply
+                       where date(create_time) >= '2026-12-01' and del_flag=0
+                         and (remark='日间手术预约登记' or create_by='超级管理员')""")
         for r in cur.fetchall():
             cur.execute("update biz_day_surgery_apply set del_flag=1 where id=%s", (r["id"],))
             cur.execute("update biz_day_surgery_follow set del_flag=1 where apply_id=%s", (r["id"],))
@@ -250,6 +256,7 @@ def seed_day_surgery(reset=False):
     if len(pats) < 20:
         result["errors"].append(f"患者不足: {len(pats)}")
         return
+    today = datetime.date.today()
     # (目标状态, 计划日偏移, 手术时刻)
     spec = ([(1, 6, None)] * 2 + [(1, 4, None)] * 2 +
             [(2, 3, None)] * 3 +
@@ -262,33 +269,40 @@ def seed_day_surgery(reset=False):
         item_id = list(DS_ITEMS.keys())[i % 5]
         dept, level, doc_id, doc_name = DS_ITEMS[item_id]
         p = pats[i]
-        pdate = TODAY + datetime.timedelta(days=dayoff)
+        doc_user = DS_DOC_USER[doc_id]
+        nurse_user = DS_NURSE[dept]
+        try:
+            td = sess(doc_user, 10013, dept)
+            tn = sess(nurse_user, 10014, dept)
+        except Exception as e:
+            result["errors"].append(f"ds login {doc_user}/{nurse_user}@{dept}: {e}"); continue
+        pdate = today + datetime.timedelta(days=dayoff)
         body = {"itemId": item_id, "patientId": p["id"], "deptId": dept, "doctorId": doc_id,
                 "planSurgeryDate": pdate.isoformat(), "remark": "日间手术预约登记"}
-        r = S.call("/patient/daySurgery/applyUpsert", body, token=t)
+        r = S.call("/patient/daySurgery/applyUpsert", body, token=td)
         if not ok(r):
             result["errors"].append(f"ds apply {p['patient_name']}: {r.get('message')}"); continue
-        made.append((r["data"]["id"], target, pdate, hour, doc_name, i))
+        made.append((r["data"]["id"], target, pdate, hour, doc_name, i, td, tn))
         result["daySurgery"] += 1
 
-    for aid, target, pdate, hour, doc_name, i in made:
+    for aid, target, pdate, hour, doc_name, i, td, tn in made:
         if target in (1, 6):
             continue
         if S.call("/patient/daySurgery/evaluate", {"id": aid, "evalResult": 1,
-                "evalRemark": "心肺功能可耐受，凝血及感染筛查无禁忌，准予日间手术"}, token=t).get("code") != 200:
+                "evalRemark": "心肺功能可耐受，凝血及感染筛查无禁忌，准予日间手术"}, token=td).get("code") != 200:
             result["errors"].append(f"ds eval {aid}"); continue
         if target == 2:
             continue
         surg = datetime.datetime.combine(pdate, datetime.time(hour or 9, 0)) + datetime.timedelta(minutes=20 * (i % 3))
         r = S.call("/patient/daySurgery/arrange", {"id": aid, "surgeryTime": surg.strftime("%Y-%m-%d %H:%M:%S"),
                     "operatingRoom": f"日间手术室{1 + i % 3}", "seqNo": i % 5 + 1,
-                    "anesthesiaType": 1 if i % 2 else 2, "surgeon": doc_name}, token=t)
+                    "anesthesiaType": 1 if i % 2 else 2, "surgeon": doc_name}, token=td)
         if not ok(r):
             result["errors"].append(f"ds arrange {aid}: {r.get('message')}"); continue
         if target == 3:
             continue
         end = surg + datetime.timedelta(minutes=55 + 10 * (i % 3))
-        r = S.call("/patient/daySurgery/finishSurgery", {"id": aid, "surgeryEndTime": end.strftime("%Y-%m-%d %H:%M:%S")}, token=t)
+        r = S.call("/patient/daySurgery/finishSurgery", {"id": aid, "surgeryEndTime": end.strftime("%Y-%m-%d %H:%M:%S")}, token=td)
         if not ok(r):
             result["errors"].append(f"ds finish {aid}: {r.get('message')}"); continue
         if target == 4:
@@ -296,16 +310,18 @@ def seed_day_surgery(reset=False):
         dis = end + datetime.timedelta(hours=4, minutes=30)
         r = S.call("/patient/daySurgery/discharge", {"id": aid, "leaveType": 1,
                     "dischargeTime": dis.strftime("%Y-%m-%d %H:%M:%S"),
-                    "dischargeRemark": "生命体征平稳，切口干燥，交代注意事项后离院"}, token=t)
+                    "dischargeRemark": "生命体征平稳，切口干燥，交代注意事项后离院"}, token=tn)
         if not ok(r):
             result["errors"].append(f"ds discharge {aid}: {r.get('message')}"); continue
         if target == 5 and i % 2 == 0:
-            S.call("/patient/daySurgery/follow", {"id": aid, "followType": 1, "result": 1,
-                   "content": "术后 24 小时电话随访，无发热、无出血，进食及活动正常"}, token=t)
-    # 取消 1 例（待评估的）
+            r = S.call("/patient/daySurgery/follow", {"id": aid, "followType": 1, "result": 1,
+                       "content": "术后 24 小时电话随访，无发热、无出血，进食及活动正常"}, token=tn)
+            if not ok(r):
+                result["errors"].append(f"ds follow {aid}: {r.get('message')}")
+    # 取消 1 例（待评估的，由开单医生取消）
     wait = [x for x in made if x[1] == 1]
     if wait:
-        S.call("/patient/daySurgery/cancel", {"id": wait[0][0], "content": "患者临时出差，改期手术"}, token=t)
+        S.call("/patient/daySurgery/cancel", {"id": wait[0][0], "content": "患者临时出差，改期手术"}, token=wait[0][6])
 
 
 if __name__ == "__main__":

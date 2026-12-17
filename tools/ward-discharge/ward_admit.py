@@ -67,6 +67,35 @@ DX_FALLBACK = {
 }
 DEFAULT_DX = "社区获得性肺炎"
 
+# ── 造数一致性约束 ──────────────────────────────────────────
+# 造数不许造「男性患子宫肌瘤」这种反义数据：HIS 侧已经把这批临床逻辑做成闸门
+# （QC-DEPT-GENDER-001 / QC-DEPT-AGE-001 / QC-GENDER-DIAG-001），
+# 矛盾数据会在结诊、医嘱开立、文书提交处被拦，整条链路断在半路，后面全是半截数据。
+# 词表口径照抄 HIS 规则铺底的词，别在这里另立一套。
+DEPT_GENDER = [("妇科", 2), ("产科", 2), ("男科", 1)]          # 科室 → 只收这个性别
+DEPT_AGE = [("新生儿科", 0, 0), ("儿科", 0, 14), ("小儿内科", 0, 14)]  # 最长优先：新生儿科先于儿科
+
+FEMALE_ONLY_DX = ("子宫", "卵巢", "宫颈", "阴道", "妊娠", "异位妊娠", "孕", "分娩", "月经", "剖宫产")
+MALE_ONLY_DX = ("前列腺", "睾丸", "精囊", "附睾", "阴茎", "包皮")
+
+
+def dept_rule(dept_name):
+    """科室 → (限定性别, 最小年龄, 最大年龄)；没有约束的科室三项都是 None。"""
+    name = dept_name or ""
+    sex = next((s for key, s in DEPT_GENDER if key in name), None)
+    age = next(((lo, hi) for key, lo, hi in DEPT_AGE if key in name), (None, None))
+    return sex, age[0], age[1]
+
+
+def dx_gender_ok(dx, gender):
+    """这条诊断与该性别是否矛盾（与 HIS 的 L01 同一口径）。"""
+    text = dx or ""
+    if gender == 1 and any(w in text for w in FEMALE_ONLY_DX):
+        return False
+    if gender == 2 and any(w in text for w in MALE_ONLY_DX):
+        return False
+    return True
+
 # 长期医嘱：护理常规 + 分级护理 + 饮食
 LONG_ORDERS = [
     dict(orderClass=5, itemCode="NUR-ROUTINE", itemName="内科护理常规", unit="次", quantity=1, price=0),
@@ -151,6 +180,7 @@ _fallback_nurse = []
 
 
 _dx_cache = {}
+_patient_cache = {}
 PROBE_WORDS = ("验证", "探针", "夹具", "UI", "测试", "L10", "L14", "L16", "P5", "P46", "G14", "样本", "字段变更")
 
 
@@ -166,13 +196,32 @@ def dx_pool(dept_id, dept):
     return pool
 
 
-def patient_pool(limit=4000):
-    return q("""
-        select p.id, p.patient_name, p.patient_no from biz_patient p
-        where p.del_flag=0 and not exists (
-            select 1 from biz_admission a where a.patient_id=p.id and a.del_flag=0 and a.admit_status=1)
-        order by rand() limit %s
-    """, (limit,))
+def patient_pool(dept_name, limit=2000):
+    """按科室的性别/年龄约束取可收治患者；同一科室的结果缓存一次，避免反复全表扫。
+
+    不合格的患者直接不参与抽选 —— 以前是全院随机取，必然抽出「男性进妇科」。
+    """
+    key = dept_name or ""
+    if key in _patient_cache:
+        return _patient_cache[key]
+    sex, age_lo, age_hi = dept_rule(dept_name)
+    where = ["p.del_flag=0",
+             "not exists (select 1 from biz_admission a"
+             " where a.patient_id=p.id and a.del_flag=0 and a.admit_status=1)"]
+    args = []
+    if sex:
+        where.append("p.gender=%s")
+        args.append(sex)
+    if age_lo is not None:
+        where.append("p.age>=%s")
+        args.append(age_lo)
+    if age_hi is not None:
+        where.append("p.age<=%s")
+        args.append(age_hi)
+    rows = q("select p.id, p.patient_name, p.patient_no, p.gender, p.age from biz_patient p where "
+             + " and ".join(where) + " order by rand() limit %s", tuple(args) + (limit,))
+    _patient_cache[key] = rows
+    return rows
 
 
 def free_beds(limit=400):
@@ -232,13 +281,24 @@ def record_body(admission_id, dx, admit_time, days_back):
                 treatmentPlan="完善血常规、生化、心电图等检查；予对症支持治疗；观察病情变化。")
 
 
+def pick_dx(dept_id, dept, gender):
+    """按患者性别挑入院诊断，避开异性专属诊断（男性不得「子宫肌瘤」）。
+
+    该科室历史诊断全是异性专属时返回 None —— 由调用方跳过这名患者，不硬造矛盾数据。
+    """
+    pool = [d for d in dx_pool(dept_id, dept) if dx_gender_ok(d, gender)]
+    return random.choice(pool) if pool else None
+
+
 def admit_one(patient, bed, doctor, nurse, dept_name_, days_back):
     now = dt.datetime.now()
     admit_time = (now - dt.timedelta(days=days_back)).replace(
         hour=random.randint(8, 16), minute=random.randint(0, 59), second=0, microsecond=0)
     if admit_time > now:
         admit_time = now - dt.timedelta(minutes=20)
-    dx = random.choice(dx_pool(bed["dept_id"], dept_name_))
+    dx = pick_dx(bed["dept_id"], dept_name_, patient.get("gender"))
+    if not dx:
+        return False, "该科室历史诊断均与患者性别矛盾，跳过", None, None, None
     body = dict(patientId=int(patient["id"]), wardId=int(bed["ward_id"]), bedId=int(bed["bed_id"]),
                 deptId=int(bed["dept_id"]), admitDoctorId=int(doctor["emp_id"]),
                 admitTime=admit_time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -364,21 +424,25 @@ def run(to=None, limit=None, days_back=6):
         return
     repair_records()
     beds = free_beds(limit=need * 3)
-    patients = patient_pool()
     random.shuffle(beds)
     ok = fail = 0
     results = []
     new_rows = []
-    pi = 0
+    used_patients = set()
     for i, bed in enumerate(beds, 1):
-        if ok >= need or pi >= len(patients):
+        if ok >= need:
             break
         dept_name_ = bed["dept_name"] or ""
         doctor = pick_doctor(bed["dept_id"])
         nurse = pick_nurse(bed["dept_id"]) if doctor else None
         if not doctor or not nurse:
             continue
-        patient = patients[pi]; pi += 1
+        # 患者按本科室的性别/年龄约束抽，用完就换下一个床位，绝不拿性别不符的人凑数
+        patient = next((p for p in patient_pool(dept_name_) if p["id"] not in used_patients), None)
+        if patient is None:
+            print(f"[SKIP] {dept_name_}\t本科室没有符合条件的空床患者（性别/年龄约束）")
+            continue
+        used_patients.add(patient["id"])
         try:
             good, note, aid, atime, dept_id = admit_one(patient, bed, doctor, nurse, dept_name_,
                                                         random.randint(0, days_back))

@@ -2,6 +2,7 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.AllergyFactory;
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -168,14 +169,15 @@ public final class InpatientDayScenarios {
         }
 
         // ── 2. 建档 → 入院 ──
-        PersonaCard persona = createPatient(cashier, steps);
+        PersonaCard persona = createPatient(cashier, steps, ward.path("deptName").asText(""));
         if (persona == null) {
             out.put("success", false);
             out.put("failedReason", "建档失败，见步骤明细");
             return out;
         }
-        // 入院诊断按病区所属科室取，呼吸内科才写肺炎
-        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName);
+        // 入院诊断按病区所属科室取，并且要跟患者年龄/性别对得上，呼吸内科才写肺炎、新生儿科才写黄疸
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName,
+                persona.ageDays, persona.gender);
         long admissionId = admit(registrar, doctor, persona, wardId, bedId, deptId, admitAt,
                 diag.name(), diag.icd(), steps);
         if (admissionId <= 0) {
@@ -365,8 +367,15 @@ public final class InpatientDayScenarios {
             }
         }
 
-        // ── 2. 定诊断（按收治科室）→ 住院天数 → 时间轴 ──
-        WardDiagnosis.Case wardDiag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName);
+        // ── 2. 建档（人跟着病区走）→ 定诊断（科室 + 年龄/性别）→ 住院天数 → 时间轴 ──
+        PersonaCard persona = createPatient(cashier, steps, ward.path("deptName").asText(""));
+        if (persona == null) {
+            out.put("success", false);
+            out.put("failedReason", "建档失败，见步骤明细");
+            return out;
+        }
+        WardDiagnosis.Case wardDiag = WardDiagnosis.pick(ward.path("deptName").asText(""), wardName,
+                persona.ageDays, persona.gender);
         String icdCode = icdCodeInput == null || icdCodeInput.isBlank() ? wardDiag.icd() : icdCodeInput.trim();
         String diagnosisName = diagnosisNameInput == null || diagnosisNameInput.isBlank()
                 ? wardDiag.name() : diagnosisNameInput.trim();
@@ -383,13 +392,7 @@ public final class InpatientDayScenarios {
         out.put("admitTime", admitAt.format(TS));
         out.put("plannedDischargeTime", dischargeAt.format(TS));
 
-        // ── 3. 建档 → 入院（诊断码一并落库，评估才匹配得到标准项） ──
-        PersonaCard persona = createPatient(cashier, steps);
-        if (persona == null) {
-            out.put("success", false);
-            out.put("failedReason", "建档失败，见步骤明细");
-            return out;
-        }
+        // ── 3. 入院（诊断码一并落库，评估才匹配得到标准项） ──
         long admissionId = admit(nurse, doctor, persona, wardId, bedId, deptId, admitAt,
                 diagnosisName, icdCode, steps);
         if (admissionId <= 0) {
@@ -831,13 +834,14 @@ public final class InpatientDayScenarios {
 
     // ── 病历动作 ───────────────────────────────────────────
 
-    private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps) {
-        // 住院场景默认落在呼吸内科成人病区（社区获得性肺炎），患者按成人段造
-        var persona = PersonaFactory.next(18, 85);
+    private PersonaCard createPatient(RoleSession cashier, List<Map<String, Object>> steps, String deptName) {
+        // 人跟着病区走：新生儿科按天造，老年病科 60 岁起步，产科/妇科只造女性
+        var persona = PersonaFactory.forDept(deptName);
         AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         // 先在医保局端按概率随机参保：抽中才开户并回写费别/医保号，未抽中按自费建档。
-        int age = persona.birthDate() == null ? 30
-                : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
+        int age = DeptProfile.ageOf(persona.birthDate());
+        int ageDays = (int) java.time.temporal.ChronoUnit.DAYS
+                .between(persona.birthDate(), LocalDate.now());
         String insType = insurance == null ? null
                 : insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age);
         ObjectNode p = http.mapper().createObjectNode();
@@ -871,6 +875,8 @@ public final class InpatientDayScenarios {
         card.patientNo = created.data().path("patientNo").asText("");
         card.insuranceType = insType;
         card.insured = insType != null;
+        card.ageDays = ageDays;
+        card.gender = persona.gender();
         return card;
     }
 
@@ -1358,6 +1364,9 @@ public final class InpatientDayScenarios {
         String patientNo = "";
         boolean insured;
         String insuranceType;
+        /** 年龄（天）与性别：定诊断、开医嘱按它卡，避免成人患者拿到新生儿病种。 */
+        int ageDays = 30 * 365;
+        int gender;
     }
 
     private JsonNode wardWithFreeBed(RoleSession doctor, long preferDeptId) {
@@ -1365,19 +1374,9 @@ public final class InpatientDayScenarios {
         if (r.bizCode() != 200 || !r.data().isArray()) {
             return null;
         }
-        JsonNode fallback = null;
-        for (JsonNode w : r.data()) {
-            if (w.path("freeBeds").asInt(0) <= 0) {
-                continue;
-            }
-            if (preferDeptId > 0 && w.path("deptId").asLong() == preferDeptId) {
-                return w;
-            }
-            if (fallback == null) {
-                fallback = w;
-            }
-        }
-        return fallback;
+        List<JsonNode> wards = new ArrayList<>();
+        r.data().forEach(wards::add);
+        return WardPicker.pick(wards, preferDeptId);
     }
 
     private JsonNode freeBedIn(RoleSession doctor, long wardId) {

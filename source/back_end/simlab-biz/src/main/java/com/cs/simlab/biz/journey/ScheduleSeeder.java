@@ -702,6 +702,12 @@ public final class ScheduleSeeder {
         RoleSession auditor = outpatient != null ? outpatient : scheduler;
         CallResult publish = http.post("/schedule/auditPublish?scheduleIds=" + scheduleId, auditor.token(), "{}");
         if (publish.bizCode() != 200) {
+            // 这条已经不是待审核（被别的轮次先发布了，或还在草稿）：幂等命中，不是失败
+            if (gate.verdict(publish.bizCode(), publish.message(), "门诊排班审核发布 " + scheduleId)
+                    .kind() == RosterGate.Kind.DUPLICATE) {
+                log.debug("审核发布排班 {}：{}", scheduleId, publish.message());
+                return;
+            }
             log.warn("审核发布排班 {} 失败：{} {}", scheduleId, publish.bizCode(), publish.message());
         }
     }

@@ -82,6 +82,12 @@ public class BizAutoStarter implements ApplicationRunner {
                 || props.getJourney().isAutoStart()
                 || props.getInfusion().isAutoStart()
                 || props.getRobotDispatch().isAutoStart();
+        // 一行说清这次起的是什么模式：端口被别人占着时，人容易以为「服务起来了就在造数」
+        log.info("仿真模式：通用引擎={} 门诊链路={} 输液={} 机器人={}；科室在岗={} 急诊={} 手术室={}",
+                onOff(props.isAutoStart()), onOff(props.getJourney().isAutoStart()),
+                onOff(props.getInfusion().isAutoStart()), onOff(props.getRobotDispatch().isAutoStart()),
+                onOff(props.getInpatientWard().isEnabled()), onOff(props.getEmergency().isEnabled()),
+                onOff(props.getOperation().isEnabled()));
         if (!anyAuto) {
             log.info("三个自动开关都关着，业务仿真等看板手动启动");
             return;
@@ -145,6 +151,10 @@ public class BizAutoStarter implements ApplicationRunner {
         if (retry != null) {
             retry.shutdown();
         }
+    }
+
+    private static String onOff(boolean on) {
+        return on ? "开" : "关";
     }
 
     /**

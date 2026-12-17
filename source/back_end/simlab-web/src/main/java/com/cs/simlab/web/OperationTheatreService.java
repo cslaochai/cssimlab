@@ -167,6 +167,9 @@ public class OperationTheatreService {
     private final Set<Long> preopCounted = ConcurrentHashMap.newKeySet();
     /** 已补过麻醉文书（术前访视 + 麻醉记录）的台次，避免巡检反复打接口。 */
     private final Set<Long> anesthesiaFiled = ConcurrentHashMap.newKeySet();
+
+    /** 患者已出院/已结算的台：HIS 侧收不了口，记下来不再推进。 */
+    private final Set<Long> closedCases = ConcurrentHashMap.newKeySet();
     /** 团队轮转游标：今天的台次在几个外科科室之间轮着来，而不是先把一个科的患者排光。 */
     private long teamCursor = 0;
     /** 在院名单缓存（科室 → 患者）：5 分钟一刷，节拍里不做十几个分页查询。 */
@@ -508,7 +511,13 @@ public class OperationTheatreService {
                 }
             } catch (Exception e) {
                 notes.add("历史台没补成：" + e.getMessage());
-                log.warn("历史台没补成（admissionId={}）：{}", admissionId, e.getMessage());
+                String msg = e.getMessage() == null ? "" : e.getMessage();
+                if (msg.contains("没有权限访问") || msg.contains("无权")) {
+                    // 这个人的住院数据不在当前账号的数据范围内：换谁排都会被拒，别刷 WARN
+                    log.debug("历史台跳过（数据范围外）admissionId={}：{}", admissionId, msg);
+                } else {
+                    log.warn("历史台没补成（admissionId={}）：{}", admissionId, msg);
+                }
                 break;
             }
         }
@@ -951,6 +960,10 @@ public class OperationTheatreService {
         List<String> notes = new ArrayList<>();
         for (JsonNode r : rows) {
             long applyId = r.path("id").asLong();
+            // 患者已出院/已结算的台：HIS 侧再也收不了口，别每 5 分钟撞一次
+            if (closedCases.contains(applyId)) {
+                continue;
+            }
             int status = r.path("operationStatus").asInt(-1);
             if (status == 3) {
                 // 今天已经收的台次：补术前访视与麻醉记录，麻醉工作站才有当天真实流水。
@@ -1001,6 +1014,11 @@ public class OperationTheatreService {
                     }
                 }
             } catch (Exception e) {
+                if (stale(e.getMessage())) {
+                    closedCases.add(applyId);
+                    log.info("台次不再推进 applyId={}：{}", applyId, e.getMessage());
+                    continue;
+                }
                 failed.increment();
                 failUntil.put(applyId, System.currentTimeMillis() + 5 * 60_000L);
                 lastError = e.getMessage();
@@ -1622,6 +1640,12 @@ public class OperationTheatreService {
         }
         return message.contains("权限") || message.contains("授权") || message.contains("数据范围")
                 || message.contains("403") || message.contains("准入") || message.contains("申请人");
+    }
+
+    private static boolean stale(String message) {
+        String m = message == null ? "" : message;
+        return m.contains("已出院") || m.contains("已结算") || m.contains("已取消")
+                || m.contains("已经完成") || m.contains("已完成");
     }
 
     private boolean cooling(long applyId) {

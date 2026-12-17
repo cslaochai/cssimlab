@@ -108,8 +108,12 @@ public final class RosterGate {
                 || m.contains("不能同时排成") || m.contains("人不在院") || m.contains("不属于")) {
             return new Verdict(Kind.RULE, false, true, "这个时段已经被人占走，换人/换天");
         }
-        if (m.contains("已经排过") || m.contains("已存在") || m.contains("重复排班")) {
-            return new Verdict(Kind.DUPLICATE, false, false, "当作已排，不重复写");
+        if (m.contains("已经排过") || m.contains("已存在") || m.contains("重复排班")
+                // 提交/审核是幂等的：这周已经提交过、这条已经发布过，HIS 用状态位拒第二次
+                || m.contains("只有草稿状态的排班可以提交审核") || m.contains("只有待审核状态的排班可以审核发布")
+                || m.contains("已提交")
+                || m.contains("已发布") || m.contains("已审核") || m.contains("没有草稿")) {
+            return new Verdict(Kind.DUPLICATE, false, false, "当作已办过，不重复提交");
         }
         if (bizCode <= 0) {
             // code=500 是 HIS 的统一业务异常码（HTTP 仍 200），不能当系统错误：那会让所有
@@ -145,11 +149,30 @@ public final class RosterGate {
     public Verdict verdict(int bizCode, String message, String context) {
         Verdict base = judge(bizCode, message);
         Arbiter a = arbiter;
-        if (base.kind() != Kind.UNKNOWN || a == null) {
+        if (base.kind() != Kind.UNKNOWN) {
+            return base;
+        }
+        if (a == null) {
+            noteUnknown(message);
             return base;
         }
         Verdict decided = a.arbitrate(bizCode, message, context);
-        return decided == null ? base : decided;
+        if (decided == null) {
+            noteUnknown(message);
+            return base;
+        }
+        return decided;
+    }
+
+    /** 规则表兜不住的文案：去重记一次，方便后面把新说法补成规则，而不是埋在日志里。 */
+    private final Set<String> unknownSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private void noteUnknown(String message) {
+        String text = message == null ? "" : message.trim();
+        if (text.isEmpty() || unknownSeen.size() >= 50 || !unknownSeen.add(text)) {
+            return;
+        }
+        log.info("没认出来的 HIS 排班文案（记一次，可补进规则表）：{}", text);
     }
 
     // ───────────────────────── 班次与占用 ─────────────────────────

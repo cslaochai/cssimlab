@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -293,11 +294,37 @@ public final class InpatientEdgeScenarios {
 
     /** 在同一病区的指定床位放一位患者：用于验证出院释放后床位能直接被下一位入住。 */
     private Placement placeOn(RoleSession doctor, Placement freed) {
-        JsonNode ward = wardWithFreeBed(doctor, 0);
+        // 必须回到刚腾床的那个病区验「原床可再入住」，不能随机换病区
+        JsonNode ward = wardById(doctor, freed.wardId);
         if (ward == null) {
+            lastReason = "病区 " + freed.wardId + " 已取不到";
             return null;
         }
         return placeInWard(doctor, ward, freed.bedId);
+    }
+
+    /** 收得下该患者的空闲病区：新生儿科只收 28 天内、儿科 14 岁以内、妇科/产科只收女性。 */
+    private JsonNode wardFitting(RoleSession doctor, int age, int ageDays, int gender) {
+        CallResult r = http.get("/patient/inpatient/ward/list", doctor.token());
+        if (r.bizCode() != 200 || !r.data().isArray()) {
+            return null;
+        }
+        List<JsonNode> wards = new ArrayList<>();
+        r.data().forEach(wards::add);
+        return WardPicker.pickFitting(wards, age, ageDays, gender);
+    }
+
+    private JsonNode wardById(RoleSession doctor, long wardId) {
+        CallResult r = http.get("/patient/inpatient/ward/list", doctor.token());
+        if (r.bizCode() != 200 || !r.data().isArray()) {
+            return null;
+        }
+        for (JsonNode w : r.data()) {
+            if (w.path("wardId").asLong() == wardId) {
+                return w;
+            }
+        }
+        return null;
     }
 
     private JsonNode wardWithFreeBed(RoleSession doctor, long excludeWardId) {
@@ -310,18 +337,20 @@ public final class InpatientEdgeScenarios {
             lastReason = "病区列表为空";
             return null;
         }
+        List<JsonNode> wards = new ArrayList<>();
         for (JsonNode w : r.data()) {
             long wardId = w.path("wardId").asLong();
             if (excludeWardId > 0 && wardId == excludeWardId) {
                 continue;
             }
-            if (w.path("freeBeds").asInt(0) <= 0) {
-                continue;
-            }
-            return w;
+            wards.add(w);
         }
-        lastReason = "没有空闲床位的病区";
-        return null;
+        // 边角用例默认按成年人口径挑病区：不往新生儿科/产科这类特殊病区塞人
+        JsonNode ward = WardPicker.pickFitting(wards, 30, 30 * 365, 0);
+        if (ward == null) {
+            lastReason = "没有收得下该患者的空闲病区";
+        }
+        return ward;
     }
 
     private JsonNode freeBedIn(RoleSession doctor, long wardId) {
@@ -339,11 +368,32 @@ public final class InpatientEdgeScenarios {
     }
 
     private Placement placeInWard(RoleSession doctor, JsonNode ward, long preferBedId) {
+        // 住院患者本来就在门诊有就诊记录，直接走一次真实挂号拿到的这个人一定不在院，
+        // 比翻患者档案页可靠（档案页还按岗位科室收口，经常是空的）。
+        // 先拿到人，再定病区和诊断：人住不进的病区不能硬塞，否则就会出现二十几岁的
+        // 「新生儿黄疸」、男性住进产科这种脏数据。
+        EdgeScenarios.Ctx visit = edge.newVisit();
+        int age = visit != null && visit.error == null ? visit.age : 30;
+        int gender = visit != null && visit.error == null ? visit.persona.gender() : 0;
+        int ageDays = age * 365;
+        if (!DeptProfile.admits(ward.path("deptName").asText(""), age, gender)) {
+            if (preferBedId > 0) {
+                lastReason = "指定病区 " + ward.path("deptName").asText("") + " 不收该患者（" + age + "岁）";
+                return null;
+            }
+            JsonNode fit = wardFitting(doctor, age, ageDays, gender);
+            if (fit == null) {
+                lastReason = "没有收得下该患者（" + age + "岁）的空闲病区";
+                return null;
+            }
+            ward = fit;
+            preferBedId = 0;
+        }
         long wardId = ward.path("wardId").asLong();
         long deptId = ward.path("deptId").asLong();
-        // 主要诊断按病区所属科室取，别把神内的住院单写成肺炎
+        // 主要诊断按病区所属科室取，并且与患者年龄/性别相容
         WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
-                ward.path("wardName").asText(""));
+                ward.path("wardName").asText(""), ageDays, gender);
         JsonNode freeBed = null;
         if (preferBedId > 0) {
             CallResult one = http.get("/patient/inpatient/bed/list?wardId=" + wardId, doctor.token());
@@ -363,11 +413,8 @@ public final class InpatientEdgeScenarios {
             lastReason = "病区 " + wardId + " 没有空闲床位";
             return null;
         }
-        // 住院患者本来就在门诊有就诊记录，直接走一次真实挂号拿到的这个人一定不在院，
-        // 比翻患者档案页可靠（档案页还按岗位科室收口，经常是空的）。
         long patientId = 0;
         CallResult admitted = null;
-        EdgeScenarios.Ctx visit = edge.newVisit();
         if (visit != null && visit.error == null && visit.patientId > 0) {
             patientId = visit.patientId;
         }

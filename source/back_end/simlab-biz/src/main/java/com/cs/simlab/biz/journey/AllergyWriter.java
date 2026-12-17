@@ -22,6 +22,9 @@ public final class AllergyWriter {
 
     private static final Logger log = LoggerFactory.getLogger(AllergyWriter.class);
 
+    /** 数据范围类拒绝：每次都是同一句话，按「账号 + 文案」只记一次。 */
+    private static final java.util.Set<String> scopeSaid = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private AllergyWriter() {
     }
 
@@ -49,7 +52,16 @@ public final class AllergyWriter {
             if (r.bizCode() == 200) {
                 okCount++;
             } else {
-                log.warn("过敏史写入被拒（患者 {}，过敏原 {}）：{}", patientId, item.allergen(), r.message());
+                String msg = r.message() == null ? "" : r.message();
+                // 「没有权限访问」是数据范围：这个护士只能碰本病区的患者，换成别的护士也一样被拒。
+                // 写不进去不影响就诊，同一说法只提示一次，别每个患者刷一行 WARN
+                if (msg.contains("没有权限访问") || msg.contains("无权") || msg.contains("数据范围")) {
+                    if (scopeSaid.size() < 20 && scopeSaid.add(nurse.deptId() + "|" + msg)) {
+                        log.info("过敏史跳过（{} 的账号数据范围外，同一说法只记一次）：{}", nurse.realName(), msg);
+                    }
+                } else {
+                    log.warn("过敏史写入被拒（患者 {}，过敏原 {}）：{}", patientId, item.allergen(), msg);
+                }
             }
         }
         return okCount;

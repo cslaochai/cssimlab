@@ -29,6 +29,9 @@ public final class RolePool {
     /** 系统管理员角色码：只读身份，登录即到岗，不参与岗位切换与业务写操作。 */
     public static final String ADMIN_ROLE_CODE = "10012";
 
+    /** 启动时从 HIS 目录补登的护士账号上限（一个科室先来一个）。 */
+    private static final int NURSE_WARM_LIMIT = 8;
+
     /** 别名 → 角色码。收费员 10015（挂号收费同窗）、前台导诊 10018（只建档指引）、分诊护士 10020、医生 10013、药剂师 10016、检验技师 10022、检查技师 10023。 */
     public static final Map<String, String> ROLE_CODES = Map.ofEntries(
             Map.entry("admin", ADMIN_ROLE_CODE),
@@ -96,11 +99,16 @@ public final class RolePool {
     private final Map<Long, RoleSession> wardNurseByDept = new LinkedHashMap<>();
     /** 补登失败过的科室：HIS 不认这个账号就别每个病区都去撞一次。 */
     private final java.util.Set<Long> wardNurseMissed = new java.util.LinkedHashSet<>();
+
+    /** 补登医师会话失败的科室：同一科室只提示一次。 */
+    private final java.util.Set<Long> noDoctorSaid = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 建池时留一份引用：病区护理会话是后面按科室才补登的，不能在 build 里一次性全登一遍。 */
     private BizSimProperties props;
     private JsonHttp http;
     private AuthClient auth;
     private PostDirectory directory;
+    /** HIS 全量账号 + 在职员工快照（启动时拉一次）。 */
+    private UserDirectory userDirectory;
     /** token → 账号名：会话过期要重登时，得知道当时是拿哪个账号登的。 */
     private final Map<String, String> userByToken = new java.util.concurrent.ConcurrentHashMap<>();
     /** 账号 → 密码：各账号不一定同一个密码，重登要用原来的那个。 */
@@ -117,13 +125,17 @@ public final class RolePool {
             accounts = List.of(defaultAdmin(props));
         }
         java.util.Set<String> logged = new java.util.LinkedHashSet<>();
+        // 第一件事：把 HIS「用户管理」里的全量账号与在职员工拉下来缓存。
+        // 后面缺岗位、补人手、挑人登录都从这份缓存里取，不再只认 yml 里那几个快照账号。
+        UserDirectory dir = UserDirectory.load(http, auth, props.getUsername(), props.getPassword());
         // 配置里的账号是快照：人调岗、离职之后就对不上了，登录失败时回 HIS 查一次当前在岗的人
-        PostDirectory dir = props.isDirectoryFill()
+        PostDirectory postDir = props.isDirectoryFill()
                 ? new PostDirectory(http, auth, props.getUsername(), props.getPassword()) : null;
         pool.props = props;
         pool.http = http;
         pool.auth = auth;
-        pool.directory = dir;
+        pool.directory = postDir;
+        pool.userDirectory = dir;
         for (BizSimProperties.Account acc : accounts) {
             String role = acc.getRole() == null ? "admin" : acc.getRole();
             String roleCode = acc.getRoleCode() == null ? ROLE_CODES.get(role) : acc.getRoleCode();
@@ -141,8 +153,41 @@ public final class RolePool {
                 log.warn("岗位 {}（{}）登录/切岗失败：{}", role, acc.getUsername(), e.getMessage());
             }
         }
-        pool.buildClinics(props, http, auth, dir, logged, rosterDepts);
+        pool.buildClinics(props, http, auth, postDir, logged, rosterDepts);
+        pool.warmNeverLoggedNurses();
         return pool;
+    }
+
+    /**
+     * 把 HIS 里「有账号、却从没登录过」的护士挑几位登进来。
+     *
+     * <p>补员的护士号是仿真自己造的，造完没人登，用户管理里就是一片「最近登录 = 空」。
+     * 这里按科室各取一名补登进护理岗位池，之后 {@code one("nurse")} / {@code wardNurseFor}
+     * 随机分派时就会落到真人名下，登录记录与业务单据也跟着有了归属。
+     *
+     * <p>上限 {@value #NURSE_WARM_LIMIT} 位（一个科室先来一个）：开局登录是重请求（查库 + 签发 JWT + 写日志），
+     * 不能把整个花名册一次登完；HIS 不可用时整段跳过，不影响链接本身。
+     */
+    private void warmNeverLoggedNurses() {
+        if (props == null || !props.isDirectoryFill() || userDirectory == null || userDirectory.isEmpty()) {
+            return;
+        }
+        int ok = 0;
+        for (UserDirectory.Staff s : userDirectory.nursesNeverLogged(NURSE_WARM_LIMIT)) {
+            try {
+                RoleSession rs = remember(
+                        loginAs(s.userName(), props.getPassword(), "nurse", "10014", s.deptId()),
+                        s.userName(), props.getPassword());
+                byRole.computeIfAbsent("nurse", k -> new ArrayList<>()).add(rs);
+                ok++;
+                log.info("目录补登护士：{}（{}@{}）", s.empName(), s.userName(), s.deptId());
+            } catch (Exception e) {
+                log.warn("护士账号 {} 补登失败：{}", s.userName(), e.getMessage());
+            }
+        }
+        if (ok > 0) {
+            log.info("HIS 账号目录补登完成：{} 个此前从未登录的护士账号已进入护理岗位池", ok);
+        }
     }
 
     /**
@@ -574,7 +619,13 @@ public final class RolePool {
             log.info("受邀科室补登医师会话：{}（科室 {}）", s.realName(), deptId);
             return s;
         } catch (Exception e) {
-            log.warn("科室 {} 没有可用的医师账号，该科室的会诊本轮跳过：{}", deptId, e.getMessage());
+            // 该科室 HIS 里没有在岗医师：每轮都会撞一次，同一科室只提示一句
+            if (noDoctorSaid.add(deptId)) {
+                log.info("科室 {} 没有可用的医师账号，该科室的会诊跳过（同一科室只提示一次）：{}",
+                        deptId, e.getMessage());
+            } else {
+                log.debug("科室 {} 仍无医师账号：{}", deptId, e.getMessage());
+            }
             return null;
         }
     }

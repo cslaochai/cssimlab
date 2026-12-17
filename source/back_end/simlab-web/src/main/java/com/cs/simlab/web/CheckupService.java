@@ -724,6 +724,8 @@ public class CheckupService {
             create.put("userType", 1);
             create.put("status", 1);
             create.put("gender", 2);
+            // 员工建档的身份证号必填（HIS 侧服务层强校验），医技建号不带给 400
+            create.put("idCard", PersonaFactory.idCardForStaff(2));
             create.put("title", "401");
             create.put("position", "31");
             ObjectNode post = create.putArray("posts").addObject();

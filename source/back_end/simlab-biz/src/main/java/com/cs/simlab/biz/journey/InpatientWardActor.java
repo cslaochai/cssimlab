@@ -2,6 +2,7 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.AllergyFactory;
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
@@ -16,6 +17,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,6 +90,9 @@ public final class InpatientWardActor {
         public String bedNo = "";
         public long deptId;
         public String deptName = "";
+        /** 入院时年龄（天）与性别：出院重取诊断、病案首页都按它卡，旧上下文缺这个字段时按成人处理。 */
+        public int ageDays = -1;
+        public int gender;
         /** 本次住院的主要诊断（按收治科室取），出院诊断与病案首页都以它为准。 */
         public String diagnosisName = "";
         public String diagnosisCode = "";
@@ -148,18 +153,26 @@ public final class InpatientWardActor {
     // ── 入院：建档 → 选床 → 办理入院 ──────────────────────────
 
     public AdmitOutcome admitNew() {
-        RoleSession doctor = pool.one("doctor");
-        if (doctor == null) {
-            doctor = pool.one("respdoc");
-        }
-        RoleSession nurse = pool.one("nurse");
         RoleSession cashier = pool.one("cashier");
         RoleSession itadmin = pool.one("itadmin");
-        if (doctor == null || nurse == null) {
-            return new AdmitOutcome(null, "缺住院医生或护士岗位账号（respdoc / nurse）");
-        }
         if (cashier == null) {
             return new AdmitOutcome(null, "缺收费员岗位账号（建档/结算要用）");
+        }
+        // 先定病区，再按病区科室定人：病区收什么年龄段，患者就造什么年龄段；
+        // 医生/护士也必须是这个科室的（HIS 住院单、医嘱、护理文书都按本科室数据范围过滤）。
+        AdmitTarget target = admitTarget();
+        if (target == null) {
+            return new AdmitOutcome(null, "没有既能收人、又有本科室医生/护士在岗的病区（床位与医护是硬上限）");
+        }
+        JsonNode ward = target.ward();
+        RoleSession doctor = target.doctor();
+        RoleSession nurse = target.nurse();
+        if (ward == null) {
+            return new AdmitOutcome(null, "没有空闲床位的病区（床位是硬上限，先腾床或加床）");
+        }
+        JsonNode bed = freeBedIn(doctor, ward.path("wardId").asLong());
+        if (bed == null) {
+            return new AdmitOutcome(null, "病区 " + ward.path("wardName").asText("") + " 取不到空闲床位");
         }
 
         // 电子签名：医嘱开立/校对要软签，没证书医嘱段会被签名域拒；护理文书不受影响。
@@ -177,21 +190,13 @@ public final class InpatientWardActor {
         }
         boolean certReady = doctorCert && nurseCert;
 
-        JsonNode ward = wardWithFreeBed(doctor, nurse.deptId());
-        if (ward == null) {
-            return new AdmitOutcome(null, "没有空闲床位的病区（床位是硬上限，先腾床或加床）");
-        }
-        JsonNode bed = freeBedIn(doctor, ward.path("wardId").asLong());
-        if (bed == null) {
-            return new AdmitOutcome(null, "病区 " + ward.path("wardName").asText("") + " 取不到空闲床位");
-        }
-
+        String wardDeptName = ward.path("deptName").asText("");
         // 建档：先在医保局端按概率参保，抽中才开户并回写费别/医保号，未抽中按自费。
-        // 病区是呼吸内科成人病房：患者年龄卡在成人段，别把学龄前儿童收进成人床
-        Persona persona = PersonaFactory.next(18, 85);
+        // 人跟着病区走：新生儿科收 3~27 天的，老年病科收 60 岁以上的，不会给新生儿科塞成年人
+        Persona persona = PersonaFactory.forDept(wardDeptName);
         AllergyFactory.Profile allergy = AllergyFactory.of(persona);
-        int age = persona.birthDate() == null ? 30
-                : java.time.Period.between(persona.birthDate(), LocalDate.now()).getYears();
+        int age = DeptProfile.ageOf(persona.birthDate());
+        int ageDays = (int) ChronoUnit.DAYS.between(persona.birthDate(), LocalDate.now());
         String insType = insurance == null ? null
                 : insurance.ensureInsured(persona.idCard(), persona.name(), persona.gender(), age);
 
@@ -231,8 +236,11 @@ public final class InpatientWardActor {
         ctx.bedNo = bed.path("bedNo").asText("");
         ctx.deptId = ward.path("deptId").asLong();
         ctx.deptName = ward.path("deptName").asText("");
-        // 主要诊断跟收治科室走：神内收脑梗、骨科收骨折，不能所有病区都写肺炎
-        WardDiagnosis.Case diag = WardDiagnosis.pick(ctx.deptName, ctx.wardName);
+        ctx.ageDays = ageDays;
+        ctx.gender = persona.gender();
+        // 主要诊断跟收治科室走，并且必须与患者年龄/性别相容：
+        // 新生儿科只出新生儿病种，妇科/产科只出女性病种，对不上时退「发热待查」而不是硬套
+        WardDiagnosis.Case diag = WardDiagnosis.pick(ctx.deptName, ctx.wardName, ageDays, persona.gender());
         ctx.diagnosisName = diag.name();
         ctx.diagnosisCode = diag.icd();
         ctx.doctorId = doctor.employeeId();
@@ -531,7 +539,8 @@ public final class InpatientWardActor {
         dis.put("deathFlag", 0);
         // 老上下文可能没有诊断（上线前已入院的），按当前病区科室补一条，避免出院写成「待查」
         String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
-                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName).name() : ctx.diagnosisName;
+                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName,
+                        ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name() : ctx.diagnosisName;
         dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
         dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
@@ -656,24 +665,47 @@ public final class InpatientWardActor {
 
     // ── 选床 / 待校对队列 ────────────────────────────────────
 
-    private JsonNode wardWithFreeBed(RoleSession doctor, long preferDeptId) {
-        CallResult r = http.get("/patient/inpatient/ward/list", doctor.token());
+    /** 入院目标：有空床、本科室有医生在岗、有护理会话能办入院的病区。 */
+    private record AdmitTarget(JsonNode ward, RoleSession doctor, RoleSession nurse) {
+    }
+
+    /**
+     * 选病区 + 定本科室医护。按空床数加权随机，不再固定挑列表第一个有空床的病区——
+     * 那个位置常年是新生儿科一病区，成年人全被塞进去，诊断只能跟着写成新生儿黄疸。
+     */
+    private AdmitTarget admitTarget() {
+        RoleSession viewer = pool.one("doctor");
+        if (viewer == null) {
+            viewer = pool.one("respdoc");
+        }
+        if (viewer == null) {
+            return null;
+        }
+        CallResult r = http.get("/patient/inpatient/ward/list", viewer.token());
         if (r.bizCode() != 200 || !r.data().isArray()) {
             return null;
         }
-        JsonNode fallback = null;
-        for (JsonNode w : r.data()) {
-            if (w.path("freeBeds").asInt(0) <= 0) {
+        List<JsonNode> wards = new java.util.ArrayList<>();
+        r.data().forEach(wards::add);
+        // 撞到没医生/没护士的科室就换下一个，最多试完手里的病区
+        for (int i = 0; i < 20 && !wards.isEmpty(); i++) {
+            JsonNode ward = WardPicker.pick(wards, 0);
+            if (ward == null) {
+                break;
+            }
+            wards.remove(ward);
+            long deptId = ward.path("deptId").asLong();
+            RoleSession doctor = pool.loginDoctorForDept(deptId);
+            if (doctor == null) {
                 continue;
             }
-            if (preferDeptId > 0 && w.path("deptId").asLong() == preferDeptId) {
-                return w;
+            RoleSession nurse = pool.wardNurseFor(deptId);
+            if (nurse == null) {
+                continue;
             }
-            if (fallback == null) {
-                fallback = w;
-            }
+            return new AdmitTarget(ward, doctor, nurse);
         }
-        return fallback;
+        return null;
     }
 
     private JsonNode freeBedIn(RoleSession doctor, long wardId) {

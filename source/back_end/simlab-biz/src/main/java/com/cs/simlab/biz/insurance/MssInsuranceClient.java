@@ -110,6 +110,18 @@ public class MssInsuranceClient {
             body.put("accountBalance", balance);
             body.put("region", cfg.getRegion());
             body.put("statusRemark", "SimLab 仿真患者同步开户");
+            // 参保档案的其余必填项：医保局端不再替经办补，缺了参保人管理里就是一片「—」
+            body.put("birthDate", birthOf(idCard));
+            body.put("personType", personType(employee, age));
+            body.put("insuredDate", java.time.LocalDate.now().toString());
+            body.put("unitName", unitName(employee, age));
+            body.put("payBase", employee
+                    ? BigDecimal.valueOf(ThreadLocalRandom.current().nextInt(62, 159) * 100L)
+                    : BigDecimal.ZERO);
+            body.put("payMonths", employee
+                    ? 12 + ThreadLocalRandom.current().nextInt(168)
+                    : ThreadLocalRandom.current().nextInt(36));
+            body.put("treatStatus", 1);
             CallResult saved = http.post("/insure/person/save", t, body.toString());
             if (saved.bizCode() != 200) {
                 log.warn("参保登记失败 {} {}：{}", idCard, name, saved.message());
@@ -216,8 +228,48 @@ public class MssInsuranceClient {
         }
     }
 
-    private String mask(String idCard) {
-        if (idCard == null || idCard.length() < 10) {
+    /** 人员类别：职工按 60 岁分在职/退休，居民按年龄分成年/学生/儿童（与医保局端口径一致） */
+    private String personType(boolean employee, int age) {
+        if (employee) {
+            return age >= 60 ? "12" : "11";
+        }
+        if (age < 7) {
+            return "33";
+        }
+        return age < 23 ? "32" : "31";
+    }
+
+    /** 参保单位：职工落一家仿真单位，居民落学校/幼儿园/社区 */
+    private String unitName(boolean employee, int age) {
+        String[] employers = {
+                "长沙麓康医疗科技有限公司", "湖南湘江智能装备有限公司", "长沙城投建设集团有限公司",
+                "湖南中联重科股份有限公司", "长沙银行股份有限公司", "长沙市轨道交通集团有限公司",
+                "湖南大学", "中南大学湘雅医院",
+        };
+        String[] schools = {"长沙市雅礼中学", "湖南师范大学附属中学", "长沙市长郡中学"};
+        String[] communities = {"岳麓区麓谷社区", "雨花区侯家塘社区", "芙蓉区五里牌社区", "天心区坡子街社区"};
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        if (employee) {
+            return employers[rnd.nextInt(employers.length)];
+        }
+        if (age < 7) {
+            return "岳麓区第一幼儿园";
+        }
+        if (age < 23) {
+            return schools[rnd.nextInt(schools.length)];
+        }
+        return communities[rnd.nextInt(communities.length)];
+    }
+
+    /** 身份证第 7~14 位是出生日期，取不到就返回当天 */
+    private String birthOf(String idCard) {
+        if (idCard == null || idCard.length() != 18) {
+            return java.time.LocalDate.now().toString();
+        }
+        return idCard.substring(6, 10) + "-" + idCard.substring(10, 12) + "-" + idCard.substring(12, 14);
+    }
+
+    private String mask(String idCard) {        if (idCard == null || idCard.length() < 10) {
             return idCard;
         }
         return idCard.substring(0, 6) + "********" + idCard.substring(idCard.length() - 4);

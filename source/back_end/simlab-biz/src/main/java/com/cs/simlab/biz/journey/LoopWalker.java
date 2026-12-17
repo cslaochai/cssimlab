@@ -233,8 +233,24 @@ public final class LoopWalker {
         if (doctor == null || cashier == null) {
             return "缺医生或收费员账号，造不了在院患者";
         }
-        // 种子在院患者落在医生本科室病区（心血管内科），年龄按成人段造
-        Persona persona = PersonaFactory.next(18, 88);
+        // 种子在院患者落在医生本科室病区（心血管内科）；先定病区，再按病区科室造人，
+        // 年龄/性别与科室画像一致，诊断才不会跟人打架
+        JsonNode ward = null;
+        CallResult wards = http.get("/patient/inpatient/ward/list", doctor.token());
+        if (wards.bizCode() == 200) {
+            for (JsonNode w : wards.data()) {
+                // 必须放进医生本科室的病区：数据范围按科室卡，放进别的科室，
+                // 后面审批/配血/发血全部会报「不在当前岗位的数据范围内」。
+                if (w.path("deptId").asLong() == doctor.deptId() && w.path("freeBeds").asInt(0) > 0) {
+                    ward = w;
+                    break;
+                }
+            }
+        }
+        if (ward == null) {
+            return "医生本科室（dept " + doctor.deptId() + "）没有空闲床位";
+        }
+        Persona persona = PersonaFactory.forDept(ward.path("deptName").asText(""));
         AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
@@ -257,26 +273,13 @@ public final class LoopWalker {
         ctx.put("patientId", patientId);
         AllergyWriter.write(http, pool.one("nurse"), patientId, allergy);
 
-        JsonNode ward = null;
-        CallResult wards = http.get("/patient/inpatient/ward/list", doctor.token());
-        if (wards.bizCode() == 200) {
-            for (JsonNode w : wards.data()) {
-                // 必须放进医生本科室的病区：数据范围按科室卡，放进别的科室，
-                // 后面审批/配血/发血全部会报「不在当前岗位的数据范围内」。
-                if (w.path("deptId").asLong() == doctor.deptId() && w.path("freeBeds").asInt(0) > 0) {
-                    ward = w;
-                    break;
-                }
-            }
-        }
-        if (ward == null) {
-            return "医生本科室（dept " + doctor.deptId() + "）没有空闲床位";
-        }
         long wardId = ward.path("wardId").asLong();
         long deptId = ward.path("deptId").asLong();
-        // 诊断跟病区科室走，不能把心血管内科的病区写成社区获得性肺炎
+        // 诊断跟病区科室走，并且必须与患者年龄/性别相容
         WardDiagnosis.Case diag = WardDiagnosis.pick(ward.path("deptName").asText(""),
-                ward.path("wardName").asText(""));
+                ward.path("wardName").asText(""),
+                (int) java.time.temporal.ChronoUnit.DAYS.between(persona.birthDate(), LocalDate.now()),
+                persona.gender());
         CallResult beds = http.get("/patient/inpatient/bed/list?wardId=" + wardId + "&bedStatus=1", doctor.token());
         if (beds.bizCode() != 200 || !beds.data().iterator().hasNext()) {
             return "病区 " + wardId + " 取不到空闲床位";

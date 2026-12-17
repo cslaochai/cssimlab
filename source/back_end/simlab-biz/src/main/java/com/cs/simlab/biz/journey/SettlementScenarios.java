@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -825,6 +826,13 @@ public final class SettlementScenarios {
             }
             for (JsonNode n : r.data().path("records")) {
                 long id = n.path("id").asLong();
+                // 收治口径要跟病区科室对得上：心内/骨科不能收儿童，产科/妇科不能收男性。
+                // 患者是从档案页捞的，年龄性别就写在记录里，顺手卡掉，别等入院后再露馅
+                int age = n.path("age").asInt(-1);
+                int gender = n.path("gender").asInt(0);
+                if (age >= 0 && !DeptProfile.admits(ward.path("deptName").asText(""), age, gender)) {
+                    continue;
+                }
                 if (id > 0 && !inHospital.contains(id) && !usedPatients.contains(id)) {
                     candidates.add(new Object[]{id, n.path("patientName").asText(""), n.path("patientNo").asText("")});
                     if (candidates.size() >= 8) {
@@ -837,7 +845,8 @@ public final class SettlementScenarios {
         // 靠翻页凑候选会一直撞「已有在院记录」
         try {
             EdgeScenarios.Ctx visit = edge.newVisit();
-            if (visit != null && visit.error == null && visit.patientId > 0) {
+            if (visit != null && visit.error == null && visit.patientId > 0
+                    && DeptProfile.admits(ward.path("deptName").asText(""), visit.age, visit.persona.gender())) {
                 candidates.add(0, new Object[]{visit.patientId, visit.persona.name(), visit.patientNo});
             }
         } catch (Exception ignore) {
@@ -916,13 +925,13 @@ public final class SettlementScenarios {
     private static WardDiagnosis.Case dischargeableDiagnosis(String deptName, String wardName) {
         String key = deptName == null ? "" : deptName;
         if (key.contains("心血管内科")) {
-            return new WardDiagnosis.Case("慢性心力衰竭急性加重", "I50.900");
+            return WardDiagnosis.of("慢性心力衰竭急性加重", "I50.900");
         }
         if (key.contains("呼吸内科")) {
-            return new WardDiagnosis.Case("社区获得性肺炎", "J18.900");
+            return WardDiagnosis.of("社区获得性肺炎", "J18.900");
         }
         if (key.contains("骨科")) {
-            return new WardDiagnosis.Case("股骨颈骨折", "S72.001");
+            return WardDiagnosis.of("股骨颈骨折", "S72.001");
         }
         return WardDiagnosis.pick(deptName, wardName);
     }

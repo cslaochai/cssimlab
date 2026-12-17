@@ -58,7 +58,7 @@
         <div class="stat-v">{{ metrics?.rounds ?? '—' }}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-k">治疗收费</div>
+        <div class="stat-k">输液费记账</div>
         <div class="stat-v">{{ metrics?.treatmentCharged ?? '—' }}</div>
       </div>
       <div class="stat-card">

@@ -93,6 +93,54 @@ public final class DeptProfile {
         return dept.contains("新生儿");
     }
 
+    /** 科室收治的年龄下限（岁）。新生儿科按 0 岁算，具体天数由 {@link #isNewborn()} 卡。 */
+    public int minAge() {
+        if (isNewborn()) {
+            return 0;
+        }
+        return bands.stream().mapToInt(Band::minAge).min().orElse(18);
+    }
+
+    /** 科室收治的年龄上限（岁）。 */
+    public int maxAge() {
+        if (isNewborn()) {
+            return 0;
+        }
+        return bands.stream().mapToInt(Band::maxAge).max().orElse(90);
+    }
+
+    /**
+     * 这个科室收不收该年龄的患者。
+     *
+     * <p>{@link #birthDate(Random)} 在整岁之外又错了一年内的天数，实际年龄可能比档位下限小一岁，
+     * 所以两头各留 1 岁余量；新生儿科只收 28 天内的，按整岁必须等于 0。
+     */
+    public boolean acceptsAge(int ageYears) {
+        if (isNewborn()) {
+            return ageYears <= 0;
+        }
+        int min = minAge();
+        int max = maxAge();
+        return ageYears >= Math.max(0, min - 1) && ageYears <= max + 1;
+    }
+
+    /** 这个科室收不收该性别的患者：妇科/产科 malePercent=0，只收女性。 */
+    public boolean acceptsGender(int gender) {
+        if (gender == 1) {
+            return malePercent > 0;
+        }
+        if (gender == 2) {
+            return malePercent < 100;
+        }
+        return true;
+    }
+
+    /** 病区（科室名）能不能收这位患者：年龄与性别两道，入院选床和主诊断都按这个口径卡。 */
+    public static boolean admits(String deptName, int ageYears, int gender) {
+        DeptProfile profile = of(deptName);
+        return profile.acceptsAge(ageYears) && profile.acceptsGender(gender);
+    }
+
     /** 产科、产前诊断不做常规胸片（放射线对胎儿），检查段整段跳过。 */
     public boolean inspectionAllowed() {
         return !dept.contains("产");
@@ -696,23 +744,34 @@ public final class DeptProfile {
         if (exact != null) {
             return exact;
         }
+        // 「产科一病区」不能落到妇科（妇科不接孕产妇）：先认产前/产科，再认妇
+        if (name.contains("产前")) {
+            return TABLE.get("产前诊断中心");
+        }
+        if (name.contains("产科") || name.contains("产房")) {
+            return TABLE.get("产科");
+        }
         if (name.contains("儿") || name.contains("新生")) {
             DeptProfile p = name.contains("新生") ? TABLE.get("新生儿科") : TABLE.get("小儿内科");
             if (p != null) {
                 return p;
             }
         }
-        if (name.contains("妇") || name.contains("产")) {
+        if (name.contains("妇")) {
             return TABLE.get("妇科");
         }
         if (name.contains("精神") || name.contains("心理")) {
             return TABLE.get("临床心理科");
         }
+        // 按「最长命中」匹配：「小儿内科病区」同时命中「小儿内科」和「内科」，取更具体的那个
+        DeptProfile best = null;
+        int bestLen = 0;
         for (Map.Entry<String, DeptProfile> e : TABLE.entrySet()) {
-            if (name.contains(e.getKey())) {
-                return e.getValue();
+            if (name.contains(e.getKey()) && e.getKey().length() > bestLen) {
+                best = e.getValue();
+                bestLen = e.getKey().length();
             }
         }
-        return GENERAL;
+        return best == null ? GENERAL : best;
     }
 }

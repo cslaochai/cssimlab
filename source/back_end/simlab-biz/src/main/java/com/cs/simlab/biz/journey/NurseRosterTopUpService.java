@@ -2,6 +2,7 @@ package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -300,16 +301,25 @@ public final class NurseRosterTopUpService {
     // ───────────────────────── 造人 ─────────────────────────
 
     /**
-     * 建护士档案 + 护士岗位，走 /system/employee/employeeUpsert。
+     * 建护士档案 + 护士岗位 + 登录账号，走 /system/user/userUpsert。
      *
-     * <p>排班选员只认岗位角色（staff_type=2），不依赖登录账号；这里纯建档、不建 sys_user，
-     * empType 直接落 2（护士），避免 userUpsert 不带员工类型导致档案被标成医生。
+     * <p>造人必须连账号一起造：只建档不建号的护士在 HIS 里根本登不进来，
+     * 花名册上有人、登录日志里没这个人，看板上就是「造了一堆账号却没人用」。
+     * 登录名不由仿真拼（早先是 ns+时间戳-序号），统一由 HIS 按「姓名全拼、重名加数字后缀」生成。
+     *
+     * <p>empType 必须显式传 2：userUpsert 不传类型时员工档案落默认 1（医生），
+     * 人事页上就会出现「护士岗位 + 医生类型」的自相矛盾。
      */
     private CallResult createNurse(String token, long deptId, String name) {
         ObjectNode body = mapper.createObjectNode();
-        body.put("empName", name);
+        body.put("realName", name);
+        body.put("userType", 1);
+        body.put("status", 1);
         body.put("empType", 2);
-        body.put("gender", ThreadLocalRandom.current().nextInt(10) < 8 ? 2 : 1);
+        int gender = ThreadLocalRandom.current().nextInt(10) < 8 ? 2 : 1;
+        body.put("gender", gender);
+        // 员工档案的身份证号必填（HIS 侧服务层强校验），护士补员不带给 400
+        body.put("idCard", PersonaFactory.idCardForStaff(gender));
         body.put("title", TITLES[ThreadLocalRandom.current().nextInt(TITLES.length)]);
         body.put("position", POSITION_NURSE);
         body.put("phone", nextPhone());
@@ -319,7 +329,44 @@ public final class NurseRosterTopUpService {
         post.put("roleCode", ROLE_NURSE);
         post.put("deptId", deptId);
         post.put("isPrimary", 1);
-        return http.post("/system/employee/employeeUpsert", token, body.toString());
+        CallResult r = http.post("/system/user/userUpsert", token, body.toString());
+        if (r.bizCode() == 200) {
+            verifyNurseLogin(name);
+        }
+        return r;
+    }
+
+    /**
+     * 造完就登一次：按姓名回查刚生成的登录名，用默认口令走一遍 /auth/login。
+     *
+     * <p>这一步是「造了就要用」的落地：登录成功即写 sys_login_log、刷新 last_login_time，
+     * 用户管理页上这个人不再是「从未登录」；失败只记 warn，不影响补员本身。
+     */
+    private void verifyNurseLogin(String empName) {
+        try {
+            var admin = auth.login(props.getUsername(), props.getPassword());
+            ObjectNode query = mapper.createObjectNode();
+            query.put("userName", empName);
+            query.put("pageNum", 1);
+            query.put("pageSize", 10);
+            CallResult list = http.post("/system/user/listPage", admin.token(), query.toString());
+            if (list.bizCode() != 200) {
+                return;
+            }
+            for (JsonNode n : list.data().path("records")) {
+                if (!empName.equals(n.path("realName").asText(""))) {
+                    continue;
+                }
+                String userName = n.path("userName").asText("");
+                if (!userName.isBlank()) {
+                    new AuthClient(http).login(userName, props.getPassword());
+                    log.info("新护士账号已登录一次：{}（{}）", empName, userName);
+                }
+                return;
+            }
+        } catch (Exception e) {
+            log.warn("新护士账号登录验证未成功：{}（{}）", empName, e.getMessage());
+        }
     }
 
     /** 生成一个不与现有重名的姓名；组合撞名时名后拼序号兜底。 */

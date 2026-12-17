@@ -435,9 +435,21 @@ public final class PersonaFactory {
         }
     }
 
+    /**
+     * 造一个校验位正确的员工身份证号（在职年龄 25~60 岁，长沙岳麓区划）。
+     *
+     * <p>HIS 的员工建档接口把身份证号改成了必填（新增必填、编辑不许清空），
+     * 造人脚本不带上证件号直接 400，所以人事/护士补员/医技建号三处统一走这里，
+     * 生日与第 17 位奇偶都跟性别对齐，不是随手拼的 18 位数字。
+     */
+    public static String idCardForStaff(int gender) {
+        Random r = ThreadLocalRandom.current();
+        LocalDate birth = LocalDate.now().minusYears(25 + r.nextInt(36)).minusDays(r.nextInt(365));
+        return idCard(r, birth, gender == 0 ? 1 : gender, "430104");
+    }
+
     /** 18 位：6 位区划 + 8 位生日 + 3 位顺序（第 17 位奇偶跟性别）+ 1 位校验。 */
-    private static String idCard(Random r, LocalDate birth, int gender, String areaCode) {
-        StringBuilder sb = new StringBuilder(18)
+    private static String idCard(Random r, LocalDate birth, int gender, String areaCode) {        StringBuilder sb = new StringBuilder(18)
                 .append(areaCode)
                 .append(String.format("%04d%02d%02d", birth.getYear(), birth.getMonthValue(), birth.getDayOfMonth()));
         // 顺序码前两位随意，第 17 位（末位顺序码）男奇女偶——这是身份证的硬规则，反了就是假数据

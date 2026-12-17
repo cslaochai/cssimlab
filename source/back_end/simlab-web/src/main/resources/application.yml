@@ -310,11 +310,11 @@ cs-sim:
   # 落 hn_simlab 留痕库，业务事实以 HIS 为准，仿真不直连 HIS 库。
   inpatient-ward:
     enabled: true                 # 打开后按轮次自动收人推进（在院上限 3、每轮新收 1，慢慢消化）
-    watch-minutes: 3              # 状态机巡检间隔（分钟）
-    max-in-ward: 10               # 同时在院仿真患者上限，床位/医护是硬约束，超了本轮不收
-    new-admit-per-round: 2        # 每轮最多新收几位，积压慢慢消化
-    min-stage-gap-minutes: 1      # 相邻阶段最小间隔（仿真压缩口径），不到间隔本轮停留
-    discharge-after-hours: 2      # 入院满多少小时才允许结算出院；要贴近真实可调到 24~72
+    watch-minutes: 2              # 状态机巡检间隔（分钟）
+    max-in-ward: 300              # 同时在院仿真患者上限（1900 张床的三甲，仿真只压一部分当样本）
+    new-admit-per-round: 8        # 每轮最多新收几位（住院部日均新收 200+，样本池按 8/轮爬上 300）
+    min-stage-gap-minutes: 2      # 相邻阶段最小间隔（仿真压缩口径）
+    discharge-after-hours: 192    # 入院满 192 小时（8 天）才结算出院，对齐三甲平均住院日 8~8.5 天
     cooldown-minutes: 30          # 单阶段动作失败后冷却，别每轮撞同一个报错
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
     daily-charge-enabled: true    # 在院患者每天自动补床日费（床位/护理/诊查/药品/检查影像）
@@ -1420,9 +1420,12 @@ cs-sim:
   # 到院间隔/输液时长都按真实口径配；想把 1~3 小时压成几分钟看周转，把 time-scale 调到 10。
   infusion:
     auto-start: true             # 随进程自动开输液室（配合上面的 auto-start 一起用）
-    nurse-dept-id: 19580005      # 输液室归口科室（治疗单由该科护士开，HIS 按科室数据范围校验）
-    nurse-username: luweibin     # 心血管内科护士：medtech:infusion:* + opd:treatmentStation:*
-    with-treatment: true         # 连「挂号→治疗申请→打卡计费→缴费」一起造；false 只造输液单
+    nurse-dept-id: 19580005      # 输液室归口科室（处方由该科医生开、护士接单，HIS 按科室数据范围校验）
+    nurse-username: luweibin     # 心血管内科护士：medtech:infusion:*（接单签到/皮试/巡视/结束）
+    # 输液单来源是医生开的静滴处方：挂号 → 接诊 → 医生开方 → 缴费 → 输液站待接单队列签到。
+    # 下面 with-treatment / treatment-item-* 是旧的「护士开治疗单、打卡计费」参数，已不再使用，
+    # 保留只是让旧配置文件不报未知字段。
+    with-treatment: false
     treatment-item-keyword: 静脉输液
     treatment-item-id: 400003
     arrival-min-seconds: 420     # 隔 7~14 分钟来一个（按 20 个座位、输液 1~3 小时估算的稳态节奏）
@@ -1576,5 +1579,7 @@ cs-sim:
     mq-task-topic: his/sim/exam/task
     mq-result-topic: his/sim/exam/result
     mq-qos: 1
+
+
 
 

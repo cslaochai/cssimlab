@@ -6,6 +6,7 @@ import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.cs.simlab.biz.persona.PersonaFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,16 +72,19 @@ public final class HrLifecycleScenarios {
         BizSimProperties.Journey cfg = props.getJourney();
         long deptId = cfg.getDeptId() == null ? 0 : cfg.getDeptId();
         String deptName = cfg.getDeptName() == null ? "" : cfg.getDeptName();
-        String userName = "simhr" + stamp;
 
         // 1. 建医生档案 + 登录账号：走用户管理，同一事务里建 sys_employee 和 sys_user，
         //    这样离职时的「停账号」才有真实账号可停，而不是只改员工档案状态。
+        //    登录名不在这里拼：HIS 按「姓名全拼、重名加数字后缀」生成，这是全系统唯一的起名口径，
+        //    仿真自己拼（早先是 simhr+时间戳）会让同一个系统里出现两套用户名风格。
         ObjectNode create = http.mapper().createObjectNode();
-        create.put("userName", userName);
         create.put("realName", empName);
         create.put("userType", 1);
         create.put("status", 1);
         create.put("gender", 1);
+        // 员工建档的身份证号是必填项（HIS 侧服务层强校验），不带给 400
+        create.put("idCard", PersonaFactory.idCardForStaff(1));
+        create.put("empType", 1);
         create.put("title", "401");
         create.put("position", "31");
         ArrayNode posts = create.putArray("posts");
@@ -92,7 +96,6 @@ public final class HrLifecycleScenarios {
         if (created.bizCode() != 200) {
             return result(steps, step("建号", false, created.bizCode() + " " + created.message()));
         }
-        steps.add(step("建号", true, empName + " / " + deptName + "（登录账号 " + userName + "，医生岗位）"));
 
         // 2. 回查员工 ID：upsert 只返回成功文案，不返回主键；按姓名精确匹配取刚建的那行
         JsonNode emp = findEmployee(hr, empName);
@@ -100,16 +103,29 @@ public final class HrLifecycleScenarios {
             return result(steps, step("回查员工", false, "建号成功但 listPage 查不到 " + empName));
         }
         long empId = emp.path("id").asLong();
-        JsonNode user = findUser(admin, userName);
+        JsonNode user = findUser(admin, empName);
         long userId = user == null ? -1 : user.path("id").asLong();
+        String userName = user == null ? "" : user.path("userName").asText("");
         JsonNode userDetail = userId <= 0 ? null : http.get("/system/user/getById?id=" + userId,
                 admin.token()).data();
         if (userDetail == null || userDetail.path("empId").asLong() != empId) {
-            return result(steps, step("回查账号", false, user == null ? "user/listPage 查不到 " + userName
+            return result(steps, step("回查账号", false, user == null ? "user/listPage 查不到 " + empName
                     : "账号未挂到员工 empId=" + empId));
         }
+        steps.add(step("建号", true, empName + " / " + deptName + "（登录账号 " + userName + "，医生岗位）"));
         steps.add(step("回查账号", true, "empId=" + empId + "，工号=" + emp.path("empCode").asText("")
                 + "，userId=" + userId + "，账号状态=" + userDetail.path("status").asInt(-1)));
+
+        // 2.1 建了就要能用：拿刚生成的登录名登一次（默认口令），失败即停 —— 账号登不上，
+        //     后面「停账号」验的是个死号，这条链等于没跑
+        if (!userName.isBlank()) {
+            try {
+                new com.cs.simlab.biz.auth.AuthClient(http).login(userName, props.getPassword());
+                steps.add(step("账号可用", true, "已用 " + userName + " 登录一次，账号可正常登录"));
+            } catch (Exception e) {
+                return result(steps, step("账号可用", false, "新账号 " + userName + " 登录失败：" + e.getMessage()));
+            }
+        }
 
         // 3. 走 CA：建号时已有一条待签发证书，这里提交申请、CA 自动审核签发，回查生效
         boolean issued = seeder.ensureIssued(itadmin, empId, empName, deptId, deptName);
@@ -148,7 +164,7 @@ public final class HrLifecycleScenarios {
                 "任职状态=离职，账号状态=停用，离职日期=" + today + "，原因已落库"));
 
         // 5.1 回查登录账号：sys_user.status 必须同步停用，否则员工档案停了还能登录
-        JsonNode userAfter = findUser(admin, userName);
+        JsonNode userAfter = findUser(admin, empName);
         if (userAfter == null || userAfter.path("status").asInt(-1) != 0) {
             return result(steps, step("回查账号状态", false,
                     userAfter == null ? "user/listPage 查不到 " + userName : userAfter.toString()));

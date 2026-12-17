@@ -212,7 +212,10 @@ public class DeliveryRobot extends DeviceRuntime {
             }
             case "WAITING_ELEVATOR" -> {
                 if (now >= stageDeadline) {
-                    elevatorWaitedMs += now - elevatorStartAt;
+                    // 起点缺失时按本趟预计的等梯+乘梯时长记账，绝不拿 now 直接减 0
+                    elevatorWaitedMs += elevatorStartAt > 0
+                            ? now - elevatorStartAt
+                            : elevatorQueueMs + elevatorRideMs;
                     node = Math.min(node + 1, route.length - 1);
                     // 出梯这一跳要把垂直里程（每层 6 米）和"梯厅→走廊"那段一起记上
                     advance(METERS_PER_FLOOR * (destFloor - BASE_FLOOR) + LEG_METERS[2]);
@@ -426,6 +429,8 @@ public class DeliveryRobot extends DeviceRuntime {
         cp.put("elevatorWaitedMs", elevatorWaitedMs);
         cp.put("elevatorQueueMs", elevatorQueueMs);
         cp.put("elevatorRideMs", elevatorRideMs);
+        // 乘梯起点也要落检查点：只在内存里存，重启后回到 0，出梯时 now-0 会算出上亿分钟的等梯时长
+        cp.put("elevatorStartAt", elevatorStartAt);
         cp.put("stageDeadline", stageDeadline);
         cp.put("nextHopAt", nextHopAt);
         cp.put("boxClock", boxClock);
@@ -498,6 +503,8 @@ public class DeliveryRobot extends DeviceRuntime {
             this.elevatorWaitedMs = longOf(cp.get("elevatorWaitedMs"), 0);
             this.elevatorQueueMs = longOf(cp.get("elevatorQueueMs"), 0);
             this.elevatorRideMs = longOf(cp.get("elevatorRideMs"), 0);
+            // 老检查点没有这一项：按"刚进梯口"处理，别让出梯时把 now-0 记成上亿分钟
+            this.elevatorStartAt = Math.max(longOf(cp.get("elevatorStartAt"), now), now);
             // 截止时间已经过去的，钉到"现在"——step() 会立刻推进到下一阶段，不会一口气跳完几跳
             this.stageDeadline = Math.max(longOf(cp.get("stageDeadline"), now), now);
             this.nextHopAt = Math.max(longOf(cp.get("nextHopAt"), now), now);

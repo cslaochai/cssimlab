@@ -7,6 +7,7 @@ import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,7 +25,12 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 门诊输液室（M10）一条护理过程：
- * 建档 →（挂号 → 缴挂号费 → 开治疗单）→ 入座 → 皮试 → 开始输注 → 巡视 → 结束 → 治疗打卡计费 → 缴费。
+ * 建档 → 挂号 → 缴挂号费 → 签到分诊 → 医生接诊开静滴处方 → 结诊 → 缴费（药费）
+ * → 输液站待接单队列查到本单 → 签到接单（建输液单）→ 分配座位 → 皮试 → 开始输注 → 巡视 → 结束
+ * → 自动记静脉输液费 → 缴费。
+ *
+ * <p>处方由医生开、输液站接单执行：护士端不再手敲药名建单。{@code /medicaltech/infusionRoom/admit}
+ * 是「无处方的手工补录」通道，仿真不走它——它一不挂处方，二不校验缴费，跑出来的输液单在台账里没有来源。
  *
  * <p>和门诊全链路的区别：输液不是「一条请求」，是一次持续 1~3 小时的在院过程。
  * 所以这里的方法会真的等（等空座、等皮试观察窗、等输液到点），而不是点一下就走。
@@ -36,6 +42,9 @@ public final class InfusionRunner {
 
     /** 皮试观察窗（HIS 服务端卡 15 分钟，留 20 秒余量） */
     private static final long SKIN_TEST_OBSERVE_MS = 15 * 60_000L + 20_000L;
+
+    /** 需要皮试的抗菌药族：目录里挑到这类主药，处方明细带 is_skin_test=1 */
+    private static final String[] SKIN_TEST_KEYWORDS = {"头孢", "青霉素", "哌拉西林", "阿莫西林", "美洛西林", "氨苄西林"};
 
     private final BizSimProperties props;
     private final JsonHttp http;
@@ -77,25 +86,37 @@ public final class InfusionRunner {
     private record Seat(long id, String seatNo, String area) {
     }
 
+    /** 本次门诊就诊（挂号 + 队列 + 接诊医生） */
+    private record Visit(long registId, long deptId, String deptName, long doctorId, String doctorName, long queueId) {
+    }
+
+    /** 医生开出的静滴处方（一张处方 = 一组药 = 一瓶） */
+    private record IvRx(long prescriptionId, String prescriptionNo, String mainDrug, String drugSummary,
+                        boolean skinTest) {
+    }
+
     /**
      * 走完一位门诊输液患者。
      *
-     * @param forceSkinTest 强制做皮试（看板「跑一次」时演示皮试链路）
+     * @param forceSkinTest  强制做皮试（看板「跑一次」时演示皮试链路）：挑抗菌药族主药，处方明细带皮试标志
      * @param durationMinutes 本次输液时长（分钟，模拟时间；实际等待按倍速折算）
-     * @param withTreatment 是否连治疗申请/计费一起走
+     * @param withTreatment  兼容旧参数：输液费已由 HIS「结束输注」自动记账，不再单独开治疗单
      */
     public Run run(boolean forceSkinTest, int durationMinutes, boolean withTreatment) {
         List<Step> steps = new ArrayList<>();
         Map<String, Object> data = new LinkedHashMap<>();
-        long t0 = System.currentTimeMillis();
 
         RoleSession cashier = pool.one("cashier");
         RoleSession nurse = nurseSession();
+        RoleSession registrar = pool.registrar();
         if (cashier == null) {
             return fail("建档", "缺收费员账号（cashier）", data, steps);
         }
+        if (registrar == null) {
+            return fail("挂号", "缺挂号员账号（registrar）", data, steps);
+        }
         if (nurse == null) {
-            return fail("入座", "缺门诊输液护士账号（" + cfg.getNurseUsername() + "，需 medtech:infusion:edit）",
+            return fail("签到接单", "缺门诊输液护士账号（" + cfg.getNurseUsername() + "，需 medtech:infusion:edit）",
                     data, steps);
         }
 
@@ -130,64 +151,83 @@ public final class InfusionRunner {
         data.put("patientId", patientId);
         data.put("patientNo", patientNo);
 
-        // ② 挂号 + 治疗申请（输液费走「门诊治疗按次打卡」，所以要挂一次就诊）
-        long registId = 0;
-        long applyId = 0;
-        long execRecordId = 0;
-        boolean treatmentOk = false;
-        if (withTreatment && cfg.isWithTreatment()) {
-            Treatment tr = prepareTreatment(persona, patientId, cashier, steps);
-            registId = tr.registId;
-            applyId = tr.applyId;
-            execRecordId = tr.execRecordId;
-            treatmentOk = tr.ok;
-            data.put("registId", registId);
-            data.put("treatmentApplyId", applyId);
-            data.put("treatmentRecordId", execRecordId);
+        // ② 挂号 → 缴挂号费 → 签到分诊 → 医生接诊
+        Visit visit = prepareVisit(persona, patientId, registrar, cashier, steps);
+        if (visit == null) {
+            return fail("挂号接诊", "本次就诊没建立起来（详见步骤）", data, steps);
         }
-        data.put("treatmentOk", treatmentOk);
+        data.put("registId", visit.registId());
+        data.put("deptName", visit.deptName());
+        data.put("doctorName", visit.doctorName());
+        emit("接诊", "开处方", data, null);
 
-        // ③ 等空座 + 入座
-        Seat seat = waitSeat(nurse, age, steps);
-        if (seat == null) {
-            return fail("等空座", "输液室满座超过 " + cfg.getMaxSeatWaitMinutes() + " 分钟，本次放弃收治",
-                    data, steps);
+        // ③ 医生开静滴处方并结诊（处方是这个闭环唯一的来源单据）
+        IvRx rx = openIvPrescription(persona, patientNo, patientId, visit, allergy, forceSkinTest, steps);
+        if (rx == null) {
+            return fail("开处方", "医生没能开出静滴处方（详见步骤）", data, steps);
         }
-        BizSimProperties.Infusion.Drug drug = pickDrug(allergy);
-        boolean wantSkinTest = (forceSkinTest || (drug.isSkinTest() && rnd() < cfg.getSkinTestRatio()))
-                && (forceSkinTest || cfg.getTimeScale() <= 2.0);
-        String drugSummary = drug.getName() + "（" + drug.getVolume() + "ml，" + drug.getDripRate() + "滴/分）";
-        ObjectNode admit = http.mapper().createObjectNode();
-        admit.put("patientId", patientId);
-        if (execRecordId > 0) {
-            admit.put("treatmentRecordId", execRecordId);
+        data.put("prescriptionId", rx.prescriptionId());
+        data.put("prescriptionNo", rx.prescriptionNo());
+        data.put("drugSummary", rx.drugSummary());
+        data.put("needSkinTest", rx.skinTest());
+        emit("开处方", "缴费", data, null);
+
+        // ④ 缴药费：处方 payment_status 由收费回写，没缴费的单子不会进输液站队列
+        if (!payEncounter(visit.registId(), 0, "缴药费", cashier, steps)) {
+            return fail("缴药费", "药费没缴上，输液站队列不会出现这张处方", data, steps);
         }
-        admit.put("drugSummary", drugSummary);
-        admit.put("seatId", seat.id());
-        admit.put("needSkinTest", wantSkinTest ? 1 : 0);
-        admit.put("remark", "M10 门诊输液仿真");
-        CallResult admitted = call("入座", "/medicaltech/infusionRoom/admit", nurse, admit, steps);
-        if (!ok(admitted)) {
-            return fail("入座", admitted.message(), data, steps);
+        data.put("paid", true);
+        emit("缴费", "待接单", data, null);
+
+        // ⑤ 药师审方（可选）：审核不过只在演示上少一步，处方状态 2-待审方 同样在待接单口径内
+        auditPrescription(rx, visit, steps);
+
+        // ⑥ 输液站：待接单队列查到本单 → 签到接单
+        JsonNode bottle = waitPendingBottle(nurse, patientId, steps);
+        if (bottle == null) {
+            return fail("待接单", "输液站队列查不到该患者已缴费的静滴处方", data, steps);
         }
-        long infusionId = admitted.data().path("id").asLong();
-        String infusionNo = admitted.data().path("infusionNo").asText("");
+        boolean wantSkinTest = bottle.path("needSkinTest").asInt(0) == 1 || rx.skinTest();
+        ObjectNode si = http.mapper().createObjectNode();
+        si.put("prescriptionId", bottle.path("prescriptionId").asLong(rx.prescriptionId()));
+        si.put("comboGroup", bottle.path("comboGroup").asInt(0));
+        si.put("remark", "M10 门诊输液仿真");
+        CallResult signed = call("签到接单", "/medicaltech/infusionRoom/signIn", nurse, si, steps);
+        if (!ok(signed)) {
+            return fail("签到接单", signed.message(), data, steps);
+        }
+        long infusionId = signed.data().path("id").asLong();
+        String infusionNo = signed.data().path("infusionNo").asText("");
+        wantSkinTest = wantSkinTest || signed.data().path("status").asInt(0) == 1;
         data.put("infusionId", infusionId);
         data.put("infusionNo", infusionNo);
-        data.put("drugSummary", drugSummary);
-        data.put("seatNo", admitted.data().path("seatNo").asText(seat.seatNo()));
-        emit("入座", wantSkinTest ? "待皮试" : "待输注", data, null);
+        emit("签到接单", wantSkinTest ? "待皮试" : "待输注", data, null);
 
+        // ⑦ 分配座位：签到先落单（单子不占座），空座出来再挂座位——满座时患者就在候诊区等
+        Seat seat = waitSeat(nurse, age, steps);
+        if (seat == null) {
+            steps.add(new Step("分配座位", false, 0,
+                    "输液室满座超过 " + cfg.getMaxSeatWaitMinutes() + " 分钟，本次无座输注", 0));
+            data.put("seatNo", "");
+        } else {
+            ObjectNode as = http.mapper().createObjectNode();
+            as.put("infusionId", infusionId);
+            as.put("seatId", seat.id());
+            CallResult assigned = call("分配座位", "/medicaltech/infusionRoom/assignSeat", nurse, as, steps);
+            data.put("seatNo", ok(assigned) ? seat.seatNo() : "");
+        }
+
+        BizSimProperties.Infusion.Drug drip = dripProfile(rx.mainDrug());
         try {
-            // ④ 皮试：打皮试 → 等 15 分钟观察窗 → 判读
+            // ⑧ 皮试：打皮试 → 等 15 分钟观察窗 → 判读
             if (wantSkinTest) {
                 ObjectNode st = http.mapper().createObjectNode();
                 st.put("infusionId", infusionId);
-                st.put("drugName", skinTestDrug(drug.getName()));
+                st.put("drugName", rx.mainDrug());
                 st.put("remark", "输液前皮试");
                 CallResult skin = call("打皮试", "/medicaltech/infusionRoom/skinTest", nurse, st, steps);
                 if (!ok(skin)) {
-                    return cleanup(infusionId, applyId, "打皮试", skin.message(), data, steps);
+                    return cleanup(infusionId, "打皮试", skin.message(), data, steps);
                 }
                 long skinTestId = skin.data().path("skinTestId").asLong();
                 data.put("skinTestId", skinTestId);
@@ -199,39 +239,33 @@ public final class InfusionRunner {
                 sr.put("remark", positive ? "局部红晕、伪足，判为阳性" : "无红肿硬结，判为阴性");
                 CallResult sres = call("皮试判读", "/medicaltech/infusionRoom/skinTestResult", nurse, sr, steps);
                 if (!ok(sres)) {
-                    return cleanup(infusionId, applyId, "皮试判读", sres.message(), data, steps);
+                    return cleanup(infusionId, "皮试判读", sres.message(), data, steps);
                 }
                 data.put("skinTestResult", positive ? "阳性" : "阴性");
                 if (!positive) {
                     emit("皮试完成", "待输注", data, null);
                 }
                 if (positive) {
-                    // HIS 判阳性时已自动取消输液单并释放座位，未执行的治疗次数也要一起取消
-                    if (applyId > 0) {
-                        ObjectNode c = http.mapper().createObjectNode();
-                        c.put("applyId", applyId);
-                        c.put("reason", "皮试阳性，输液取消");
-                        call("取消治疗单", "/emr/treatment/cancelApply", nurse, c, steps);
-                    }
+                    // HIS 判阳性时已自动取消输液单并释放座位
                     data.put("status", "皮试阳性-已取消");
                     data.put("durationSec", 0);
-                    log.info("输液患者 {}：皮试阳性，已取消（座位 {} 释放）", infusionNo, seat.seatNo());
+                    log.info("输液患者 {}：皮试阳性，已取消（座位 {} 释放）", infusionNo, data.get("seatNo"));
                     return new Run(true, "皮试阳性取消", "", data, List.copyOf(steps));
                 }
             }
 
-            // ⑤ 开始输注
+            // ⑨ 开始输注
             ObjectNode start = http.mapper().createObjectNode();
             start.put("infusionId", infusionId);
-            start.put("dripRate", drug.getDripRate());
+            start.put("dripRate", drip.getDripRate());
             CallResult started = call("开始输注", "/medicaltech/infusionRoom/start", nurse, start, steps);
             if (!ok(started)) {
-                return cleanup(infusionId, applyId, "开始输注", started.message(), data, steps);
+                return cleanup(infusionId, "开始输注", started.message(), data, steps);
             }
             long infusionStartAt = System.currentTimeMillis();
             emit("输注中", "待巡视", data, null);
 
-            // ⑥ 巡视 + 等输液结束（这里是真等：按倍速折算）
+            // ⑩ 巡视 + 等输液结束（这里是真等：按倍速折算）
             double scale = Math.max(0.5, cfg.getTimeScale());
             long totalMs = Math.max(20_000L, (long) (durationMinutes * 60_000L / scale));
             int roundMs = (int) Math.max(8_000L,
@@ -243,15 +277,15 @@ public final class InfusionRunner {
             for (int i = 1; i <= rounds; i++) {
                 sleep(stepMs);
                 double leftRatio = 1.0 - (double) i / (rounds + 1);
-                int remain = Math.max(0, (int) Math.round(drug.getVolume() * leftRatio));
+                int remain = Math.max(0, (int) Math.round(drip.getVolume() * leftRatio));
                 ObjectNode rd = http.mapper().createObjectNode();
                 rd.put("infusionId", infusionId);
-                rd.put("dripRate", drug.getDripRate());
+                rd.put("dripRate", drip.getDripRate());
                 rd.put("remainingVolume", remain);
-                rd.put("remark", roundRemark(drug, remain, i == plannedCancelAt));
+                rd.put("remark", roundRemark(drip, remain, i == plannedCancelAt));
                 CallResult r = call("巡视" + i + "/" + rounds, "/medicaltech/infusionRoom/round", nurse, rd, steps);
                 if (!ok(r)) {
-                    return cleanup(infusionId, applyId, "巡视", r.message(), data, steps);
+                    return cleanup(infusionId, "巡视", r.message(), data, steps);
                 }
                 data.put("remainingMl", remain);
                 data.put("round", i);
@@ -271,23 +305,17 @@ public final class InfusionRunner {
                     c.put("infusionId", infusionId);
                     c.put("cancelReason", "输液中患者要求停止，转急诊留观");
                     CallResult cr = call("中途取消", "/medicaltech/infusionRoom/cancel", nurse, c, steps);
-                    if (ok(cr) && applyId > 0) {
-                        ObjectNode ca = http.mapper().createObjectNode();
-                        ca.put("applyId", applyId);
-                        ca.put("reason", "输液中途取消");
-                        call("取消治疗单", "/emr/treatment/cancelApply", nurse, ca, steps);
-                    }
                     data.put("status", "中途取消");
                     data.put("durationSec", (System.currentTimeMillis() - infusionStartAt) / 1000);
                     log.info("输液患者 {}：输液中取消（{}），座位 {} 释放", infusionNo, c.get("cancelReason").asText(),
-                            seat.seatNo());
+                            data.get("seatNo"));
                     return new Run(ok(cr), "中途取消", "", data, List.copyOf(steps));
                 }
             }
             sleep(Math.max(5_000L, stepMs));
             int roundsDone = rounds;
 
-            // ⑦ 结束输注：偶尔带一次不良反应
+            // ⑪ 结束输注：HIS 在这一步按处方记静脉输液费（幂等，失败留痕不拦流程）
             boolean adverse = rnd() < cfg.getAdverseRatio();
             ObjectNode fin = http.mapper().createObjectNode();
             fin.put("infusionId", infusionId);
@@ -297,62 +325,49 @@ public final class InfusionRunner {
             }
             CallResult finished = call("结束输注", "/medicaltech/infusionRoom/finish", nurse, fin, steps);
             if (!ok(finished)) {
-                return cleanup(infusionId, applyId, "结束输注", finished.message(), data, steps);
+                return cleanup(infusionId, "结束输注", finished.message(), data, steps);
             }
             data.put("status", "已完成");
             data.put("rounds", roundsDone);
-            emit("结束输注", "待缴费", data, null);
             data.put("adverse", adverse);
             data.put("durationSec", (System.currentTimeMillis() - infusionStartAt) / 1000);
 
-            // ⑧ 治疗打卡（按次计费）+ 缴治疗费
-            boolean chargeOk = false;
-            if (execRecordId > 0) {
-                ObjectNode exec = http.mapper().createObjectNode();
-                exec.put("recordId", execRecordId);
-                exec.put("recordStatus", 1);
-                exec.put("result", "静脉输液 " + roundsDone + " 次巡视，过程" + (adverse ? "出现轻度不良反应，已处理" : "顺利")
-                        + "，输液结束拔针");
-                exec.put("remark", "门诊输液室执行");
-                CallResult execRes = call("治疗打卡", "/emr/treatment/execExecute", nurse, exec, steps);
-                if (ok(execRes)) {
-                    chargeOk = true;
-                    data.put("treatmentCharge", execRes.data().path("chargeAmount").asText("")
-                            + (execRes.data().path("chargeNotice").asText("").isBlank()
-                            ? "" : "（" + execRes.data().path("chargeNotice").asText("") + "）"));
-                    // 治疗费是「打卡即记账」，出账后还要收费窗口收款
-                    payEncounter(registId, 0, "缴治疗费", cashier, steps);
-                }
+            int chargeStatus = finished.data().path("chargeStatus").asInt(0);
+            BigDecimal charged = new BigDecimal(finished.data().path("chargeAmount").asText("0"));
+            String failReason = finished.data().path("chargeFailReason").asText("");
+            boolean chargedOk = chargeStatus == 1;
+            data.put("treatmentCharged", chargedOk);
+            if (chargedOk) {
+                data.put("treatmentCharge", charged.toPlainString() + " 元（静脉输液）");
+            } else if (!failReason.isBlank()) {
+                data.put("treatmentCharge", "未记账：" + failReason);
             }
-            data.put("treatmentCharged", chargeOk);
+            emit("结束输注", chargedOk ? "待缴费" : "待补记费", data, null);
 
-            log.info("输液患者 {}（{}岁）座位 {} 完成：{}，巡视 {} 次，用时 {}s", infusionNo, age, seat.seatNo(),
-                    drug.getName(), roundsDone, data.get("durationSec"));
+            // ⑫ 缴输液费：记账行还是要收费窗口收一次款，未收到的钱在日结里是缺口
+            if (chargedOk) {
+                payEncounter(visit.registId(), 0, "缴输液费", cashier, steps);
+            }
+
+            log.info("输液患者 {}（{}岁）座位 {} 完成：{}，巡视 {} 次，用时 {}s", infusionNo, age, data.get("seatNo"),
+                    rx.drugSummary(), roundsDone, data.get("durationSec"));
             return new Run(true, "已完成", "", data, List.copyOf(steps));
         } catch (Exception e) {
             log.warn("输液会话异常：{}", e.getMessage());
-            return cleanup(infusionId, applyId, "异常", e.getClass().getSimpleName() + " " + e.getMessage(), data, steps);
+            return cleanup(infusionId, "异常", e.getClass().getSimpleName() + " " + e.getMessage(), data, steps);
         }
     }
 
-    // ── 治疗申请 ─────────────────────────────────────────────
-
-    private record Treatment(boolean ok, long registId, long applyId, long execRecordId) {
-    }
+    // ── 就诊：挂号 → 缴费 → 签到分诊 → 接诊 ──────────────────────
 
     /**
-     * 挂号 → 缴挂号费 → 开治疗单（静脉输液，1 次）。
+     * 挂号 → 缴挂号费 → 签到 → 分诊 → 医生叫号接诊。
      *
-     * <p>治疗站由护士开单、护士执行，权限只在 10014/10012；护士是本科室数据范围，
-     * 所以挂号必须落在护士所在科室（默认心血管内科），否则开单会被科室数据范围拒。
+     * <p>输液患者也是门诊患者，处方只能由接诊医生在本科室开：号必须落在输液室归口科室（默认心血管内科），
+     * 否则医生端数据范围看不到患者。
      */
-    private Treatment prepareTreatment(Persona persona, long patientId, RoleSession cashier, List<Step> steps) {
-        RoleSession nurse = nurseSession();
-        RoleSession registrar = pool.registrar();
-        if (nurse == null || registrar == null) {
-            steps.add(new Step("挂号", false, 0, "缺挂号或输液护士岗位", 0));
-            return new Treatment(false, 0, 0, 0);
-        }
+    private Visit prepareVisit(Persona persona, long patientId, RoleSession registrar, RoleSession cashier,
+                               List<Step> steps) {
         SlotInfo slot = master.nextSlotForDept(cfg.getNurseDeptId());
         if (slot == null) {
             // 号源被打光：按科室补号后再取（和门诊链路同一套补能）
@@ -366,7 +381,7 @@ public final class InfusionRunner {
         }
         if (slot == null) {
             steps.add(new Step("挂号", false, 0, "科室 " + cfg.getNurseDeptId() + " 当天没有可用号源（补号后仍为空）", 0));
-            return new Treatment(false, 0, 0, 0);
+            return null;
         }
         ObjectNode a = http.mapper().createObjectNode();
         a.put("patientId", patientId);
@@ -381,37 +396,336 @@ public final class InfusionRunner {
         a.put("registSource", 1);
         CallResult reg = call("挂号", "/appoint/appointUpsert", registrar, a, steps);
         if (!ok(reg)) {
-            return new Treatment(false, 0, 0, 0);
+            return null;
         }
         long registId = reg.data().path("id").asLong();
         long billId = reg.data().path("billId").asLong(0);
-        // 挂号费先收掉：HIS 里欠费单会挂账，后面日结说不清
-        payEncounter(registId, billId, "缴挂号费", cashier, steps);
+        // 挂号费先收掉：欠费单会挂账，后面日结说不清
+        if (!payEncounter(registId, billId, "缴挂号费", cashier, steps)) {
+            return null;
+        }
 
-        long itemId = resolveTreatmentItem(nurse, steps);
-        if (itemId <= 0) {
-            return new Treatment(false, registId, 0, 0);
+        RoleSession triage = pool.triageFor(slot.deptId());
+        RoleSession doctor = pool.doctorNamed(slot.deptId(), slot.doctorName());
+        if (triage == null || doctor == null) {
+            steps.add(new Step("分诊", false, 0,
+                    "本科室缺分诊护士或医生账号（" + slot.deptName() + "）", 0));
+            return null;
         }
-        ObjectNode ap = http.mapper().createObjectNode();
-        ap.put("registId", registId);
-        ap.put("treatmentItemId", itemId);
-        ap.put("totalTimes", 1);
-        ap.put("intervalDays", 1);
-        ap.put("startDate", LocalDate.now().toString());
-        ap.put("remark", "门诊输液治疗（仿真）");
-        CallResult apply = call("开治疗单", "/emr/treatment/applyUpsert", nurse, ap, steps);
-        if (!ok(apply)) {
-            return new Treatment(false, registId, 0, 0);
+        ObjectNode c = http.mapper().createObjectNode();
+        c.put("registId", registId);
+        CallResult checkIn = call("签到", "/queue/checkInByRegist", triage, c, steps);
+        if (!ok(checkIn)) {
+            return null;
         }
-        long applyId = apply.data().path("apply").path("applyId").asLong();
-        JsonNode execs = apply.data().path("execList");
-        long recordId = execs.isArray() && execs.size() > 0 ? execs.get(0).path("recordId").asLong() : 0;
-        if (recordId <= 0) {
-            steps.add(new Step("开治疗单", false, 0, "治疗单已开但没有排期流水", 0));
-            return new Treatment(false, registId, applyId, 0);
+        long queueId = resolveQueueId(triage, registId, slot.deptId(), slot.doctorId());
+        if (queueId <= 0) {
+            steps.add(new Step("分诊", false, 0, "签到后查不到排队号", 0));
+            return null;
         }
-        return new Treatment(true, registId, applyId, recordId);
+        ObjectNode t = http.mapper().createObjectNode();
+        t.put("queueId", queueId);
+        t.put("temperature", 36.5);
+        t.put("pulse", 78);
+        t.put("respiration", 18);
+        t.put("systolicBp", 126);
+        t.put("diastolicBp", 80);
+        t.put("spo2", 97);
+        t.put("height", 168);
+        t.put("weight", 65);
+        t.put("painScore", 0);
+        t.put("chiefComplaint", "间断胸闷 3 天");
+        CallResult tri = call("分诊", "/queue/triage/save", triage, t, steps);
+        if (!ok(tri)) {
+            return null;
+        }
+        ObjectNode callBody = http.mapper().createObjectNode();
+        callBody.put("queueId", queueId);
+        CallResult called = call("接诊", "/queue/callNext", doctor, callBody, steps);
+        if (!ok(called)) {
+            return null;
+        }
+        return new Visit(registId, slot.deptId(), slot.deptName(), slot.doctorId(), slot.doctorName(), queueId);
     }
+
+    /**
+     * 签到接口只返回 void，排队号要自己查回来：分诊台当天队列按科室捞，用就诊号对上。
+     */
+    private long resolveQueueId(RoleSession triage, long registId, long deptId, long doctorId) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            for (int page = 1; page <= 5; page++) {
+                String path = "/queue/listPage?deptId=" + deptId + "&visitDate=" + LocalDate.now()
+                        + "&pageNum=" + page + "&pageSize=200&registTypes=1,2,3,4&doctorId=" + doctorId;
+                CallResult r = http.get(path, triage.token());
+                if (!ok(r)) {
+                    log.warn("查排队号失败：{}", r.message());
+                    return 0;
+                }
+                JsonNode records = r.data().path("records");
+                if (records.isEmpty()) {
+                    break;
+                }
+                for (JsonNode n : records) {
+                    if (n.path("registId").asLong() == registId) {
+                        return n.path("id").asLong();
+                    }
+                }
+            }
+            sleep(800L);
+        }
+        return 0;
+    }
+
+    // ── 医生开静滴处方 ───────────────────────────────────────
+
+    /**
+     * 医生接诊 → 结诊（病历 + 一张静滴处方）。
+     *
+     * <p>处方药从 HIS 的西药目录里挑（目录里没有的药 id 开不出来）：一条溶媒 + 一条主药，
+     * 两条明细同属一个输液组（comboGroup=1），到输液站就是「一瓶」。
+     */
+    private IvRx openIvPrescription(Persona persona, String patientNo, long patientId, Visit visit,
+                                    AllergyFactory.Profile allergy, boolean forceSkinTest, List<Step> steps) {
+        RoleSession doctor = pool.doctorNamed(visit.deptId(), visit.doctorName());
+        if (doctor == null) {
+            steps.add(new Step("结诊开方", false, 0, "缺医生账号（" + visit.doctorName() + "）", 0));
+            return null;
+        }
+        List<MasterDataService.Drug> catalog = master.westernCatalog(pool.one("admin"));
+        MasterDataService.Drug main = pickIvMain(catalog, allergy, forceSkinTest);
+        if (main == null) {
+            steps.add(new Step("结诊开方", false, 0, "西药目录里没有可开的注射液（drugType=1）", 0));
+            return null;
+        }
+        MasterDataService.Drug solvent = pickSolvent(catalog);
+        boolean wantSkinTest = forceSkinTest || (needsSkinTest(main.name()) && rnd() < cfg.getSkinTestRatio());
+
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("patientId", patientId);
+        b.put("patientNo", patientNo);
+        b.put("patientName", persona.name());
+        b.put("registId", visit.registId());
+        b.put("queueId", visit.queueId());
+        b.put("deptId", visit.deptId());
+        b.put("deptName", visit.deptName());
+        b.put("doctorId", visit.doctorId());
+        b.put("doctorName", visit.doctorName());
+        // 结诊九项硬性必填：主诉/现病史/过敏史/既往史/个人史/家族史/体温/收缩压/诊断
+        b.put("chiefComplaint", "间断胸闷 3 天");
+        b.put("presentIllness", "3 天前无明显诱因出现胸闷，活动后明显，休息后可缓解，无胸痛及放射痛，"
+                + "无发热、咳嗽、咯血，无夜间阵发性呼吸困难。门诊查体后拟予静脉治疗改善循环。");
+        b.put("allergyHistory", allergy == null || !allergy.hasAllergy() ? "否认药物及食物过敏史" : allergy.text());
+        b.put("pastHistory", "否认高血压、糖尿病病史，否认肝炎、结核等传染病史");
+        b.put("personalHistory", "生于原籍，久居本地，否认吸烟饮酒嗜好");
+        b.put("familyHistory", "否认家族遗传病史");
+        b.put("marriageHistory", "已婚，配偶及子女体健");
+        b.put("temperature", "36.5");
+        b.put("pulse", "78");
+        b.put("respiration", "18");
+        b.put("systolicPressure", "126");
+        b.put("diastolicPressure", "80");
+        b.put("generalCondition", "神志清，精神可，查体合作");
+        b.put("skinMucosa", "未见黄染及出血点，穿刺部位皮肤完整");
+        b.put("headNeck", "双瞳等大等圆，对光反射灵敏，颈静脉无怒张");
+        b.put("chestLung", "双肺呼吸音清，未闻及干湿啰音");
+        b.put("heart", "心率 78 次/分，律齐，各瓣膜听诊区未闻及病理性杂音");
+        b.put("abdomen", "腹平软，无压痛及反跳痛");
+        b.put("spineLimbs", "脊柱四肢无畸形，双下肢无水肿");
+        b.put("diagnosis", "不稳定型心绞痛");
+        b.put("diagnosisCode", "I20.001");
+        b.put("diagnosisName", "不稳定型心绞痛");
+        b.put("treatmentPlan", "完善心电图、心肌酶，予改善循环、活血化瘀静脉治疗，观察胸闷缓解情况。");
+        b.put("operationType", 2);
+        b.put("pin", props.getJourney().getSignPin());
+
+        ArrayNode rxs = b.putArray("prescriptions");
+        ObjectNode rx = rxs.addObject();
+        rx.put("prescriptionType", 1);
+        ArrayNode details = rx.putArray("details");
+        // 一个输液组：溶媒 + 主药同组（comboGroup=1），输液站按组聚合成一瓶；
+        // 组号不一致会被拆成「一瓶生理盐水 + 一瓶药」两张输液单
+        if (solvent != null) {
+            addDetail(details, solvent, "250ml", 1, "瓶", 1);
+        }
+        addDetail(details, main, "1支", 1, main.dispenseUnit() == null || main.dispenseUnit().isBlank()
+                ? "支" : main.dispenseUnit(), 1);
+
+        CallResult submitted = call("结诊开方", "/medicalRecord/recordSubmitDirect", doctor, b, steps);
+        if (!ok(submitted)) {
+            return null;
+        }
+        long prescriptionId = findPrescriptionId(doctor, patientId, visit.registId());
+        if (prescriptionId <= 0) {
+            steps.add(new Step("查处方", false, 0, "结诊成功但查不到本次处方", 0));
+            return null;
+        }
+        String prescriptionNo = "";
+        CallResult rxList = http.get("/prescription/getByPatientId?patientId=" + patientId
+                + "&registId=" + visit.registId(), doctor.token());
+        if (ok(rxList) && rxList.data().isArray()) {
+            for (JsonNode n : rxList.data()) {
+                if (n.path("id").asLong() == prescriptionId) {
+                    prescriptionNo = n.path("prescriptionNo").asText("");
+                    break;
+                }
+            }
+        }
+        String summary = solvent == null ? main.name() : solvent.name() + " + " + main.name();
+        return new IvRx(prescriptionId, prescriptionNo, stripDose(main.name()), summary, wantSkinTest);
+    }
+
+    private void addDetail(ArrayNode details, MasterDataService.Drug drug, String singleDosage, int quantity,
+                           String unit, int comboGroup) {
+        ObjectNode dt = details.addObject();
+        dt.put("drugId", drug.id());
+        dt.put("drugName", drug.name());
+        dt.put("specification", drug.specification());
+        dt.put("unit", unit);
+        dt.put("singleDosage", singleDosage);
+        dt.put("frequency", "一日一次");
+        dt.put("route", "静脉滴注");
+        dt.put("quantity", new BigDecimal(quantity));
+        dt.put("duration", 1);
+        dt.put("remark", "静脉滴注，现配现用");
+        dt.put("comboGroup", comboGroup);
+        dt.put("isSkinTest", needsSkinTest(drug.name()) ? 1 : 0);
+    }
+
+    private long findPrescriptionId(RoleSession reader, long patientId, long registId) {
+        CallResult r = http.get("/prescription/getByPatientId?patientId=" + patientId + "&registId=" + registId,
+                reader.token());
+        if (!ok(r)) {
+            log.warn("查处方失败：{}", r.message());
+            return 0;
+        }
+        for (JsonNode n : r.data()) {
+            long id = n.path("id").asLong();
+            if (id > 0) {
+                return id;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * 药师审方：处方要签过字才审得动，证书没签发时这一步必然失败。
+     * 输液站队列的口径是 2-已提交待审方 / 3-已审方 / 4-已发药，所以审不过不判死。
+     */
+    private void auditPrescription(IvRx rx, Visit visit, List<Step> steps) {
+        RoleSession doctor = pool.doctorNamed(visit.deptId(), visit.doctorName());
+        if (doctor == null) {
+            return;
+        }
+        ObjectNode audit = http.mapper().createObjectNode();
+        audit.put("prescriptionId", rx.prescriptionId());
+        audit.put("auditResult", 1);
+        audit.put("auditOpinion", "用法用量适宜");
+        audit.put("pin", props.getJourney().getSignPin());
+        CallResult audited = call("审方", "/prescription/audit", doctor, audit, steps);
+        if (!ok(audited)) {
+            log.warn("审方未通过（签名证书可能未签发）：{}", audited.message());
+        }
+    }
+
+    // ── 待接单队列 ───────────────────────────────────────────
+
+    /**
+     * 输液站待接单队列按患者筛出本单：缴费回写处方 payment_status 有百毫秒级延迟，空列表重查几次。
+     */
+    private JsonNode waitPendingBottle(RoleSession nurse, long patientId, List<Step> steps) {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            CallResult r = http.get("/medicaltech/infusionRoom/pendingList?keyword=", nurse.token());
+            if (!ok(r)) {
+                steps.add(new Step("待接单", false, r.bizCode(), "取待接单队列失败：" + r.message(), r.elapsedMs()));
+                return null;
+            }
+            if (r.data().isArray()) {
+                for (JsonNode n : r.data()) {
+                    if (n.path("patientId").asLong() == patientId) {
+                        return n;
+                    }
+                }
+            }
+            sleep(1_000L);
+        }
+        return null;
+    }
+
+    // ── 处方药挑选 ───────────────────────────────────────────
+
+    /** 主药：注射液里排除溶媒；已知过敏的药直接避让（给青霉素过敏的人挂头孢是事故） */
+    private MasterDataService.Drug pickIvMain(List<MasterDataService.Drug> catalog,
+                                              AllergyFactory.Profile allergy, boolean forceSkinTest) {
+        List<MasterDataService.Drug> usable = new ArrayList<>();
+        for (MasterDataService.Drug d : catalog) {
+            if (!isInjection(d.name()) || isSolvent(d.name())) {
+                continue;
+            }
+            if (allergy != null && allergy.conflictsWith(d.name())) {
+                continue;
+            }
+            usable.add(d);
+        }
+        if (usable.isEmpty()) {
+            return null;
+        }
+        if (forceSkinTest) {
+            for (MasterDataService.Drug d : usable) {
+                if (needsSkinTest(d.name())) {
+                    return d;
+                }
+            }
+            // 目录里没有抗菌药族：仍按普通注射液跑一遍皮试链路（皮试药名取主药名，HIS 只做展示）
+        }
+        return usable.get(ThreadLocalRandom.current().nextInt(usable.size()));
+    }
+
+    private MasterDataService.Drug pickSolvent(List<MasterDataService.Drug> catalog) {
+        for (MasterDataService.Drug d : catalog) {
+            if (d.name().contains("氯化钠注射液") || d.name().contains("葡萄糖注射液")) {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    /** 滴速/体积参数只用于巡视余量计算：优先取配置里同名药的参数，取不到按 250ml/60 滴 */
+    private BizSimProperties.Infusion.Drug dripProfile(String mainDrug) {
+        List<BizSimProperties.Infusion.Drug> list = cfg.getDrugs();
+        if (list != null) {
+            for (BizSimProperties.Infusion.Drug d : list) {
+                if (d.getName().contains(mainDrug) || mainDrug.contains(stripDose(d.getName()))) {
+                    return d;
+                }
+            }
+        }
+        return new BizSimProperties.Infusion.Drug("0.9%氯化钠注射液 250ml", false, 250, 60);
+    }
+
+    private boolean isInjection(String name) {
+        return name.contains("注射液") || name.contains("注射用") || name.contains("粉针");
+    }
+
+    private boolean isSolvent(String name) {
+        return name.contains("氯化钠注射液") || name.contains("葡萄糖注射液") || name.contains("溶媒");
+    }
+
+    private boolean needsSkinTest(String name) {
+        for (String kw : SKIN_TEST_KEYWORDS) {
+            if (name.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 药名去掉剂量后缀（"头孢曲松钠 1.0g" → "头孢曲松钠"） */
+    private String stripDose(String name) {
+        int idx = name.indexOf(' ');
+        return idx > 0 ? name.substring(0, idx).trim() : name;
+    }
+
+    // ── 排班号源 ─────────────────────────────────────────────
 
     /**
      * 直接查本科室排班主表并加号取段。
@@ -456,7 +770,7 @@ public final class InfusionRunner {
             ObjectNode add = http.mapper().createObjectNode();
             add.put("scheduleId", scheduleId);
             add.put("addNum", 50);
-            add.put("reason", "门诊输液治疗号源补充");
+            add.put("reason", "门诊输液患者号源补充");
             CallResult added = call("补号源", "/schedule/addSource", scheduler == null ? registrar : scheduler, add, steps);
             if (!ok(added)) {
                 return null;
@@ -484,26 +798,13 @@ public final class InfusionRunner {
         return new SlotInfo(scheduleId, 0, "", deptId, deptName, doctorId, doctorName);
     }
 
-    /** 按关键字解析「静脉输液(每组)」项目，不写死价表主键；解析不到才退回配置 ID。 */
-    private long resolveTreatmentItem(RoleSession nurse, List<Step> steps) {        String kw = URLEncoder.encode(cfg.getTreatmentItemKeyword() == null ? "静脉输液" : cfg.getTreatmentItemKeyword(),
-                StandardCharsets.UTF_8);
-        CallResult r = call("治疗项目", "/emr/treatment/item/selectList?keyword=" + kw + "&limit=30", nurse, null, steps);
-        if (ok(r) && r.data().isArray()) {
-            for (JsonNode n : r.data()) {
-                String name = n.path("itemName").asText("");
-                BigDecimal price = new BigDecimal(n.path("price").asText("0"));
-                if (name.contains("静脉输液") && !name.contains("留置") && price.signum() > 0) {
-                    return n.path("itemId").asLong(0);
-                }
-            }
-        }
-        return cfg.getTreatmentItemId() == null ? 0 : cfg.getTreatmentItemId();
-    }
-
     // ── 座位 ─────────────────────────────────────────────────
 
     private Seat waitSeat(RoleSession nurse, int age, List<Step> steps) {
-        long deadline = System.currentTimeMillis() + Math.max(1, cfg.getMaxSeatWaitMinutes()) * 60_000L;
+        // 等座上限压到 2 分钟：满座时患者就在候诊区等，仿真不能为一张椅子占住整条会话；
+        // 超时按「无座输注」继续，座位留给下一轮
+        long deadline = System.currentTimeMillis()
+                + Math.min(2, Math.max(1, cfg.getMaxSeatWaitMinutes())) * 60_000L;
         boolean waited = false;
         while (System.currentTimeMillis() < deadline) {
             CallResult board = http.get("/medicaltech/infusionRoom/board", nurse.token());
@@ -517,7 +818,7 @@ public final class InfusionRunner {
                 }
             }
             waited = true;
-            sleep(20_000L);
+            sleep(5_000L);
         }
         return null;
     }
@@ -643,36 +944,6 @@ public final class InfusionRunner {
         return pool.one("nurse");
     }
 
-    private BizSimProperties.Infusion.Drug pickDrug(AllergyFactory.Profile allergy) {
-        List<BizSimProperties.Infusion.Drug> list = cfg.getDrugs();
-        if (list == null || list.isEmpty()) {
-            return new BizSimProperties.Infusion.Drug("0.9%氯化钠注射液 250ml", false, 250, 60);
-        }
-        // 已知过敏的药直接避让：给青霉素过敏的人挂一瓶头孢曲松，皮试还没做就已经是事故了
-        List<BizSimProperties.Infusion.Drug> usable = new ArrayList<>();
-        for (BizSimProperties.Infusion.Drug d : list) {
-            if (allergy == null || !allergy.conflictsWith(d.getName())) {
-                usable.add(d);
-            }
-        }
-        if (usable.isEmpty()) {
-            usable = list;
-        }
-        return usable.get(ThreadLocalRandom.current().nextInt(usable.size()));
-    }
-
-    private String skinTestDrug(String drugSummary) {
-        // 皮试药物名取主药名（去掉溶媒与剂量），HIS 只做展示
-        String s = drugSummary;
-        if (s.contains("+")) {
-            s = s.substring(s.indexOf('+') + 1).trim();
-        }
-        if (s.contains("（")) {
-            s = s.substring(0, s.indexOf('（'));
-        }
-        return s.isBlank() ? "青霉素" : s;
-    }
-
     private String roundRemark(BizSimProperties.Infusion.Drug drug, int remain, boolean beforeCancel) {
         if (beforeCancel) {
             return "患者诉心慌，测心率 96 次/分，准备停止输液";
@@ -698,8 +969,8 @@ public final class InfusionRunner {
         return r;
     }
 
-    /** 会话中断清理：取消未完成的输液单、取消未执行的治疗次数——座位必须释放，不能把库留给下一个人。 */
-    private Run cleanup(long infusionId, long applyId, String stage, String reason, Map<String, Object> data,
+    /** 会话中断清理：取消未完成的输液单——座位必须释放，不能把库留给下一个人。 */
+    private Run cleanup(long infusionId, String stage, String reason, Map<String, Object> data,
                         List<Step> steps) {
         RoleSession nurse = nurseSession();
         if (infusionId > 0 && nurse != null) {
@@ -708,13 +979,6 @@ public final class InfusionRunner {
             c.put("cancelReason", "仿真会话中断清理（断点：" + stage + "）");
             CallResult r = http.post("/medicaltech/infusionRoom/cancel", nurse.token(), c.toString());
             steps.add(new Step("中断清理-取消输液单", ok(r), r.bizCode(), ok(r) ? "" : r.message(), r.elapsedMs()));
-        }
-        if (applyId > 0 && nurse != null) {
-            ObjectNode c = http.mapper().createObjectNode();
-            c.put("applyId", applyId);
-            c.put("reason", "输液会话中断：" + stage);
-            CallResult r = http.post("/emr/treatment/cancelApply", nurse.token(), c.toString());
-            steps.add(new Step("中断清理-取消治疗单", ok(r), r.bizCode(), ok(r) ? "" : r.message(), r.elapsedMs()));
         }
         data.put("status", "中断@" + stage);
         return new Run(false, stage, reason, data, List.copyOf(steps));

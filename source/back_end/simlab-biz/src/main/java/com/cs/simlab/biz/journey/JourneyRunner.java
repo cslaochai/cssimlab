@@ -21,6 +21,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -369,7 +370,8 @@ public final class JourneyRunner {
 
         // ⑩ 检验出报告
         if (withLab && lab != null) {
-            String labErr = signed ? runLaboratory(lab, s)
+            // 报告医师与审核医师必须是两个人（HIS 硬校验），审核人从同岗位另取一位
+            String labErr = signed ? runLaboratory(lab, pickLabAuditor(lab), s)
                     : skipStep(s, "检验", "跳过：无签结诊不记检验费，申请单不会转检验记录");
             if (labErr != null) {
                 return fail(s, "检验", labErr);
@@ -1020,7 +1022,26 @@ public final class JourneyRunner {
 
     // ── 医技 ───────────────────────────────────────────────
 
-    private String runLaboratory(RoleSession lab, VisitSession s) {
+    /**
+     * 检验审核人：HIS 不允许「自己写的报告自己审」，报告医师与审核医师必须是两名员工。
+     * 同岗位先找第二个人，没有就从医技岗借一位；都找不到就返回 null，由调用方跳过审核段。
+     */
+    private RoleSession pickLabAuditor(RoleSession reportedBy) {
+        for (String role : List.of("lab", "bloodbank", "medtech")) {
+            for (RoleSession candidate : pool.all(role)) {
+                if (candidate == null) {
+                    continue;
+                }
+                if (reportedBy != null && Objects.equals(candidate.realName(), reportedBy.realName())) {
+                    continue;
+                }
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private String runLaboratory(RoleSession lab, RoleSession labAudit, VisitSession s) {
         // 缴费推进生成检验记录与缴费同一请求内完成，但落库可见有百毫秒级延迟，空列表重查几次
         CallResult list = null;
         for (int attempt = 0; attempt < 5; attempt++) {
@@ -1098,11 +1119,16 @@ public final class JourneyRunner {
             return "录结果：" + input.message();
         }
 
+        if (labAudit == null || Objects.equals(labAudit.realName(), lab.realName())) {
+            // 全院只有一个人在检验岗时审不了自己的报告：报告留着待审核，别把整条动线判死
+            steps.add(new StepTrace("审核报告", false, 0, "跳过：没有第二位检验医师可审核", 0));
+            return null;
+        }
         ObjectNode audit = http.mapper().createObjectNode();
         audit.put("recordId", recordId);
-        audit.put("auditBy", lab.realName());
+        audit.put("auditBy", labAudit.realName());
         audit.put("pin", props.getJourney().getSignPin());
-        CallResult audited = call("审核报告", "/medicaltech/laboratory/audit", lab, audit);
+        CallResult audited = call("审核报告", "/medicaltech/laboratory/audit", labAudit, audit);
         if (!ok(audited)) {
             return "审核：" + audited.message();
         }

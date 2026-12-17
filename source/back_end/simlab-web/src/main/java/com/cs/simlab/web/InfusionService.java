@@ -21,7 +21,6 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -41,10 +40,12 @@ public class InfusionService {
     private final JourneyService journey;
     private final JsonHttp http;
     private final SimPersistService persist;
+    private final SimTickScheduler ticker;
+    /** 固定种子：到院间隔与输注时长的抖动可复现。 */
+    private final java.util.Random random;
 
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private volatile boolean running;
-    private volatile Thread scheduler;
     private volatile Instant startedAt;
     private volatile Instant stopSchedulingAt;
     /** 最近一次看板里的座位总数（判断「满座不再收人」） */
@@ -67,11 +68,14 @@ public class InfusionService {
     private final List<Map<String, Object>> failures = new CopyOnWriteArrayList<>();
     private volatile String boardError = "";
 
-    public InfusionService(BizSimProperties props, JourneyService journey, SimPersistService persist) {
+    public InfusionService(BizSimProperties props, JourneyService journey, SimPersistService persist,
+                           SimTickScheduler ticker) {
         this.props = props;
         this.journey = journey;
         this.http = new JsonHttp(props.getBaseUrl());
         this.persist = persist;
+        this.ticker = ticker;
+        this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x1F3D5B79L);
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -113,7 +117,8 @@ public class InfusionService {
         running = true;
         startedAt = Instant.now();
         stopSchedulingAt = minutes > 0 ? Instant.now().plus(Duration.ofMinutes(minutes)) : null;
-        scheduler = Thread.ofPlatform().name("infusion-scheduler").daemon(true).start(this::loop);
+        // 到院节拍登记到统一节拍器，不再单独起一条常驻线程；下一轮到院时间由本轮返回值决定
+        ticker.registerAdaptive("infusion-arrival", 0, 30, this::arrivalTick);
         log.info("门诊输液仿真启动：到院 {}-{}s、输液 {}-{}min、倍速 {}、座位 {}（空 {}）",
                 cfg.getArrivalMinSeconds(), cfg.getArrivalMaxSeconds(),
                 cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes(), cfg.getTimeScale(),
@@ -123,10 +128,7 @@ public class InfusionService {
 
     public synchronized Map<String, Object> stop() {
         running = false;
-        Thread s = scheduler;
-        if (s != null) {
-            s.interrupt();
-        }
+        ticker.cancel("infusion-arrival");
         log.info("门诊输液仿真停止收人（已在输液的患者继续走完，不打断在院过程）");
         return status();
     }
@@ -142,43 +144,41 @@ public class InfusionService {
         }
     }
 
-    private void loop() {
+    /**
+     * 到院节拍：每一轮最多收一位患者，返回距下一轮到院的秒数（&lt;=0 表示收口）。
+     * 营业时间外 60 秒后重看、满座 30 秒后重看、正常情况回到院间隔。
+     */
+    private long arrivalTick() {
         BizSimProperties.Infusion cfg = props.getInfusion();
-        try {
-            while (running) {
-                if (stopSchedulingAt != null && Instant.now().isAfter(stopSchedulingAt)) {
-                    log.info("门诊输液仿真到达设定时长，停止收人");
-                    running = false;
-                    break;
-                }
-                if (!inBusinessHours(cfg)) {
-                    sleepSeconds(60);
-                    continue;
-                }
-                // 满座就不收：真实输液室没座时患者在走廊等，这里不造「永远坐不下」的患者
-                refreshSeatSnapshot();
-                if (seatTotal > 0 && seatFree <= 0) {
-                    skippedFull.increment();
-                    sleepSeconds(30);
-                    continue;
-                }
-                arrivals.increment();
-                workers.submit(this::runOne);
-                double scale = Math.max(0.5, cfg.getTimeScale());
-                int min = Math.max(10, (int) (cfg.getArrivalMinSeconds() / scale));
-                int max = Math.max(min, (int) (cfg.getArrivalMaxSeconds() / scale));
-                sleepSeconds(ThreadLocalRandom.current().nextInt(min, max + 1));
-            }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+        if (!running) {
+            return -1;
         }
-        log.info("门诊输液调度器退出");
+        if (stopSchedulingAt != null && Instant.now().isAfter(stopSchedulingAt)) {
+            log.info("门诊输液仿真到达设定时长，停止收人");
+            running = false;
+            return -1;
+        }
+        if (!inBusinessHours(cfg)) {
+            return 60;
+        }
+        // 满座就不收：真实输液室没座时患者在走廊等，这里不造「永远坐不下」的患者
+        refreshSeatSnapshot();
+        if (seatTotal > 0 && seatFree <= 0) {
+            skippedFull.increment();
+            return 30;
+        }
+        arrivals.increment();
+        workers.submit(this::runOne);
+        double scale = Math.max(0.5, cfg.getTimeScale());
+        int min = Math.max(10, (int) (cfg.getArrivalMinSeconds() / scale));
+        int max = Math.max(min, (int) (cfg.getArrivalMaxSeconds() / scale));
+        return random.nextInt(min, max + 1);
     }
 
     private void runOne() {
         active.increment();
         BizSimProperties.Infusion cfg = props.getInfusion();
-        int duration = ThreadLocalRandom.current().nextInt(
+        int duration = random.nextInt(
                 Math.min(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()),
                 Math.max(cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes()) + 1);
         try {
@@ -461,9 +461,5 @@ public class InfusionService {
         LocalTime from = LocalTime.parse(cfg.getBusinessStart());
         LocalTime to = LocalTime.parse(cfg.getBusinessEnd());
         return !now.isBefore(from) && !now.isAfter(to);
-    }
-
-    private void sleepSeconds(int sec) throws InterruptedException {
-        Thread.sleep(Math.max(1, sec) * 1000L);
     }
 }

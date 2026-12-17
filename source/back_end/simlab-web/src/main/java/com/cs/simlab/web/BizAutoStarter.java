@@ -3,7 +3,6 @@ package com.cs.simlab.web;
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.engine.BizSimulationEngine;
 import com.cs.simlab.common.profile.SimProfile;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
@@ -11,9 +10,6 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 开机自动起业务流量。
@@ -22,7 +18,8 @@ import java.util.concurrent.TimeUnit;
  * HIS 没起来、账号口令没配时启动会失败，这里每 60 秒重试一次，直到成功为止；
  * 成功后停掉重试。手动在看板上“停止”之后不会被重新拉起。
  *
- * <p>关掉自动档：{@code cs-sim.auto-start=false}，退回到手动点启动。
+ * <p>所有节拍都登记在 {@link SimTickScheduler} 上，不再各自 new 线程。
+ * 关掉自动档：{@code cs-sim.auto-start=false}，退回到手动点启动。
  */
 @Component
 public class BizAutoStarter implements ApplicationRunner {
@@ -37,26 +34,12 @@ public class BizAutoStarter implements ApplicationRunner {
     private final OperationTheatreService operationTheatre;
     private final PayFlowTrafficService payFlow;
     private final MerchantOnboardService merchantOnboard;
-    private ScheduledExecutorService retry;
-    /** 护理排班补铺：独立节拍，不受门诊链路「启动成功就停重试」影响。 */
-    private ScheduledExecutorService rosterTick;
-    /** 总值班补铺：医疗/护理/行政/院领导带班四条线，按天往前滚。 */
-    private ScheduledExecutorService dutyTick;
-    /** 科室医生值班在岗补铺：急诊/住院科室按定额补医生在岗班，独立节拍。 */
-    private ScheduledExecutorService dutyDoctorTick;
-    /** 手术室巡检：铺台/开台/收台，同样独立于门诊链路。 */
-    private ScheduledExecutorService operationTick;
-    /** 收单流量：直接调 chaipay 下单，跨境这部分 HIS 造不出来。 */
-    private ScheduledExecutorService payFlowTick;
-    /** 结算跑批：把这段时间新收的钱滚进当天清算批，出款和账单页才有数据。 */
-    private ScheduledExecutorService settleTick;
-    /** 商户准入：按小时往 chaipay 进件，商户管理里持续有新商户。 */
-    private ScheduledExecutorService merchantTick;
+    private final SimTickScheduler ticker;
 
     public BizAutoStarter(BizSimulationEngine engine, BizSimProperties props, JourneyService journey,
                           InfusionService infusion, RobotDispatchDemandService robotDispatch,
                           OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
-                          MerchantOnboardService merchantOnboard) {
+                          MerchantOnboardService merchantOnboard, SimTickScheduler ticker) {
         this.engine = engine;
         this.props = props;
         this.journey = journey;
@@ -65,6 +48,7 @@ public class BizAutoStarter implements ApplicationRunner {
         this.operationTheatre = operationTheatre;
         this.payFlow = payFlow;
         this.merchantOnboard = merchantOnboard;
+        this.ticker = ticker;
     }
 
     @Override
@@ -94,8 +78,8 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         SimProfile profile = new SimProfile(props.getAutoMode(), props.getDefaultTps(),
                 props.getAutoConcurrency(), props.getAutoMinutes());
-        retry = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-autostart"));
-        retry.scheduleWithFixedDelay(() -> attempt(profile), 0, 60, TimeUnit.SECONDS);
+        // 谁没起来就 60 秒后重试；全部就绪返回 <=0 结束这个节拍
+        ticker.registerAdaptive("auto-start", 0, 60, () -> attempt(profile) ? -1 : 60);
     }
 
     /**
@@ -103,8 +87,10 @@ public class BizAutoStarter implements ApplicationRunner {
      *
      * <p>门诊链路以前不自动起，看板上「running=false」而通用引擎 tps 正常，
      * 表现是「系统在跑但一天没建几个预约」——排班/挂号/接诊全在门诊链路里。
+     *
+     * @return 全部已就绪（true 则重试节拍收工）
      */
-    private void attempt(SimProfile profile) {
+    private boolean attempt(SimProfile profile) {
         boolean allOk = true;
         if (props.isAutoStart() && !engine.isRunning()) {
             try {
@@ -142,15 +128,7 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.warn("机器人需求发生器自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、口令是否配置）", e.getMessage());
             }
         }
-        if (allOk) {
-            shutdown();
-        }
-    }
-
-    private void shutdown() {
-        if (retry != null) {
-            retry.shutdown();
-        }
+        return allOk;
     }
 
     private static String onOff(boolean on) {
@@ -170,8 +148,7 @@ public class BizAutoStarter implements ApplicationRunner {
         if (!props.getNurseRoster().isEnabled() || !props.getNurseRoster().isAuto()) {
             return;
         }
-        rosterTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-nurse-roster"));
-        rosterTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("nurse-roster", 90, 60 * 60, () -> {
             try {
                 Map<String, Object> r = journey.nurseRoster().runAsync(null, null, 0, true, true);
                 if (r.get("code") instanceof Integer code && code == 200) {
@@ -182,7 +159,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("护理排班巡检未成功：{}", e.getMessage());
             }
-        }, 90, 60 * 60, TimeUnit.SECONDS);
+        });
     }
 
     /**
@@ -200,15 +177,14 @@ public class BizAutoStarter implements ApplicationRunner {
             return;
         }
         int tick = Math.max(30, cfg.getTickMinutes());
-        dutyTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-duty-roster"));
-        dutyTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("duty-roster", 120, tick * 60L, () -> {
             try {
                 Map<String, Object> r = journey.dutyRoster().run(0, false);
                 log.info("总值班巡检：{}", r.get("state"));
             } catch (Exception e) {
                 log.warn("总值班巡检未成功：{}", e.getMessage());
             }
-        }, 120, tick * 60L, TimeUnit.SECONDS);
+        });
     }
 
     /**
@@ -223,8 +199,7 @@ public class BizAutoStarter implements ApplicationRunner {
         if (!cfg.isEnabled() || !cfg.isAuto()) {
             return;
         }
-        dutyDoctorTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-duty-doctor"));
-        dutyDoctorTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("duty-doctor", 90, 60 * 60, () -> {
             try {
                 Map<String, Object> r = journey.dutyDoctorRoster().runAsync();
                 if (r.get("code") instanceof Integer code && code == 200) {
@@ -235,33 +210,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("医生值班在岗巡检未成功：{}", e.getMessage());
             }
-        }, 90, 60 * 60, TimeUnit.SECONDS);
-    }
-
-    @PreDestroy
-    public void close() {
-        shutdown();
-        if (rosterTick != null) {
-            rosterTick.shutdownNow();
-        }
-        if (dutyTick != null) {
-            dutyTick.shutdownNow();
-        }
-        if (dutyDoctorTick != null) {
-            dutyDoctorTick.shutdownNow();
-        }
-        if (operationTick != null) {
-            operationTick.shutdownNow();
-        }
-        if (payFlowTick != null) {
-            payFlowTick.shutdownNow();
-        }
-        if (settleTick != null) {
-            settleTick.shutdownNow();
-        }
-        if (merchantTick != null) {
-            merchantTick.shutdownNow();
-        }
+        });
     }
 
     /**
@@ -278,8 +227,7 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         // 节拍下限放到 1 秒：图上看的是「资金一直在流」，12 秒一批三笔只会一阵一阵
         int tick = Math.max(1, cfg.getTickSeconds());
-        payFlowTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-payflow"));
-        payFlowTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("pay-flow", 15, tick, () -> {
             try {
                 Map<String, Object> r = payFlow.runOnce(0);
                 if (!Integer.valueOf(200).equals(r.get("code"))) {
@@ -288,7 +236,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("收单流量未成功：{}", e.getMessage());
             }
-        }, 15, tick, TimeUnit.SECONDS);
+        });
     }
 
     /**
@@ -305,10 +253,9 @@ public class BizAutoStarter implements ApplicationRunner {
         if (!payFlow.enabled() || !cfg.isAuto()) {
             return;
         }
-        settleTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-settle"));
         // 间隔可配：跑一次就多出几条「渠道 × 币种」批次，5 分钟一批等于结算页整天在刷屏
         int settleSeconds = Math.max(60, cfg.getSettleSeconds());
-        settleTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("settlement", 120, settleSeconds, () -> {
             try {
                 Map<String, Object> r = payFlow.settleOnce();
                 if (!Integer.valueOf(200).equals(r.get("code"))) {
@@ -317,7 +264,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("清算批未成功：{}", e.getMessage());
             }
-        }, 120, settleSeconds, TimeUnit.SECONDS);
+        });
     }
 
     /**
@@ -335,8 +282,7 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         int perHour = Math.max(1, cfg.getPerHour());
         long interval = Math.max(30, 3600L / perHour);
-        merchantTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-merchant"));
-        merchantTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("merchant-onboard", 30, interval, () -> {
             try {
                 Map<String, Object> r = merchantOnboard.onboardOnce();
                 if (!Integer.valueOf(200).equals(r.get("code"))) {
@@ -345,7 +291,7 @@ public class BizAutoStarter implements ApplicationRunner {
             } catch (Exception e) {
                 log.warn("商户进件未成功：{}", e.getMessage());
             }
-        }, 30, interval, TimeUnit.SECONDS);
+        });
     }
 
     /**
@@ -360,13 +306,12 @@ public class BizAutoStarter implements ApplicationRunner {
             return;
         }
         int tick = Math.max(10, cfg.getTickSeconds());
-        operationTick = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "simlab-operation"));
-        operationTick.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("operation-theatre", 60, tick, () -> {
             try {
                 operationTheatre.once();
             } catch (Exception e) {
                 log.warn("手术室巡检未成功：{}", e.getMessage());
             }
-        }, 60, tick, TimeUnit.SECONDS);
+        });
     }
 }

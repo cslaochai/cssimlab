@@ -3,10 +3,11 @@ package com.cs.simlab.persist;
 import com.cs.simlab.device.device.DeviceRuntime;
 import com.cs.simlab.device.engine.DevicePlatformEngine;
 import com.cs.simlab.device.roster.DeviceRosterEntry;
+import com.cs.simlab.web.SimTickScheduler;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -32,6 +33,7 @@ public class DeviceSnapshotRecorder {
     private final DevicePlatformEngine devices;
     private final SimPersistService persist;
     private final ObjectMapper mapper;
+    private final SimTickScheduler ticker;
 
     /** 设备号 → 科室：状态曲线按科室聚合用，避免每条都回查 profile。 */
     private final Map<String, String> deptOf = new ConcurrentHashMap<>();
@@ -39,17 +41,36 @@ public class DeviceSnapshotRecorder {
 
     public DeviceSnapshotRecorder(DevicePlatformEngine devices,
                                   SimPersistService persist,
-                                  ObjectMapper mapper) {
+                                  ObjectMapper mapper,
+                                  SimTickScheduler ticker) {
         this.devices = devices;
         this.persist = persist;
         this.mapper = mapper;
+        this.ticker = ticker;
+    }
+
+    @PostConstruct
+    public void start() {
+        ticker.registerFixed("device-snapshot", 8, 10, () -> {
+            try {
+                recordSnapshots();
+            } catch (Exception e) {
+                log.warn("[simlab-persist] 设备状态落库异常: {}", e.getMessage());
+            }
+        });
+        ticker.registerFixed("device-profile-sync", 60, 600, () -> {
+            try {
+                syncProfiles();
+            } catch (Exception e) {
+                log.warn("[simlab-persist] 设备档案同步异常: {}", e.getMessage());
+            }
+        });
     }
 
     // ------------------------------------------------------------------
     // 当前态 + 曲线
     // ------------------------------------------------------------------
 
-    @Scheduled(fixedDelayString = "10000", initialDelayString = "8000")
     public void recordSnapshots() {
         List<DeviceRuntime> runtimes = devices.runtimes();
         if (runtimes.isEmpty()) {
@@ -104,7 +125,6 @@ public class DeviceSnapshotRecorder {
     // ------------------------------------------------------------------
 
     /** 台账档案对账：HIS 台账一变，profile 表跟着更新（新增/改名/换科室都覆盖）。 */
-    @Scheduled(fixedDelayString = "600000", initialDelayString = "60000")
     public void syncProfiles() {
         List<DeviceRosterEntry> roster = devices.rosterEntries();
         if (roster.isEmpty()) {

@@ -45,6 +45,7 @@ public class SimController {
     private final NutritionService nutrition;
     private final ConsultService consult;
     private final CheckupService checkup;
+    private final TransferService transfer;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -58,6 +59,7 @@ public class SimController {
                          MerchantOnboardService merchantOnboard, NutritionService nutrition,
                          ConsultService consult,
                          CheckupService checkup,
+                         TransferService transfer,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -75,6 +77,7 @@ public class SimController {
         this.nutrition = nutrition;
         this.consult = consult;
         this.checkup = checkup;
+        this.transfer = transfer;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -604,6 +607,34 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", checkup.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 转科闭环：只读看板（今日发起/接收/撤销计数、最近动作）。 */
+    @GetMapping("/transfer/status")
+    public Map<String, Object> transferStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", transfer.status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 转科闭环：手动推一轮（消化待接收单 + 按日配额补发起），仅 IDE/直连联调用。 */
+    @PostMapping("/transfer/sweep")
+    public Map<String, Object> transferSweep() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", transfer.sweep());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

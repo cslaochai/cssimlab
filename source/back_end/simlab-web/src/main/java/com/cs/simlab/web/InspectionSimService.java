@@ -60,6 +60,7 @@ public class InspectionSimService {
 
     private final BizSimProperties props;
     private final ObjectProvider<InspectionMqBridge> mqBridge;
+    private final SimTickScheduler ticker;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final SecureRandom random = new SecureRandom();
 
@@ -75,15 +76,16 @@ public class InspectionSimService {
     private final List<Map<String, Object>> recent = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private volatile boolean running;
-    private volatile Thread scheduler;
     private HttpClient httpClient;
     private JsonHttp hisHttp;
     private AuthClient auth;
     private Session session;
 
-    public InspectionSimService(BizSimProperties props, ObjectProvider<InspectionMqBridge> mqBridge) {
+    public InspectionSimService(BizSimProperties props, ObjectProvider<InspectionMqBridge> mqBridge,
+                                SimTickScheduler ticker) {
         this.props = props;
         this.mqBridge = mqBridge;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -97,8 +99,7 @@ public class InspectionSimService {
                 .connectTimeout(Duration.ofMillis(3000))
                 .build();
         running = true;
-        scheduler = Thread.ofPlatform().name("inspection-sim-scheduler").daemon(true)
-                .start(this::loop);
+        ticker.registerAdaptive("inspection-sim", 0, Math.max(5, cfg.getPollIntervalSeconds()), this::pollTick);
         log.info("检查仿真排队引擎启动：耗时 {}-{} 分钟、异常比例 {}、回调路径 {}",
                 cfg.getDurationMinMinutes(), cfg.getDurationMaxMinutes(),
                 cfg.getAbnormalRatio(), cfg.getCallbackPath());
@@ -106,16 +107,23 @@ public class InspectionSimService {
                 cfg.getReportDelayMinMinutes(), cfg.getReportDelayMaxMinutes(),
                 cfg.getImagingFallbackMinutes());
         if (cfg.isReconcileOnStart()) {
-            Thread.ofPlatform().name("inspection-sim-reconcile").daemon(true).start(this::reconcile);
+            // 启动对账是一次性任务：跑完返回 -1 收工
+            ticker.registerAdaptive("inspection-sim-reconcile", 0, 60, () -> {
+                try {
+                    reconcile();
+                } catch (Exception e) {
+                    log.warn("检查仿真启动对账异常：{}", e.getMessage());
+                }
+                return -1;
+            });
         }
     }
 
     @PreDestroy
     public void close() {
         running = false;
-        if (scheduler != null) {
-            scheduler.interrupt();
-        }
+        ticker.cancel("inspection-sim");
+        ticker.cancel("inspection-sim-reconcile");
     }
 
     // ── HIS 下发入口 ─────────────────────────────────────────
@@ -286,21 +294,17 @@ public class InspectionSimService {
         }
     }
 
-    private void loop() {
-        BizSimProperties.InspectionSim cfg = props.getInspectionSim();
-        try {
-            while (running) {
-                try {
-                    scanDue();
-                } catch (Exception e) {
-                    log.warn("检查仿真本轮扫描异常：{}", e.getMessage());
-                }
-                Thread.sleep(Math.max(5, cfg.getPollIntervalSeconds()) * 1000L);
-            }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+    /** 排队节拍：每轮扫一次到期检查单，返回下一轮间隔秒数（&lt;=0 收口）。 */
+    private long pollTick() {
+        if (!running) {
+            return -1;
         }
-        log.info("检查仿真排队调度器退出");
+        try {
+            scanDue();
+        } catch (Exception e) {
+            log.warn("检查仿真本轮扫描异常：{}", e.getMessage());
+        }
+        return Math.max(5, props.getInspectionSim().getPollIntervalSeconds());
     }
 
     private void scanDue() {

@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.DeptProfile;
@@ -58,14 +59,17 @@ public final class InpatientDayScenarios {
     private final CertSeeder certSeeder;
     private final String signPin;
     private final MssInsuranceClient insurance;
+    /** 出院结算收款：医保结算完自付差额走 chaipay 扫码，失败再回退现金。 */
+    private final ChaipayPayer qrPayer;
 
     public InpatientDayScenarios(JsonHttp http, RolePool pool, CertSeeder certSeeder, String signPin,
-                                 MssInsuranceClient insurance) {
+                                 MssInsuranceClient insurance, BizSimProperties props) {
         this.http = http;
         this.pool = pool;
         this.certSeeder = certSeeder;
         this.signPin = signPin == null || signPin.isBlank() ? "246813" : signPin;
         this.insurance = insurance;
+        this.qrPayer = new ChaipayPayer(props, http, null);
     }
 
     public Map<String, Object> run() {
@@ -804,10 +808,16 @@ public final class InpatientDayScenarios {
             return res;
         }
 
-        if (persona.insured) {
-            long billId = s.data().path("id").asLong(0);
-            if (billId > 0) {
-                insuranceSplit(cashier, pool.one("insurance"), billId, persona.patientId, steps);
+        long billId = s.bizCode() == 200 ? s.data().path("id").asLong(0) : 0;
+        if (billId > 0) {
+            boolean insuredSettled = false;
+            if (persona.insured) {
+                insuredSettled = insuranceSplit(pool.one("insurance"), billId, steps);
+            }
+            // 医保分账后剩个人自付差额；自费患者则是整单。一律走收费台扫码（chaipay），失败才回退现金
+            collectRemainder(cashier, billId, persona.insured ? "收个人自付差额" : "出院结算收款", steps);
+            if (insuredSettled) {
+                insuranceDeclare(pool.one("insurance"), persona.patientId, billId, steps);
             }
         }
 
@@ -1158,12 +1168,17 @@ public final class InpatientDayScenarios {
                 "POST /charge/inpatient/account/settlement/settle", s);
         steps.add(sst);
 
-        // 参保患者出账后走 2201 试算 → 2301 正式结算 → 收自付差额 → 医保清单结算 → 2304 报盘，
+        // 参保患者出账后走 2201 试算 → 2301 正式结算 → 收自付差额（chaipay 扫码）→ 医保清单结算 → 2304 报盘，
         // 回写统筹/个账/自付拆分；任一步失败都保持已落账状态，不把出院链路判死。
-        if (persona.insured && s.bizCode() == 200) {
-            long billId = s.data().path("id").asLong(0);
-            if (billId > 0) {
-                insuranceSplit(cashier, pool.one("insurance"), billId, persona.patientId, steps);
+        long billId = s.bizCode() == 200 ? s.data().path("id").asLong(0) : 0;
+        if (billId > 0) {
+            boolean insuredSettled = false;
+            if (persona.insured) {
+                insuredSettled = insuranceSplit(pool.one("insurance"), billId, steps);
+            }
+            collectRemainder(cashier, billId, persona.insured ? "收个人自付差额" : "出院结算收款", steps);
+            if (insuredSettled) {
+                insuranceDeclare(pool.one("insurance"), persona.patientId, billId, steps);
             }
         }
 
@@ -1189,21 +1204,20 @@ public final class InpatientDayScenarios {
      * <p>每一步都落 sim_run_step，看板上能直接看出卡在哪一环。任一步失败只 return，
      * 保持已落账的状态、不影响出院——但不再是「没发出去也算过」。
      */
-    private void insuranceSplit(RoleSession cashier, RoleSession insurance, long billId, long patientId,
-                                List<Map<String, Object>> steps) {
+    private boolean insuranceSplit(RoleSession insurance, long billId, List<Map<String, Object>> steps) {
         if (insurance == null) {
             Map<String, Object> miss = new LinkedHashMap<>();
             miss.put("step", "医保结算");
             miss.put("api", "缺医保结算员会话（role: insurance）");
             miss.put("status", "SKIP");
             steps.add(miss);
-            return;
+            return false;
         }
         CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, insurance.token(), "{}");
         Map<String, Object> preStep = step("医保预结算（2201）", "POST /charge/insurance/preSettle", pre);
         steps.add(preStep);
         if (pre.bizCode() != 200) {
-            return;
+            return false;
         }
         CallResult formal = http.post("/charge/insurance/formalSettle?billId=" + billId, insurance.token(), "{}");
         Map<String, Object> formalStep = step("医保正式结算（2301）", "POST /charge/insurance/formalSettle", formal);
@@ -1211,35 +1225,68 @@ public final class InpatientDayScenarios {
                 ? List.of(formal.data().path("insurancePay").asText(), formal.data().path("personalAccount").asText(),
                 formal.data().path("cashPay").asText()) : List.of());
         steps.add(formalStep);
-        if (formal.bizCode() != 200) {
-            return;
-        }
+        return formal.bizCode() == 200;
+    }
 
-        // 2301 把统筹/个账写回账单，个人自付变成「应收 - 已收」，差额走收费台现金
-        CallResult detail = http.get("/charge/settlementBill/getDetailById?id=" + billId, cashier.token());
-        if (detail.bizCode() != 200) {
-            steps.add(step("回读账单自付差额", "GET /charge/settlementBill/getDetailById", detail));
+    /**
+     * 收账单剩余应缴（医保结算后的个人自付差额，或自费患者整单）。
+     *
+     * <p>走收费台扫码：HIS 出码 → chaipay 建单/买家付款 → HIS 查单入账。只有码没付出去
+     * 才回退现金；chaipay 已实收但 HIS 未落账时绝不补收现金，避免同一张账收两次。
+     */
+    private void collectRemainder(RoleSession cashier, long billId, String label,
+                                  List<Map<String, Object>> steps) {
+        BigDecimal remain = qrPayer.remainingDue(cashier, billId);
+        if (remain == null) {
+            Map<String, Object> miss = new LinkedHashMap<>();
+            miss.put("step", "回读账单待缴额");
+            miss.put("api", "GET /charge/settlementBill/getDetailById?id=" + billId);
+            miss.put("status", "FAIL");
+            miss.put("message", "取不到账单详情，无法确认待收金额");
+            steps.add(miss);
             return;
         }
-        BigDecimal payable = new BigDecimal(detail.data().path("payableAmount").asText("0"));
-        BigDecimal paid = new BigDecimal(detail.data().path("paidAmount").asText("0"));
-        BigDecimal remain = payable.subtract(paid);
-        if (remain.signum() > 0) {
-            ObjectNode pay = http.mapper().createObjectNode();
-            pay.put("billId", billId);
-            pay.put("sourceType", 1);
-            pay.put("requestId", UUID.randomUUID().toString());
-            ObjectNode item = pay.putArray("items").addObject();
-            item.put("payMethod", 1);
-            item.put("amount", remain);
-            CallResult p = http.post("/charge/settlementBill/pay", cashier.token(), pay.toString());
-            steps.add(step("收个人自付差额（现金 " + remain + "）", "POST /charge/settlementBill/pay", p));
-            if (p.bizCode() != 200) {
+        if (remain.signum() <= 0) {
+            return;
+        }
+        if (qrPayer.enabled()) {
+            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+            Map<String, Object> qs = new LinkedHashMap<>();
+            qs.put("step", label + "（chaipay 扫码 " + remain + "）");
+            qs.put("api", "POST /charge/qrPay/create → chaipay /trade/fastpay → POST /charge/qrPay/queryResult");
+            qs.put("status", qr.booked() ? "PASS" : "FAIL");
+            if (qr.payNo() != null && !qr.payNo().isBlank()) {
+                qs.put("payNo", qr.payNo());
+            }
+            if (qr.reason() != null && !qr.reason().isBlank()) {
+                qs.put("message", qr.reason());
+            }
+            steps.add(qs);
+            if (qr.booked()) {
+                return;
+            }
+            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+                return;
+            }
+            // 码没付出去才允许回退现金：按当前剩余应缴收，避免出码期间已有其他入账
+            BigDecimal left = qrPayer.remainingDue(cashier, billId);
+            if (left != null) {
+                remain = left;
+            }
+            if (remain.signum() <= 0) {
                 return;
             }
         }
+        CallResult p = qrPayer.payCash(cashier, billId, remain);
+        steps.add(step(label + "（现金 " + remain + "）", "POST /charge/settlementBill/pay", p));
+    }
 
-        // 报盘对象是出账时按统筹金额生成的医保清单，先本地结算（1-待结算 → 2-已结算）再上传
+    /** 医保清单本地结算（1-待结算 → 2-已结算）→ 2304 报盘上传，报盘对象是出账时按统筹金额生成的清单。 */
+    private void insuranceDeclare(RoleSession insurance, long patientId, long billId,
+                                  List<Map<String, Object>> steps) {
+        if (insurance == null) {
+            return;
+        }
         long settlementId = findInsuranceSettlement(insurance, patientId, billId);
         if (settlementId <= 0) {
             Map<String, Object> miss = new LinkedHashMap<>();

@@ -64,6 +64,59 @@ public final class ConsultActor {
         return http.get(path, token);
     }
 
+    /** 申请科室医师提交会诊申请（类别 1-普通，HIS 侧入口钉死；科内/科间/全院由 consultType 区分）。 */
+    public Act apply(String token, long admissionId, long toDeptId, int consultType, int isUrgent,
+                     String reason, String remark) {
+        ObjectNode b = OM.createObjectNode();
+        b.put("admissionId", admissionId);
+        b.put("toDeptId", toDeptId);
+        b.put("consultType", consultType);
+        b.put("consultCategory", 1);
+        b.put("isUrgent", isUrgent);
+        b.put("reason", reason);
+        if (remark != null && !remark.isBlank()) {
+            b.put("remark", remark);
+        }
+        return act("CONSULT_APPLY", "/patient/inpatient/consultation/save", token, b);
+    }
+
+    /** 申请科室医师拉本科室在院名单（listPage 按岗位数据范围只看本科室）。 */
+    public CallResult inHospital(String token, long deptId, int pageSize) {
+        String path = "/patient/inpatient/listPage?admitStatus=1&deptId=" + deptId
+                + "&pageNum=1&pageSize=" + Math.max(20, pageSize);
+        return http.get(path, token);
+    }
+
+    /** 全院科室树：递归收集 id → 科室名称，用于按受邀科室生成会诊理由。 */
+    public java.util.Map<Long, String> deptNames(String adminToken) {
+        java.util.Map<Long, String> out = new java.util.LinkedHashMap<>();
+        CallResult r = http.get("/system/department/tree", adminToken);
+        if (r.bizCode() != 200 || r.data() == null) {
+            return out;
+        }
+        collectDepts(r.data(), out);
+        return out;
+    }
+
+    private static void collectDepts(JsonNode node, java.util.Map<Long, String> out) {
+        if (node == null) {
+            return;
+        }
+        if (node.isArray()) {
+            node.forEach(n -> collectDepts(n, out));
+            return;
+        }
+        long id = node.path("id").asLong(0);
+        String name = node.path("deptName").asText("");
+        if (id > 0 && !name.isBlank()) {
+            out.put(id, name);
+        }
+        JsonNode children = node.path("children");
+        if (children.isArray()) {
+            children.forEach(n -> collectDepts(n, out));
+        }
+    }
+
     /** 受邀科室医师接诊。 */
     public Act accept(String token, long consultationId, String remark) {
         ObjectNode b = OM.createObjectNode();

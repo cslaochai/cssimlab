@@ -2,14 +2,9 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 体检中心节拍器：启动 1 分钟后先跑一轮，之后每 N 分钟叫一次 {@link CheckupService#sweep()}。
@@ -31,12 +26,12 @@ public class CheckupWatch {
 
     private final CheckupService checkupService;
     private final BizSimProperties props;
+    private final SimTickScheduler ticker;
 
-    private ScheduledExecutorService worker;
-
-    public CheckupWatch(CheckupService checkupService, BizSimProperties props) {
+    public CheckupWatch(CheckupService checkupService, BizSimProperties props, SimTickScheduler ticker) {
         this.checkupService = checkupService;
         this.props = props;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -51,27 +46,15 @@ public class CheckupWatch {
             return;
         }
         long minutes = Math.max(1, cfg.getTickMinutes());
-        worker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-checkup-watch");
-            t.setDaemon(true);
-            return t;
-        });
-        worker.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("checkup", FIRST_DELAY_MINUTES * 60, minutes * 60, () -> {
             try {
                 checkupService.sweep();
             } catch (Exception e) {
                 log.debug("体检闭环巡检异常：{}", e.getMessage());
             }
-        }, FIRST_DELAY_MINUTES, minutes, TimeUnit.MINUTES);
+        });
         log.info("体检闭环已启用：{} 分钟后先扫一轮，之后每 {} 分钟巡一次（每天最多登记 {} 位，收口最近 {} 天在办单，登记时段 {}:00-{}:00）",
                 FIRST_DELAY_MINUTES, minutes, cfg.getMaxPerDay(), cfg.getBackfillDays(),
                 cfg.getStartHour(), cfg.getEndHour());
-    }
-
-    @PreDestroy
-    public void stop() {
-        if (worker != null) {
-            worker.shutdownNow();
-        }
     }
 }

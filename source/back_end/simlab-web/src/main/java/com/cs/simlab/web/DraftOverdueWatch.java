@@ -2,14 +2,9 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 超时催办办理的节拍器：每 N 分钟叫一次 {@link JourneyService#sweepDraftOverdue()}。
@@ -24,12 +19,12 @@ public class DraftOverdueWatch {
 
     private final JourneyService journey;
     private final BizSimProperties props;
+    private final SimTickScheduler ticker;
 
-    private ScheduledExecutorService worker;
-
-    public DraftOverdueWatch(JourneyService journey, BizSimProperties props) {
+    public DraftOverdueWatch(JourneyService journey, BizSimProperties props, SimTickScheduler ticker) {
         this.journey = journey;
         this.props = props;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -40,27 +35,15 @@ public class DraftOverdueWatch {
             return;
         }
         long minutes = Math.max(1, cfg.getDraftWatchMinutes());
-        worker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-draft-watch");
-            t.setDaemon(true);
-            return t;
-        });
         // 首次延后一轮再跑：进程刚起来时岗位池还没登录，先让门诊链路把 init 走完
-        worker.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("draft-overdue", minutes * 60, minutes * 60, () -> {
             try {
                 journey.sweepDraftOverdue();
             } catch (Exception e) {
                 log.debug("超时催办办理异常：{}", e.getMessage());
             }
-        }, minutes, minutes, TimeUnit.MINUTES);
+        });
         log.info("超时催办办理已启用：每 {} 分钟扫一次名下草稿待办（单轮上限 {} 份）",
                 minutes, cfg.getDraftWatchMaxPerSweep());
-    }
-
-    @PreDestroy
-    public void stop() {
-        if (worker != null) {
-            worker.shutdownNow();
-        }
     }
 }

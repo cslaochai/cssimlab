@@ -70,6 +70,8 @@ public final class RolePool {
             // 麻醉医师：ipd:surgery:add/edit/delete 与 ipd:anesthesia:* 都在这个岗位，手术室链路靠它
             Map.entry("anesthesia", "10041"),
             Map.entry("surgerynurse", "10042"),
+            // 医务科管理员（10036，全院数据范围）：手术审批（ipd:surgery:approve）只授给医务科与科主任
+            Map.entry("approver", "10036"),
             // 普通外科主诊医师：主刀与申请同一个人时用（手术分级授权在医务科台账）
             Map.entry("surgeon", "10013"),
             // 急诊动线两个岗位：分诊护士(10054) 管登记/复评/交班，急诊医生(10019) 管接诊与转归。

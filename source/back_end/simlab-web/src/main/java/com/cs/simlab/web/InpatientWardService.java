@@ -7,6 +7,7 @@ import com.cs.simlab.biz.journey.CertSeeder;
 import com.cs.simlab.biz.journey.InpatientWardActor;
 import com.cs.simlab.biz.journey.InpatientWardActor.HisState;
 import com.cs.simlab.biz.journey.InpatientWardActor.WardContext;
+import com.cs.simlab.biz.journey.PathwayPlan;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.WardDayCharge;
@@ -194,9 +195,11 @@ public class InpatientWardService {
 
         int budget = Math.max(1, limit);
         int pages = Math.max(1, cfg.getDailyChargePages());
+        LocalDate todayDate = LocalDate.now();
         int patients = 0;
         int rows = 0;
         int failed = 0;
+        int pathEnrolled = 0;
         List<String> errors = new ArrayList<>();
         for (int i = 0; i < pages && patients < budget; i++) {
             int pageNum = (chargePageCursor.get() - 1 + i) % pages + 1;
@@ -216,22 +219,86 @@ public class InpatientWardService {
                     continue;
                 }
                 String key = String.valueOf(admissionId);
-                if (!chargedToday.add(key)) {
+                if (chargedToday.contains(key)) {
                     continue;
                 }
-                int day = Math.max(0, n.path("inpatientDays").asInt(1) - 1);
-                int got = WardDayCharge.chargeDay(http, cashier, admissionId, patientId,
-                        n.path("patientNo").asText(""), n.path("patientName").asText(""),
-                        n.path("deptId").asLong(0), n.path("deptName").asText(""),
-                        0L, "", day, "在院患者当日床日费用（仿真每日批量计费）");
-                if (got > 0) {
-                    patients++;
-                    rows += got;
+                String admitText = n.path("admitTime").asText("");
+                LocalDate admitDate;
+                try {
+                    admitDate = admitText.length() >= 10
+                            ? LocalDate.parse(admitText.substring(0, 10)) : todayDate;
+                } catch (Exception e) {
+                    admitDate = todayDate;
+                }
+                if (admitDate.isAfter(todayDate)) {
+                    admitDate = todayDate;
+                }
+                long deptId = n.path("deptId").asLong(0);
+                String deptName = n.path("deptName").asText("");
+                String patientNo = n.path("patientNo").asText("");
+                String patientName = n.path("patientName").asText("");
+                String diagnosisCode = n.path("diagnosisCode").asText("");
+                if (diagnosisCode.isBlank()) {
+                    diagnosisCode = n.path("admitDiagnosisCode").asText("");
+                }
+                // 已生成日清单的日期（按住院号查账，缺失的日期才补）
+                CallResult bill = http.get("/charge/inpatient/account/dailyBill?admissionId=" + admissionId
+                        + "&beginDate=" + admitDate + "&endDate=" + todayDate, reader.token());
+                if (bill.bizCode() != 200) {
+                    failed++;
+                    if (errors.size() < 3) {
+                        errors.add("住院 " + admissionId + " 日清单回读失败：" + bill.message());
+                    }
+                    continue;
+                }
+                Set<String> covered = new java.util.HashSet<>();
+                for (JsonNode d : bill.data().path("days")) {
+                    String ds = d.path("date").asText("");
+                    if (ds.length() >= 10) {
+                        covered.add(ds.substring(0, 10));
+                    }
+                }
+                List<LocalDate> missing = new ArrayList<>();
+                for (LocalDate d = admitDate; !d.isAfter(todayDate); d = d.plusDays(1)) {
+                    if (!covered.contains(d.toString())) {
+                        missing.add(d);
+                    }
+                }
+                // 按入院诊断入临床路径（已入径回读；匹配不到走通用床日包）
+                RoleSession doctor = pool.loginDoctorForDept(deptId);
+                if (doctor == null) {
+                    doctor = pool.one("doctor");
+                }
+                PathwayPlan.Plan plan = PathwayPlan.resolve(http, doctor, admissionId, deptId,
+                        diagnosisCode, admitDate);
+                if (plan != null) {
+                    pathEnrolled++;
+                }
+                patients++;
+                if (missing.isEmpty()) {
+                    // 当日已有费用（如入院当日医嘱执行费）：不断言缺日，但已按路径入径
+                    chargedToday.add(key);
+                    continue;
+                }
+                boolean allOk = true;
+                int gotTotal = 0;
+                for (LocalDate date : missing) {
+                    int got = PathwayPlan.chargeDay(http, cashier, admissionId, patientId, patientNo,
+                            patientName, deptId, deptName, admitDate, date, plan,
+                            "在院患者日清单（仿真按临床路径每日计费）");
+                    gotTotal += got;
+                    if (got <= 0) {
+                        allOk = false;
+                    }
+                }
+                rows += gotTotal;
+                if (allOk) {
+                    chargedToday.add(key);
                 } else {
                     failed++;
-                    chargedToday.remove(key);
                     if (errors.size() < 3) {
-                        errors.add("住院 " + admissionId + " 补账被拒（多为权限或入参）");
+                        errors.add("住院 " + admissionId + " 补日清单失败（" + admitDate + "~" + todayDate + " 缺 "
+                                + missing.size() + " 天，成功 " + gotTotal + " 笔）");
                     }
                 }
             }
@@ -242,9 +309,11 @@ public class InpatientWardService {
         m.put("patients", patients);
         m.put("rows", rows);
         m.put("failed", failed);
+        m.put("pathwayEnrolled", pathEnrolled);
         m.put("errors", errors);
         lastCharge = m;
-        log.info("床日批量计费：本轮补账 {} 人 / {} 行，失败 {} 人", patients, rows, failed);
+        log.info("床日批量计费：本轮补日清单 {} 人 / {} 行，路径入径 {} 人，失败 {} 人",
+                patients, rows, pathEnrolled, failed);
         return m;
     }
 
@@ -499,7 +568,7 @@ public class InpatientWardService {
                             cfg.getCaIssueIntervalMs())
                     : null;
             CertSeeder seeder = new CertSeeder(http, cfg.getSignPin(), caApprover);
-            actor = new InpatientWardActor(http, pool, seeder, cfg.getSignPin(), insurance);
+            actor = new InpatientWardActor(http, pool, seeder, cfg.getSignPin(), insurance, props);
         }
         return pool;
     }

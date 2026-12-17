@@ -74,7 +74,7 @@ public class CheckupService {
     private final BizSimProperties props;
     private final JourneyService journey;
     private final CheckupActor actor;
-    private final Random random = new Random();
+    private final Random random;
 
     /** 单步失败冷却：键是「动作@单据ID」，同一处报错别每轮都撞。 */
     private final Map<String, LocalDateTime> cooldown = new ConcurrentHashMap<>();
@@ -102,6 +102,8 @@ public class CheckupService {
     public CheckupService(BizSimProperties props, JourneyService journey) {
         this.props = props;
         this.journey = journey;
+        long seed = props.getSeed() == 0 ? System.nanoTime() : props.getSeed();
+        this.random = new Random(seed);
         this.actor = new CheckupActor(new JsonHttp(props.getBaseUrl()), random);
     }
 

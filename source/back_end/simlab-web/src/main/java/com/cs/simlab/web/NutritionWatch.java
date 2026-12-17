@@ -2,14 +2,9 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 营养科链路的节拍器：每 N 分钟叫一次 {@link NutritionService#sweep()}。
@@ -24,12 +19,12 @@ public class NutritionWatch {
 
     private final NutritionService nutritionService;
     private final BizSimProperties props;
+    private final SimTickScheduler ticker;
 
-    private ScheduledExecutorService worker;
-
-    public NutritionWatch(NutritionService nutritionService, BizSimProperties props) {
+    public NutritionWatch(NutritionService nutritionService, BizSimProperties props, SimTickScheduler ticker) {
         this.nutritionService = nutritionService;
         this.props = props;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -44,27 +39,15 @@ public class NutritionWatch {
             return;
         }
         long minutes = Math.max(1, cfg.getTickMinutes());
-        worker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-nutrition-watch");
-            t.setDaemon(true);
-            return t;
-        });
         // 首轮延后两轮：入院要先把人收进病房，营养科才有患者可筛。
-        worker.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("nutrition", minutes * 2 * 60, minutes * 60, () -> {
             try {
                 nutritionService.sweep();
             } catch (Exception e) {
                 log.debug("营养科链路巡检异常：{}", e.getMessage());
             }
-        }, minutes * 2, minutes, TimeUnit.MINUTES);
+        });
         log.info("营养科链路已启用：每 {} 分钟巡一次（营养科 {}，每轮最多 {} 位患者）",
                 minutes, cfg.getNutritionDeptId(), cfg.getMaxPatientsPerRound());
-    }
-
-    @PreDestroy
-    public void stop() {
-        if (worker != null) {
-            worker.shutdownNow();
-        }
     }
 }

@@ -80,6 +80,9 @@ cs-sim:
       username: xiaoweicai     # 普通外科 肖卫才（手术授权 4 级）：teams 的首位术者
     - role: surgerynurse
       username: wenchengyan    # 手术室 巡回护士 温晟岩（ipd:surgery:add/edit，代术者开单）
+    # 手术审批（ipd:surgery:approve）只授给医务科管理员(10036)与科主任(10037)：排台后先审批、再定版、才能术前核对
+    - role: approver
+      username: tanxiangli     # 医务科管理员 谭向礼（全院数据范围）
     # 急诊动线：登记/复评/交班归分诊护士（10054），接诊与转回归急诊医生（10019）。
     # 两个角色都是本科室数据范围，登记科室必须与本人岗位同科，跨科直接 403。
     - role: ertriage

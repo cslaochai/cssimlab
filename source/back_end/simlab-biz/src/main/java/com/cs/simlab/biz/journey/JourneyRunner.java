@@ -43,8 +43,8 @@ public final class JourneyRunner {
     private final MetricsRegistry metrics;
     /** 医保局端开户；关掉或不配就是纯自费造数。 */
     private final MssInsuranceClient insurance;
-    /** chaipay 网关（扫码收款）；关掉或没配就是纯现金收费。 */
-    private final JsonHttp chaipay;
+    /** 扫码收款（HIS 出码 → chaipay 付款 → HIS 入账）；关掉或没配就是纯现金收费。 */
+    private final ChaipayPayer qrPayer;
     private final java.util.Random random = new java.util.Random();
 
     /** 药房在架可用药品集合，5 分钟复用一次，避免每开一张方都翻一遍库存。 */
@@ -59,7 +59,7 @@ public final class JourneyRunner {
         this.pool = pool;
         this.metrics = metrics;
         this.insurance = insurance;
-        this.chaipay = props.getChaipay().isEnabled() ? new JsonHttp(props.getChaipay().getGatewayUrl()) : null;
+        this.qrPayer = new ChaipayPayer(props, http, metrics);
     }
 
     /** 一步的执行记录，端到端调试时直接打在响应里。 */
@@ -713,10 +713,6 @@ public final class JourneyRunner {
     // ── 收费 ───────────────────────────────────────────────
 
     private String lastPayReason = "";
-    /** 扫码收款结果：码没付出去（可退现金）/ 已实收且 HIS 已入账 / 已实收但 HIS 未入账（不能退现金）。 */
-    private static final int QR_FAILED = 0;
-    private static final int QR_BOOKED = 1;
-    private static final int QR_PAID_UNBOOKED = 2;
 
     /**
      * 一次就诊的缴费：有未出账的记账行就先结算出账，再对账单收款。
@@ -822,20 +818,21 @@ public final class JourneyRunner {
             lastPayReason = "NO_FEE:账单已结清（医保个账已扣）";
             return true;
         }
-        // 扫码收款：收费台出码 → chaipay 建单 → 买家付款 → HIS 收异步通知入账。
+        // 扫码收款：收费台出码 → chaipay 建单 → 买家付款 → HIS 收异步通知/查单入账。
         // 抽中但链路没通时退回收现金——chaipay 掉线不该把整条门诊动线判死。
-        if (chaipay != null && random.nextDouble() < props.getChaipay().getPayRatio()) {
-            int qr = payByQr(cashier, billId);
-            if (qr == QR_BOOKED) {
+        if (qrPayer.enabled() && random.nextDouble() < props.getChaipay().getPayRatio()) {
+            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+            if (qr.booked()) {
                 return true;
             }
+            lastPayReason = qr.reason();
             // 钱已经被 chaipay 收走、只是 HIS 没落账：绝不能再补收一笔现金，否则同一张账收两次
-            if (qr == QR_PAID_UNBOOKED) {
+            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
                 lastPayReason = "扫码已实收但 HIS 未落账：" + lastPayReason;
                 return false;
             }
             // 回读账单：扫码出码阶段可能已有别的入账，按剩余额收
-            BigDecimal left = remainingDue(cashier, billId);
+            BigDecimal left = qrPayer.remainingDue(cashier, billId);
             if (left != null && left.signum() <= 0) {
                 return true;
             }
@@ -856,93 +853,6 @@ public final class JourneyRunner {
             return false;
         }
         return true;
-    }
-
-    /**
-     * 扫码付一张账单：HIS 出码 → chaipay 建单 → 买家付款 → 轮询 HIS 落账。
-     *
-     * <p>付款这一跳在真实环境里发生在买家钱包里，仿真直连 chaipay 的模拟付款口；
-     * 用商户订单号（HIS 的 payNo = chaipay 的 out_trade_no）对齐，不依赖平台交易号。
-     */
-    private int payByQr(RoleSession cashier, long billId) {
-        ObjectNode req = http.mapper().createObjectNode();
-        req.put("billId", billId);
-        CallResult created = call("扫码出码", "/charge/qrPay/create", cashier, req);
-        if (!ok(created)) {
-            lastPayReason = "出码失败：" + created.message();
-            return QR_FAILED;
-        }
-        String payNo = created.data().path("payNo").asText("");
-        if (payNo.isBlank()) {
-            lastPayReason = "出码未返回支付单号";
-            return QR_FAILED;
-        }
-        CallResult fast = chaipay.post("/trade/fastpay?out_trade_no=" + payNo + "&buyer_id=2088sim", null, "{}");
-        String fpCode = fast.body() == null ? "" : fast.body().path("code").asText("");
-        boolean fastOk = "10000".equals(fpCode);
-        var stats = metrics.step("journey:买家付款");
-        if (!fast.transportOk()) {
-            stats.recordHttp(fast.elapsedMs());
-        } else if (fastOk) {
-            stats.recordOk(fast.elapsedMs());
-        } else {
-            stats.recordBiz(String.valueOf(fast.bizCode()), fast.elapsedMs());
-        }
-        steps.add(new StepTrace("买家付款", fastOk, fast.bizCode(), fast.message(), fast.elapsedMs()));
-        if (!fastOk) {
-            lastPayReason = "买家付款失败：" + fast.message();
-            // 平台报「系统异常」(20000) 时钱可能已经收进平台了，只是应答没回来：
-            // 这种单既不能关也不能退现金，交给查单/对账收尾，否则同一张账收两次
-            if ("20000".equals(fpCode)) {
-                return QR_PAID_UNBOOKED;
-            }
-            closeQuietly(cashier, payNo);
-            return QR_FAILED;
-        }
-        // 回调是异步的；HIS 未收到通知时，查单会主动去 chaipay 拉一次收款事实并补记流水。
-        // HIS 对同一张单的渠道查单有 5 秒节流，所以轮询窗口必须盖过 5 秒，否则第二次查单被节流掉。
-        int times = Math.max(1, props.getChaipay().getPollTimes());
-        for (int i = 0; i < times; i++) {
-            CallResult q = call("查支付结果", "/charge/qrPay/queryResult", cashier,
-                    http.mapper().createObjectNode().put("payNo", payNo));
-            if (ok(q) && q.data().path("payStatus").asInt(0) == 1) {
-                return QR_BOOKED;
-            }
-            pause(400);
-        }
-        lastPayReason = "扫码已付，HIS 未在 " + (times * 400) + "ms 内落账";
-        return QR_PAID_UNBOOKED;
-    }
-
-    /** 关掉一张出码单：付不出去就作废，别让过期码挂在账单上，患者再扫就成重复收款。 */
-    private void closeQuietly(RoleSession cashier, String payNo) {
-        try {
-            ObjectNode req = http.mapper().createObjectNode();
-            req.put("payNo", payNo);
-            http.post("/charge/qrPay/close", cashier.token(), req.toString());
-        } catch (Exception e) {
-            log.debug("关闭扫码单 {} 未成功：{}", payNo, e.getMessage());
-        }
-    }
-
-    /** 回读账单还剩多少没付（把退费算回去）；查不到返回 null，调用方按原金额收。 */
-    private BigDecimal remainingDue(RoleSession cashier, long billId) {
-        CallResult fresh = http.get("/charge/settlementBill/getDetailById?id=" + billId, cashier.token());
-        if (!ok(fresh)) {
-            return null;
-        }
-        BigDecimal p = new BigDecimal(fresh.data().path("payableAmount").asText("0"));
-        BigDecimal d = new BigDecimal(fresh.data().path("paidAmount").asText("0"));
-        BigDecimal r = new BigDecimal(fresh.data().path("refundAmount").asText("0"));
-        return p.subtract(d).add(r);
-    }
-
-    private void pause(long ms) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
     }
 
     /**

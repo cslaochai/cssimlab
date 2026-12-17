@@ -1,17 +1,14 @@
 package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.persist.SimPersistService;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 采购需求巡检的节拍器：每天一次（默认 00:30），把「该不该买」这件事扫一遍。
@@ -29,19 +26,20 @@ public class ProcurementWatch {
 
     private final JourneyService journey;
     private final BizSimProperties props;
-    private final com.cs.simlab.persist.SimPersistService persist;
+    private final SimPersistService persist;
+    private final SimTickScheduler ticker;
 
-    private ScheduledExecutorService worker;
     /** 今天是否已经巡检过：跨进程重启也按自然日只跑一轮。 */
     private volatile LocalDate lastRunDate;
     /** 首轮补跑标记：启动后的第一次 tick 无论几点都跑（当天没跑过的话）。 */
     private volatile boolean firstTick = true;
 
     public ProcurementWatch(JourneyService journey, BizSimProperties props,
-                            com.cs.simlab.persist.SimPersistService persist) {
+                            SimPersistService persist, SimTickScheduler ticker) {
         this.journey = journey;
         this.props = props;
         this.persist = persist;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -54,18 +52,13 @@ public class ProcurementWatch {
         LocalTime at = parseTime(cfg.getProcurementWatchAt());
         long delay = Math.max(1, cfg.getProcurementStartupDelayMinutes());
 
-        worker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-procurement-watch");
-            t.setDaemon(true);
-            return t;
-        });
-        worker.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("procurement", delay * 60, 5 * 60, () -> {
             try {
                 tick(at);
             } catch (Exception e) {
                 log.debug("采购需求巡检异常：{}", e.getMessage());
             }
-        }, delay, 5, TimeUnit.MINUTES);
+        });
         log.info("采购需求巡检已启用：每天 {} 扫一次（启动 {} 分钟后先补跑当天这一轮）",
                 at, delay);
     }
@@ -97,13 +90,6 @@ public class ProcurementWatch {
         } catch (Exception e) {
             log.warn("procurement-watch-at 格式不对（{}），按 00:30 跑", text);
             return DEFAULT_AT;
-        }
-    }
-
-    @PreDestroy
-    public void stop() {
-        if (worker != null) {
-            worker.shutdownNow();
         }
     }
 }

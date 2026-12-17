@@ -28,7 +28,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -54,6 +53,9 @@ public class BagNurseService {
     private final BizSimProperties props;
     private final JourneyService journey;
     private final JsonHttp http;
+    private final SimTickScheduler ticker;
+    /** 固定种子：到床旁步行时长、新袋容量抽值可复现。 */
+    private final java.util.Random random;
 
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     /** 正在路上的任务：同一条待办不派两个护士（HIS 侧也有条件更新兜底，这里是省一次无效请求）。 */
@@ -83,13 +85,14 @@ public class BagNurseService {
 
     private volatile boolean running;
     private volatile Instant startedAt;
-    private volatile Thread scheduler;
     private volatile String lastPickRole = "";
 
-    public BagNurseService(BizSimProperties props, JourneyService journey) {
+    public BagNurseService(BizSimProperties props, JourneyService journey, SimTickScheduler ticker) {
         this.props = props;
         this.journey = journey;
         this.http = new JsonHttp(props.getBaseUrl());
+        this.ticker = ticker;
+        this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x3B7A1C5DL);
     }
 
     @PostConstruct
@@ -119,7 +122,7 @@ public class BagNurseService {
         }
         running = true;
         startedAt = Instant.now();
-        scheduler = Thread.ofPlatform().name("bag-nurse-scheduler").daemon(true).start(this::loop);
+        ticker.registerAdaptive("bag-nurse", 0, Math.max(3, pollSeconds), this::pollTick);
         log.info("换瓶护士启动：每 {} 秒查一次待办，走 {}~{} 秒到床旁，新袋 {}~{}ml",
                 pollSeconds, walkMinSeconds, walkMaxSeconds, bagMinMl, bagMaxMl);
         return status();
@@ -130,29 +133,23 @@ public class BagNurseService {
             return status();
         }
         running = false;
-        Thread s = scheduler;
-        if (s != null) {
-            s.interrupt();
-        }
+        ticker.cancel("bag-nurse");
         log.info("换瓶护士停止轮询（已在路上的护士继续换完）");
         return status();
     }
 
-    private void loop() {
-        try {
-            while (running) {
-                try {
-                    sweep();
-                } catch (Exception e) {
-                    addFailure("-", "轮询异常", e.getClass().getSimpleName() + ": " + e.getMessage());
-                    log.debug("换瓶待办轮询失败：{}", e.getMessage());
-                }
-                Thread.sleep(Math.max(3, pollSeconds) * 1000L);
-            }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+    /** 轮询节拍：每轮扫一次待办，返回下一轮间隔秒数（&lt;=0 收口）。 */
+    private long pollTick() {
+        if (!running) {
+            return -1;
         }
-        log.info("换瓶护士调度器退出");
+        try {
+            sweep();
+        } catch (Exception e) {
+            addFailure("-", "轮询异常", e.getClass().getSimpleName() + ": " + e.getMessage());
+            log.debug("换瓶待办轮询失败：{}", e.getMessage());
+        }
+        return Math.max(3, pollSeconds);
     }
 
     // ── 一轮轮询 ────────────────────────────────────────────
@@ -215,14 +212,14 @@ public class BagNurseService {
         if (!inflight.add(t.eventId)) {
             return;
         }
-        int walk = ThreadLocalRandom.current().nextInt(
+        int walk = random.nextInt(
                 Math.min(walkMinSeconds, walkMaxSeconds),
                 Math.max(walkMinSeconds, walkMaxSeconds) + 1);
         try {
             Thread.sleep(walk * 1000L);
             walkedSeconds.add(walk);
 
-            int bagMl = ThreadLocalRandom.current().nextInt(
+            int bagMl = random.nextInt(
                     Math.min(bagMinMl, bagMaxMl), Math.max(bagMinMl, bagMaxMl) + 1);
             ObjectNode body = http.mapper().createObjectNode();
             body.put("eventId", t.eventId);

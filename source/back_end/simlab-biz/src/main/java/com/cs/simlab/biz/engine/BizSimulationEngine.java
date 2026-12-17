@@ -59,7 +59,7 @@ public class BizSimulationEngine {
 
     private final List<Session> sessions = new CopyOnWriteArrayList<>();
     private final AtomicInteger sessionCursor = new AtomicInteger();
-    private final Random random = new Random();
+    private final Random random;
 
     /** 主账号（系统管理员）登录态：只读查询和没有业务岗位可用时兜底，不参与业务写操作。 */
     private volatile Session baseSession;
@@ -73,6 +73,7 @@ public class BizSimulationEngine {
     public BizSimulationEngine(BizSimProperties props, List<Scenario> scenarios) {
         this.props = props;
         this.scenarios = scenarios;
+        this.random = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
         this.http = new JsonHttp(props.getBaseUrl());
         this.auth = new AuthClient(http);
         this.runner = new ScenarioRunner(http, metrics);

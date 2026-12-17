@@ -2,14 +2,9 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 急诊动线的节拍器：每 {@code tick-seconds} 叫一次 {@link EmergencyService#sweep()}。
@@ -24,12 +19,12 @@ public class EmergencyWatch {
 
     private final EmergencyService emergencyService;
     private final BizSimProperties props;
+    private final SimTickScheduler ticker;
 
-    private ScheduledExecutorService worker;
-
-    public EmergencyWatch(EmergencyService emergencyService, BizSimProperties props) {
+    public EmergencyWatch(EmergencyService emergencyService, BizSimProperties props, SimTickScheduler ticker) {
         this.emergencyService = emergencyService;
         this.props = props;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -40,29 +35,17 @@ public class EmergencyWatch {
             return;
         }
         int tick = Math.max(10, cfg.getTickSeconds());
-        worker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-emergency");
-            t.setDaemon(true);
-            return t;
-        });
         // 首次延后两轮：进程刚起来岗位池还没登录，先让门诊链路把 init 走完
-        worker.scheduleWithFixedDelay(() -> {
+        ticker.registerFixed("emergency", tick * 2L, tick, () -> {
             try {
                 emergencyService.sweep();
             } catch (Exception e) {
                 log.debug("急诊动线巡检异常：{}", e.getMessage());
             }
-        }, tick * 2L, tick, TimeUnit.SECONDS);
+        });
         log.info("急诊动线已启用：每 {} 秒巡一次（在诊上限 {}，候诊 {} 秒 / 诊治 {} 秒 / 留观 {} 分钟）",
                 tick, cfg.getMaxInFlight(), cfg.getWaitSeconds(), cfg.getTreatSeconds(), cfg.getObserveMinutes());
         log.info("留观兜底巡查：留观超 {} 分钟开始收尾、超 {} 分钟强制给结论；启动首轮全量扫，之后每轮最多 {} 条",
                 cfg.getObserveOverdueMinutes(), cfg.getObserveHardStopMinutes(), cfg.getOverdueSweepPerRound());
-    }
-
-    @PreDestroy
-    public void stop() {
-        if (worker != null) {
-            worker.shutdownNow();
-        }
     }
 }

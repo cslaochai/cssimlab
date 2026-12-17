@@ -69,7 +69,7 @@ public class JourneyService {
     private final java.util.Set<String> boundDevices = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private boolean bindStateReady;
     private final MetricsRegistry metrics = new MetricsRegistry();
-    private final Random random = new Random();
+    private final Random random;
     /** 留痕持久化：实例/环节落 hn_simlab；留痕库不可用时不影响仿真主流程。 */
     private SimPersistService persist;
 
@@ -126,6 +126,7 @@ public class JourneyService {
     public JourneyService(BizSimProperties props, DevicePlatformEngine devices) {
         this.props = props;
         this.devices = devices;
+        this.random = new Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed());
         this.http = new JsonHttp(props.getBaseUrl());
         this.auth = new AuthClient(http);
         this.insurance = new MssInsuranceClient(props.getInsurance());
@@ -523,7 +524,7 @@ public class JourneyService {
         com.cs.simlab.biz.journey.CertSeeder seeder =
                 new com.cs.simlab.biz.journey.CertSeeder(http, cfg.getSignPin(), caApprover);
         com.cs.simlab.biz.journey.InpatientDayScenarios day =
-                new com.cs.simlab.biz.journey.InpatientDayScenarios(http, pool, seeder, cfg.getSignPin(), insurance);
+                new com.cs.simlab.biz.journey.InpatientDayScenarios(http, pool, seeder, cfg.getSignPin(), insurance, props);
 
         java.util.List<Map<String, Object>> runs = new ArrayList<>();
         int ok = 0;

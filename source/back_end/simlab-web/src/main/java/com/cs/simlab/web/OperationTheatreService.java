@@ -890,7 +890,45 @@ public class OperationTheatreService {
             throw new IllegalStateException("排台被拒：" + scheduled.message());
         }
 
-        // ③ 术前核对（四项必核项）
+        // ③ 医务科审批：排台只是占位（OCCUPIED），审批通过才能定版
+        approveApply(applyId);
+
+        // ④ 排台定版：未定版的占位单不能做术前核对（HIS 定版才允许核对）
+        confirmSchedule(token, applyId);
+
+        // ⑤ 术前核对（四项必核项）
+        preopCheck(token, applyId);
+        log.info("已排台 applyId={} {} {}~{} {} {} 主刀={}", applyId, admission.path("patientName").asText(""),
+                start.format(HHMM), end.format(HHMM), room, t.name(),
+                team.getSurgeonName() == null ? "" : team.getSurgeonName());
+        return true;
+    }
+
+    /** 医务科审批通过（approvalLevel=2）：1~4 级台次都走医务科，四级手术本来就是必须到这一级。 */
+    private void approveApply(long applyId) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("applyId", applyId);
+        body.put("approvalLevel", 2);
+        body.put("approveResult", 1);
+        body.put("opinion", "SIM 仿真：医务科审批通过");
+        CallResult r = http.post("/patient/inpatient/operationApply/approve", tokenOf("approver"), body.toString());
+        if (r.bizCode() != 200 && !String.valueOf(r.message()).contains("已通过")) {
+            throw new IllegalStateException("审批被拒：" + r.message());
+        }
+    }
+
+    /** 排台定版：把占位转成对外承诺（发通知单、备台的前置）。 */
+    private void confirmSchedule(String token, long applyId) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("applyId", applyId);
+        CallResult r = http.post("/patient/inpatient/operationApply/confirmSchedule", token, body.toString());
+        if (r.bizCode() != 200 && !String.valueOf(r.message()).contains("已定版")) {
+            throw new IllegalStateException("排台定版被拒：" + r.message());
+        }
+    }
+
+    /** 术前核对（四项必核项）。 */
+    private void preopCheck(String token, long applyId) {
         ObjectNode check = http.mapper().createObjectNode();
         check.put("applyId", applyId);
         check.put("checkItems", "1,2,3,4");
@@ -899,10 +937,35 @@ public class OperationTheatreService {
         if (checked.bizCode() != 200) {
             throw new IllegalStateException("术前核对被拒：" + checked.message());
         }
-        log.info("已排台 applyId={} {} {}~{} {} {} 主刀={}", applyId, admission.path("patientName").asText(""),
-                start.format(HHMM), end.format(HHMM), room, t.name(),
-                team.getSurgeonName() == null ? "" : team.getSurgeonName());
-        return true;
+    }
+
+    /**
+     * 「已排期」但还停在占位/待审批的台：先补审批 → 定版 → 术前核对，补完返回 true 接着按计划时段推进。
+     * 隔天还没定版的单前一天就已经被 HIS 释放回待排期，所以这里只处理当天排上台的占位单。
+     */
+    private boolean promoteScheduled(String token, long applyId, JsonNode row) {
+        try {
+            int approval = row.path("approvalStatus").asInt(0);
+            if (approval == 3) {
+                return false; // 已驳回：得申请人改单重提，仿真不代做
+            }
+            if (approval == 0) {
+                approveApply(applyId);
+            }
+            if (row.path("scheduleStage").asInt(0) == 1) {
+                confirmSchedule(token, applyId);
+            }
+            preopCheck(token, applyId);
+            log.info("补审批/定版并完成术前核对 applyId={} {} {}", applyId,
+                    row.path("patientName").asText(""), row.path("plannedOperationName").asText(""));
+            return true;
+        } catch (Exception e) {
+            failed.increment();
+            failUntil.put(applyId, System.currentTimeMillis() + 5 * 60_000L);
+            lastError = e.getMessage();
+            log.warn("已排期台次补推进失败 applyId={}：{}", applyId, e.getMessage());
+            return false;
+        }
     }
 
     /**
@@ -974,6 +1037,16 @@ public class OperationTheatreService {
                     ensureAnesthesiaDocs(token, applyId, r, started);
                 }
                 continue;
+            }
+            if (status == 1) {
+                // 已排期但还停在占位/待审批（审批、定版没走完）：补审批→定版→核对，当轮接着按计划时段推进
+                if (cooling(applyId)) {
+                    continue;
+                }
+                if (!promoteScheduled(token, applyId, r)) {
+                    continue;
+                }
+                status = 2;
             }
             if (status != 2) {           // 只推进「术前核对完成」的台；待排期/已取消/已完成都不碰
                 continue;

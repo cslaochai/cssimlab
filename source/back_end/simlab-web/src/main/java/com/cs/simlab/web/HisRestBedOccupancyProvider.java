@@ -104,6 +104,7 @@ public class HisRestBedOccupancyProvider implements BedOccupancyProvider {
             ensureLogin();
             Set<String> wards = loadWardNames();
             Map<String, Set<String>> occupied = loadOccupiedBeds();
+            mergeIcuOccupied(occupied);
             if (wards.isEmpty()) {
                 // 病区主数据都取不到，位置无法解析，宁可保持上一份/未知，也不拿空集合误判全院空床
                 logWarnThrottled("病区清单为空，本轮不更新床垫门禁");
@@ -178,6 +179,46 @@ public class HisRestBedOccupancyProvider implements BedOccupancyProvider {
             page++;
         }
         return out;
+    }
+
+    /**
+     * ICU 在科患者：普通在院名单（住院列表 wardName+bedNo）记的是患者原病房的床位，
+     * ICU 入科只落 biz_icu_stay，不改住院记录——不把在科 ICU 记录并进来，ICU 床的床垫/监护仪会被门禁误判空床待机。
+     * 取数失败只告警降级，不影响普通病区门禁。
+     */
+    private void mergeIcuOccupied(Map<String, Set<String>> occupied) {
+        try {
+            CallResult r = http.post("/patient/icu/stay/listPage", session.token(),
+                    "{\"status\":1,\"pageNum\":1,\"pageSize\":200}");
+            if ((r.bizCode() == 401 || r.bizCode() == 403) && session != null) {
+                invalidateSession();
+                ensureLogin();
+                r = http.post("/patient/icu/stay/listPage", session.token(),
+                        "{\"status\":1,\"pageNum\":1,\"pageSize\":200}");
+            }
+            if (!r.transportOk() || r.bizCode() != 200 || r.data() == null) {
+                throw new IllegalStateException("code=" + r.bizCode() + " " + r.message());
+            }
+            JsonNode records = r.data().path("records");
+            if (!records.isArray()) {
+                return;
+            }
+            int n = 0;
+            for (JsonNode s : records) {
+                String wardName = s.path("wardName").asText("");
+                String bedNo = normBed(s.path("bedNo").asText(""));
+                if (wardName.isBlank() || bedNo.isBlank()) {
+                    continue;
+                }
+                occupied.computeIfAbsent(wardName, k -> new HashSet<>()).add(bedNo);
+                n++;
+            }
+            if (n > 0) {
+                log.debug("ICU 在科门禁并入 {} 张 ICU 床", n);
+            }
+        } catch (Exception e) {
+            logWarnThrottled("刷新 ICU 在科门禁失败（ICU 床暂按空床处理）：" + e.getMessage());
+        }
     }
 
     private synchronized void ensureLogin() {

@@ -45,6 +45,8 @@ public final class SettlementScenarios {
     private final JsonHttp http;
     private final RolePool pool;
     private final EdgeScenarios edge;
+    /** 收费台扫码收款（HIS → chaipay → HIS）；住院中途结算收款优先走它，失败回退现金。 */
+    private final ChaipayPayer qrPayer;
 
     /** 造数失败的具体原因，别让「找不到空床」盖住 403/接口改名的真实问题。 */
     private String lastReason = "";
@@ -66,6 +68,7 @@ public final class SettlementScenarios {
         this.http = http;
         this.pool = pool;
         this.edge = edge;
+        this.qrPayer = new ChaipayPayer(props, http, null);
     }
 
     public List<Map<String, Object>> runAll() {
@@ -219,9 +222,20 @@ public final class SettlementScenarios {
             if (payable.compareTo(new BigDecimal("600")) != 0) {
                 return "FAIL:中途结算应缴 " + payable + "，记账合计应为 600";
             }
-            CallResult paid = pay(cashier, billId, payable);
-            if (paid.bizCode() != 200) {
-                return "FAIL:中途结算收款失败：" + paid.message();
+            boolean paidOk = false;
+            if (qrPayer.enabled()) {
+                ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+                if (qr.booked()) {
+                    paidOk = true;
+                } else if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+                    return "FAIL:中途结算扫码已实收但 HIS 未落账：" + qr.reason();
+                }
+            }
+            if (!paidOk) {
+                CallResult paid = pay(cashier, billId, payable);
+                if (paid.bizCode() != 200) {
+                    return "FAIL:中途结算收款失败：" + paid.message();
+                }
             }
             int status = billStatus(cashier, billId);
             if (status != 3) {

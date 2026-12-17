@@ -5,6 +5,8 @@ import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -145,12 +147,23 @@ public final class WardDayCharge {
     public static int chargeDay(JsonHttp http, RoleSession operator, long admissionId, long patientId,
                                 String patientNo, String patientName, Long deptId, String deptName,
                                 Long doctorId, String doctorName, int day, String remark) {
+        return chargeRows(http, operator, admissionId, patientId, patientNo, patientName, deptId, deptName,
+                doctorId, doctorName, day, null, basket(admissionId, day), remark);
+    }
+
+    /**
+     * 按给定费用行补记某一天费用；bookTime 非空时落到指定日期（补历史日缺失的日清单）。
+     */
+    public static int chargeRows(JsonHttp http, RoleSession operator, long admissionId, long patientId,
+                                 String patientNo, String patientName, Long deptId, String deptName,
+                                 Long doctorId, String doctorName, int day, LocalDateTime bookTime,
+                                 List<String[]> rows, String remark) {
         if (operator == null) {
             return 0;
         }
         long srcId = sourceId(admissionId, day);
         int ok = 0;
-        for (String[] row : basket(admissionId, day)) {
+        for (String[] row : rows) {
             ObjectNode body = http.mapper().createObjectNode();
             body.put("patientId", patientId);
             body.put("patientNo", patientNo == null ? "" : patientNo);
@@ -178,6 +191,9 @@ public final class WardDayCharge {
             body.put("sourceType", 8);
             body.put("sourceId", srcId);
             body.put("catalogType", Integer.parseInt(row[6]));
+            if (bookTime != null) {
+                body.put("bookTime", bookTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            }
             body.put("remark", remark);
             CallResult r = http.post("/charge/feeRecord/book", operator.token(), body.toString());
             if (r.bizCode() == 200) {

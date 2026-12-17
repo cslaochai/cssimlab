@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.persona.AllergyFactory;
 import com.cs.simlab.biz.persona.DeptProfile;
@@ -63,14 +64,17 @@ public final class InpatientWardActor {
     private final CertSeeder certSeeder;
     private final String signPin;
     private final MssInsuranceClient insurance;
+    /** 出院结算收款：医保结算后自付差额走 chaipay 扫码，失败再回退现金。 */
+    private final ChaipayPayer qrPayer;
 
     public InpatientWardActor(JsonHttp http, RolePool pool, CertSeeder certSeeder,
-                              String signPin, MssInsuranceClient insurance) {
+                              String signPin, MssInsuranceClient insurance, BizSimProperties props) {
         this.http = http;
         this.pool = pool;
         this.certSeeder = certSeeder;
         this.signPin = signPin == null || signPin.isBlank() ? "246813" : signPin;
         this.insurance = insurance;
+        this.qrPayer = new ChaipayPayer(props, http, null);
     }
 
     // ── 上下文快照 ──────────────────────────────────────────
@@ -308,22 +312,69 @@ public final class InpatientWardActor {
         si.add(item(10, diet[0], diet[1], "日", 1, "12.00", "qd", "口服"));
         si.add(item(4, "O2-NAS", "鼻导管吸氧 2L/min", "次", 1, "25.00", "qd", "吸入"));
 
+        // 按入院诊断入临床路径：入径记录推送到「医疗质量 → 临床路径」，第 1 天路径步骤同时作为入院当日临时医嘱开立
+        PathwayPlan.Plan pathway = PathwayPlan.resolve(http, doctor, ctx.admissionId, ctx.deptId,
+                ctx.diagnosisCode, admitAt.toLocalDate());
+        List<String[]> pathItems = new ArrayList<>();
+        if (pathway != null) {
+            Map<String, String[]> picked = new LinkedHashMap<>();
+            Map<String, Integer> qty = new LinkedHashMap<>();
+            for (PathwayPlan.Step step : pathway.steps) {
+                if (step.dayNo != 1) {
+                    continue;
+                }
+                String[] cat = PathwayPlan.catalog(step.itemCode);
+                if (cat == null) {
+                    continue;
+                }
+                picked.putIfAbsent(cat[0], cat);
+                qty.merge(cat[0], 1, Integer::sum);
+            }
+            for (Map.Entry<String, String[]> e : picked.entrySet()) {
+                String[] row = e.getValue().clone();
+                row[5] = String.valueOf(qty.getOrDefault(e.getKey(), 1));
+                pathItems.add(row);
+            }
+        }
+
         ObjectNode temp = http.mapper().createObjectNode();
         temp.put("admissionId", ctx.admissionId);
         temp.put("orderType", 2);
         temp.put("source", 1);
         temp.put("startTime", admitAt.plusMinutes(40).format(TS));
         temp.put("pin", signPin);
-        temp.put("remark", "入院当日检查与治疗");
+        temp.put("remark", pathway != null ? "入院当日按临床路径开立（" + pathway.pathwayName + " 第1天）" : "入院当日检查与治疗");
         ArrayNode ti = temp.putArray("items");
-        ti.add(item(3, "LAB-CBC", "血常规", "次", 1, "25.00", "once", "其他"));
-        ti.add(item(2, "IMG-CT-CHEST", "胸部 CT 平扫", "次", 1, "350.00", "once", "其他"));
-        ti.add(item(2, "ECG-12", "十二导联心电图", "次", 1, "30.00", "once", "其他"));
-        ObjectNode drug = item(1, "DRUG-NS500", "0.9% 氯化钠注射液", "瓶", 1, "45.00", "bid", "静滴");
-        drug.put("spec", "500ml");
-        drug.put("dosage", 500);
-        drug.put("dosageUnit", "ml");
-        ti.add(drug);
+        if (!pathItems.isEmpty()) {
+            for (String[] row : pathItems) {
+                int feeType = Integer.parseInt(row[2]);
+                int orderClass;
+                String route;
+                if (feeType == 2 || feeType == 3) {
+                    orderClass = 1;
+                    route = "口服";
+                } else if (feeType == 5) {
+                    orderClass = 2;
+                    route = "其他";
+                } else if (feeType == 6) {
+                    orderClass = 3;
+                    route = "其他";
+                } else {
+                    orderClass = 4;
+                    route = "其他";
+                }
+                ti.add(item(orderClass, row[0], row[1], row[4], Integer.parseInt(row[5]), row[3], "once", route));
+            }
+        } else {
+            ti.add(item(3, "LAB-CBC", "血常规", "次", 1, "25.00", "once", "其他"));
+            ti.add(item(2, "IMG-CT-CHEST", "胸部 CT 平扫", "次", 1, "350.00", "once", "其他"));
+            ti.add(item(2, "ECG-12", "十二导联心电图", "次", 1, "30.00", "once", "其他"));
+            ObjectNode drug = item(1, "DRUG-NS500", "0.9% 氯化钠注射液", "瓶", 1, "45.00", "bid", "静滴");
+            drug.put("spec", "500ml");
+            drug.put("dosage", 500);
+            drug.put("dosageUnit", "ml");
+            ti.add(drug);
+        }
 
         CallResult s = http.post("/patient/inpatient/order/save", doctor.token(), standing.toString());
         if (s.bizCode() != 200) {
@@ -520,13 +571,35 @@ public final class InpatientWardActor {
             return StageResult.fail(STAGE_SETTLED, "住院结算失败：" + s.message(), s);
         }
         long billId = s.data().path("id").asLong(0);
-        if (ctx.insured && billId > 0) {
-            // 医保接口是 POST，且要 finance:insurance:edit（收费员没有），必须走医保结算员会话
-            RoleSession insurance = pool.one("insurance");
-            if (insurance != null) {
-                CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, insurance.token(), "{}");
-                if (pre.bizCode() == 200) {
-                    http.post("/charge/insurance/formalSettle?billId=" + billId, insurance.token(), "{}");
+        Map<String, Object> payment = new LinkedHashMap<>();
+        if (billId > 0) {
+            boolean insuredSettled = false;
+            if (ctx.insured) {
+                // 医保接口是 POST，且要 finance:insurance:edit（收费员没有），必须走医保结算员会话
+                RoleSession insurance = pool.one("insurance");
+                if (insurance != null) {
+                    CallResult pre = http.post("/charge/insurance/preSettle?billId=" + billId, insurance.token(), "{}");
+                    if (pre.bizCode() == 200) {
+                        CallResult formal = http.post("/charge/insurance/formalSettle?billId=" + billId,
+                                insurance.token(), "{}");
+                        insuredSettled = formal.bizCode() == 200;
+                    }
+                }
+            }
+            // 医保 2201/2301 后的个人自付差额（或自费患者整单）走收费台扫码：HIS 出码 → chaipay 付款 → HIS 入账
+            payment = collectRemainder(cashier, billId, ctx.insured ? "医保后个人自付差额" : "出院结算应缴");
+            if (insuredSettled && ctx.insured) {
+                // 医保清单本地结算 → 出院报销报盘（2304），让医保平台侧也有这条出院结算的报盘记录
+                RoleSession insurance = pool.one("insurance");
+                long settlementId = findInsuranceSettlement(insurance, ctx.patientId, billId);
+                if (settlementId > 0) {
+                    CallResult st = http.post("/charge/settlement/settle?id=" + settlementId,
+                            insurance.token(), "{}");
+                    if (st.bizCode() == 200) {
+                        CallResult up = http.post("/charge/settlement/upload?id=" + settlementId,
+                                insurance.token(), "{}");
+                        payment.put("insuranceDeclared", up.bizCode() == 200);
+                    }
                 }
             }
         }
@@ -547,9 +620,83 @@ public final class InpatientWardActor {
         if (d.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);
         }
+        // 出院后结束在径记录，路径统计落到已完成（失败不阻断出院）
+        try {
+            PathwayPlan.finish(http, doctor, ctx.admissionId);
+        } catch (Exception e) {
+            log.warn("[ward] 结束临床路径失败 admissionId={}: {}", ctx.admissionId, e.getMessage());
+        }
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("billId", billId);
+        extra.putAll(payment);
         return StageResult.pass(STAGE_DISCHARGED, "结算完成，已办理出院并释放床位", extra);
+    }
+
+    /**
+     * 收住院结算账单剩余应缴：出码→chaipay 付款→HIS 查单入账；码没付出去才回退现金。
+     * 返回给留痕的收款摘要（payMode/payNo/selfPay/note）。
+     */
+    private Map<String, Object> collectRemainder(RoleSession cashier, long billId, String label) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        BigDecimal remain = qrPayer.remainingDue(cashier, billId);
+        if (remain == null) {
+            out.put("payMode", "未收");
+            out.put("note", "回读账单待缴额失败");
+            return out;
+        }
+        out.put("selfPay", remain);
+        if (remain.signum() <= 0) {
+            out.put("payMode", "已结清");
+            return out;
+        }
+        if (qrPayer.enabled()) {
+            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+            if (qr.booked()) {
+                out.put("payMode", "扫码");
+                out.put("payNo", qr.payNo());
+                out.put("note", label + "：chaipay 扫码实收 " + remain);
+                return out;
+            }
+            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+                out.put("payMode", "扫码未落账");
+                out.put("payNo", qr.payNo());
+                out.put("note", qr.reason());
+                return out;
+            }
+            BigDecimal left = qrPayer.remainingDue(cashier, billId);
+            if (left != null) {
+                remain = left;
+            }
+            if (remain.signum() <= 0) {
+                out.put("payMode", "已结清");
+                return out;
+            }
+            out.put("qrReason", qr.reason());
+        }
+        CallResult p = qrPayer.payCash(cashier, billId, remain);
+        out.put("payMode", p.bizCode() == 200 ? "现金" : "收款失败");
+        if (p.bizCode() != 200) {
+            out.put("note", p.message());
+        }
+        return out;
+    }
+
+    /** 按患者反查医保清单 id（listPage 只支持患者/状态过滤，回报文里的 billId 对得上就取）。 */
+    private long findInsuranceSettlement(RoleSession insurance, long patientId, long billId) {
+        if (insurance == null) {
+            return 0;
+        }
+        CallResult page = http.get("/charge/settlement/listPage?patientId=" + patientId
+                + "&pageNum=1&pageSize=20", insurance.token());
+        if (page.bizCode() != 200) {
+            return 0;
+        }
+        for (JsonNode n : page.data().path("records")) {
+            if (n.path("billId").asLong(0) == billId) {
+                return n.path("id").asLong(0);
+            }
+        }
+        return 0;
     }
 
     // ── HIS 对账（只读）─────────────────────────────────────
@@ -573,18 +720,37 @@ public final class InpatientWardActor {
             return HisState.UNKNOWN;
         }
         JsonNode records = r.data().path("records");
-        boolean matched = false;
         if (records.isArray()) {
             for (JsonNode n : records) {
                 if (n.path("admissionId").asLong() == ctx.admissionId) {
-                    matched = true;
+                    // 列表里的科室和上下文不一致（患者被转科了）：先把上下文跟到当前科室
+                    long curDept = parseLong(n.path("deptId").asText("0"));
+                    if (curDept > 0 && curDept != ctx.deptId) {
+                        adoptDept(ctx, curDept,
+                                parseLong(n.path("wardId").asText("0")), n.path("wardName").asText(ctx.wardName),
+                                parseLong(n.path("bedId").asText("0")), n.path("bedNo").asText(ctx.bedNo),
+                                n.path("deptName").asText(ctx.deptName));
+                    }
                     int status = n.path("admitStatus").asInt(1);
                     return status == 0 ? HisState.DISCHARGED : HisState.IN_HOSPITAL;
                 }
             }
         }
-        if (matched) {
-            return HisState.IN_HOSPITAL;
+        // 原科室列表里没匹配到：先看是不是被转科了（HIS 按科室范围过滤，转入别科后在原科室就看不到了）。
+        // 是转科就跟随到转入科室再查一次，别把转走的患者当成「失联」兜底收尾。
+        if (followTransfer(ctx, nurse)) {
+            RoleSession nowNurse = pool.wardNurseFor(ctx.deptId);
+            if (nowNurse == null) {
+                nowNurse = nurse;
+            }
+            CallResult again = http.get("/patient/inpatient/listPage?admitStatus=1&pageNum=1&pageSize=200", nowNurse.token());
+            if (again.bizCode() == 200 && again.data().path("records").isArray()) {
+                for (JsonNode n : again.data().path("records")) {
+                    if (n.path("admissionId").asLong() == ctx.admissionId) {
+                        return n.path("admitStatus").asInt(1) == 0 ? HisState.DISCHARGED : HisState.IN_HOSPITAL;
+                    }
+                }
+            }
         }
         // 在院列表没匹配到：再按已出院口径查一次，区分「已出院」与「数据范围不可见/查无此单」。
         CallResult out = http.get("/patient/inpatient/listPage?admitStatus=0&pageNum=1&pageSize=200", nurse.token());
@@ -596,6 +762,98 @@ public final class InpatientWardActor {
             }
         }
         return HisState.NOT_FOUND;
+    }
+
+    /**
+     * 住院期间患者被转科：回读该住院单的转科记录，找到已接收（transferStatus=1）的转科单，
+     * 把上下文跟到转入科室/病区/床位/主管医师。
+     *
+     * <p>不跟随的话，原科室护士的在院列表里再也没有这位患者：状态机连查几轮查不到，
+     * 会把在院患者误判「失联」收尾，患者留在 HIS 里永远出不了院、床位也腾不出来。
+     *
+     * @return true 表示已把上下文更新到转入科室
+     */
+    private boolean followTransfer(WardContext ctx, RoleSession nurse) {
+        CallResult t = http.get("/patient/inpatient/transferRecord/listByAdmission?admissionId="
+                + ctx.admissionId, nurse.token());
+        if (t.bizCode() != 200) {
+            return false;
+        }
+        JsonNode data = t.data();
+        JsonNode rows = data.isArray() ? data : data.path("records");
+        if (!rows.isArray()) {
+            return false;
+        }
+        // 只看已接收、且转入科室不是当前上下文的转科单；多段转科取单据 id 最大的（最新一条）
+        long bestId = -1;
+        JsonNode latest = null;
+        for (JsonNode row : rows) {
+            if (row.path("transferStatus").asInt(-1) != 1) {
+                continue;
+            }
+            long toDeptId = parseLong(row.path("toDeptId").asText("0"));
+            long tid = parseLong(row.path("id").asText("0"));
+            if (toDeptId <= 0 || toDeptId == ctx.deptId) {
+                continue;
+            }
+            if (tid > bestId) {
+                bestId = tid;
+                latest = row;
+            }
+        }
+        if (latest == null) {
+            return false;
+        }
+        adoptDept(ctx,
+                parseLong(latest.path("toDeptId").asText("0")),
+                parseLong(latest.path("toWardId").asText("0")), latest.path("toWardName").asText(ctx.wardName),
+                parseLong(latest.path("toBedId").asText("0")), latest.path("toBedNo").asText(ctx.bedNo),
+                latest.path("toDeptName").asText(ctx.deptName));
+        return true;
+    }
+
+    /** 把住院上下文跟到患者当前科室：科室/病区/床位，以及转入科室的主管医师（和医师签名证书）。 */
+    private void adoptDept(WardContext ctx, long deptId, long wardId, String wardName,
+                           long bedId, String bedNo, String deptName) {
+        if (deptId <= 0 || deptId == ctx.deptId) {
+            return;
+        }
+        ctx.deptId = deptId;
+        if (deptName != null && !deptName.isBlank()) {
+            ctx.deptName = deptName;
+        }
+        if (wardId > 0) {
+            ctx.wardId = wardId;
+        }
+        if (wardName != null && !wardName.isBlank()) {
+            ctx.wardName = wardName;
+        }
+        if (bedId > 0) {
+            ctx.bedId = bedId;
+        }
+        if (bedNo != null && !bedNo.isBlank()) {
+            ctx.bedNo = bedNo;
+        }
+        ctx.note = "患者已转科至 " + ctx.deptName + "，住院上下文跟随 HIS 当前科室";
+        // 主管医师换成转入科室的医师：后续医嘱开立、出院诊断要落在本科室医师名下
+        RoleSession doctor = pool.loginDoctorForDept(deptId);
+        if (doctor != null) {
+            ctx.doctorId = doctor.employeeId();
+            ctx.doctorName = doctor.realName();
+            if (ctx.certReady && certSeeder != null) {
+                RoleSession itadmin = pool.one("itadmin");
+                if (itadmin != null) {
+                    try {
+                        ctx.certReady = certSeeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(),
+                                doctor.deptId(), "");
+                    } catch (Exception e) {
+                        log.debug("转科后新科室医师证书办理未就绪：{}", e.getMessage());
+                    }
+                }
+            }
+        }
+        log.info("住院仿真跟随转科：admissionId={} → 科室 {}（{} 病区 {} 床）",
+                ctx.admissionId, ctx.deptName, ctx.wardName, ctx.bedNo);
     }
 
     // ── 量表与项目 ──────────────────────────────────────────

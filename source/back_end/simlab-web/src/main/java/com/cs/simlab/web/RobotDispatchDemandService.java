@@ -23,7 +23,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -47,12 +46,14 @@ public class RobotDispatchDemandService {
 
     private final BizSimProperties props;
     private final SimPersistService persist;
+    private final SimTickScheduler ticker;
+    /** 固定种子：建单间隔与线路/发起人抽取可复现。 */
+    private final java.util.Random random;
     private JsonHttp http;
     private AuthClient auth;
     private Session session;
 
     private volatile boolean running;
-    private volatile Thread scheduler;
     private volatile Instant startedAt;
     /** 上一次快照的在途单数（待调度+已派单+配送中），给看板看。 */
     private volatile int lastInFlight;
@@ -78,9 +79,12 @@ public class RobotDispatchDemandService {
     /** 登录失败过的账号：不再逐单重试，免得每单一次登录风暴。 */
     private final Set<String> requesterDown = ConcurrentHashMap.newKeySet();
 
-    public RobotDispatchDemandService(BizSimProperties props, SimPersistService persist) {
+    public RobotDispatchDemandService(BizSimProperties props, SimPersistService persist,
+                                      SimTickScheduler ticker) {
         this.props = props;
         this.persist = persist;
+        this.ticker = ticker;
+        this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x2C9E7A13L);
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -93,7 +97,8 @@ public class RobotDispatchDemandService {
         BizSimProperties.RobotDispatch cfg = props.getRobotDispatch();
         running = true;
         startedAt = Instant.now();
-        scheduler = Thread.ofPlatform().name("robot-dispatch-scheduler").daemon(true).start(this::loop);
+        // 建单节拍登记到统一节拍器：每轮最多建一单，间隔由本轮返回值决定
+        ticker.registerAdaptive("robot-demand", 0, 30, this::demandTick);
         log.info("机器人需求发生器启动：建单间隔 {}-{}s、线路 {} 条、积压水位 ×{}",
                 cfg.getIntervalMinSeconds(), cfg.getIntervalMaxSeconds(),
                 cfg.getTrips().size(), cfg.getBacklogRatio());
@@ -102,55 +107,47 @@ public class RobotDispatchDemandService {
 
     public synchronized Map<String, Object> stop() {
         running = false;
-        Thread s = scheduler;
-        if (s != null) {
-            s.interrupt();
-        }
+        ticker.cancel("robot-demand");
         log.info("机器人需求发生器停止补单（已下行的任务继续走完）");
         return status();
     }
 
-    private void loop() {
+    /**
+     * 需求节拍：每轮看一次「待调度水位」，没超就建一单，返回距下一单的秒数（&lt;=0 收口）。
+     * 水位满了 10 秒后再看，建单异常 30 秒后重试，正常情况回建单间隔。
+     */
+    private long demandTick() {
         BizSimProperties.RobotDispatch cfg = props.getRobotDispatch();
-        try {
-            while (running) {
-                try {
-                    if (cfg.getTrips().isEmpty()) {
-                        log.warn("机器人配送线路池为空，本轮不建单");
-                        sleepSeconds(60);
-                        continue;
-                    }
-                    // 水位只看「待调度」队列深度，执行中的单不算积压：
-                    // 10 台车同时在跑是正常产能，不能因为它把造单停掉，否则跑完一波就断供。
-                    Board board = loadBoard();
-                    if (board != null && !board.hasRoom(cfg)) {
-                        skippedBacklog.increment();
-                        sleepSeconds(BOARD_RETRY_SECONDS);
-                        continue;
-                    }
-                    createOrder(pickTrip(cfg));
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception e) {
-                    failed.increment();
-                    addFailure("-", "建单异常", e.getClass().getSimpleName() + ": " + e.getMessage());
-                    log.warn("机器人需求发生器本轮异常：{}", e.getMessage());
-                    sleepSeconds(30);
-                }
-                int min = Math.max(1, cfg.getIntervalMinSeconds());
-                int max = Math.max(min, cfg.getIntervalMaxSeconds());
-                sleepSeconds(ThreadLocalRandom.current().nextInt(min, max + 1));
-            }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+        if (!running) {
+            return -1;
         }
-        log.info("机器人需求发生器调度器退出");
+        if (cfg.getTrips().isEmpty()) {
+            log.warn("机器人配送线路池为空，本轮不建单");
+            return 60;
+        }
+        try {
+            // 水位只看「待调度」队列深度，执行中的单不算积压：
+            // 10 台车同时在跑是正常产能，不能因为它把造单停掉，否则跑完一波就断供。
+            Board board = loadBoard();
+            if (board != null && !board.hasRoom(cfg)) {
+                skippedBacklog.increment();
+                return BOARD_RETRY_SECONDS;
+            }
+            createOrder(pickTrip(cfg));
+        } catch (Exception e) {
+            failed.increment();
+            addFailure("-", "建单异常", e.getClass().getSimpleName() + ": " + e.getMessage());
+            log.warn("机器人需求发生器本轮异常：{}", e.getMessage());
+            return 30;
+        }
+        int min = Math.max(1, cfg.getIntervalMinSeconds());
+        int max = Math.max(min, cfg.getIntervalMaxSeconds());
+        return random.nextInt(min, max + 1);
     }
 
     private BizSimProperties.RobotDispatch.Trip pickTrip(BizSimProperties.RobotDispatch cfg) {
         List<BizSimProperties.RobotDispatch.Trip> trips = cfg.getTrips();
-        return trips.get(ThreadLocalRandom.current().nextInt(trips.size()));
+        return trips.get(random.nextInt(trips.size()));
     }
 
     /** 向 HIS 建一单并自动派车；HIS 选不到空闲车时单据留在待调度队列，不算造单失败。 */
@@ -160,7 +157,7 @@ public class RobotDispatchDemandService {
         Requester requester = pickRequester();
 
         int priority = trip.getPriority();
-        if (isNight() && priority == 1 && ThreadLocalRandom.current().nextDouble() < cfg.getNightUrgentRatio()) {
+        if (isNight() && priority == 1 && random.nextDouble() < cfg.getNightUrgentRatio()) {
             priority = 3;
         }
 
@@ -256,7 +253,7 @@ public class RobotDispatchDemandService {
         if (alive.isEmpty()) {
             return new Requester(props.getUsername(), session);
         }
-        String username = alive.get(ThreadLocalRandom.current().nextInt(alive.size()));
+        String username = alive.get(random.nextInt(alive.size()));
         Session cached = requesterSessions.get(username);
         if (cached != null) {
             return new Requester(username, cached);
@@ -721,9 +718,5 @@ public class RobotDispatchDemandService {
 
     private static double round1(double v) {
         return Math.round(v * 10.0) / 10.0;
-    }
-
-    private void sleepSeconds(int sec) throws InterruptedException {
-        Thread.sleep(Math.max(1, sec) * 1000L);
     }
 }

@@ -59,6 +59,9 @@ public class BizSimProperties {
     /** 自动启动开几个循环 / 几个并发：loop 档下这就是「几个人同时在干活」。 */
     private int autoConcurrency = 4;
 
+    /** 业务侧随机种子：固定值让每次启动抽样序列一致（同一场演示可复现）；0 = 每次不同。 */
+    private long seed = 20260101L;
+
     /**
      * 岗位账号：全链路仿真要同时扮收费员、分诊护士、医生、药师、检验技师，
      * 一个账号只有一个岗位，光靠 admin 走不完全程。
@@ -111,6 +114,17 @@ public class BizSimProperties {
 
     /** 营养科链路：在院患者的筛查→膳食方案→营养科接收→订餐生成→配餐配送签收→会诊→月报，外加双向转诊。 */
     private Nutrition nutrition = new Nutrition();
+
+    /** ICU 专科监护链路：在院患者入 ICU → 按间隔登记床边监护记录 → 到点出科，让 ICU 看板与床边监护仪有活数据。 */
+    private IcuWatch icuWatch = new IcuWatch();
+
+    public IcuWatch getIcuWatch() {
+        return icuWatch;
+    }
+
+    public void setIcuWatch(IcuWatch icuWatch) {
+        this.icuWatch = icuWatch;
+    }
 
     /** 普通科间/药学/其他会诊闭环：按受邀科室账号接诊并出结论，只处理真实患者单据。 */
     private Consult consult = new Consult();
@@ -231,6 +245,17 @@ public class BizSimProperties {
         this.consult = consult;
     }
 
+    /** 转科闭环：转出科室医师发起申请，转入科室医师用本科室账号接收（或转出科室撤销）。 */
+    private Transfer transfer = new Transfer();
+
+    public Transfer getTransfer() {
+        return transfer;
+    }
+
+    public void setTransfer(Transfer transfer) {
+        this.transfer = transfer;
+    }
+
     public Emergency getEmergency() {
         return emergency;
     }
@@ -304,16 +329,17 @@ public class BizSimProperties {
     }
 
     /**
-     * 扫码收款分支：门诊缴费里按 pay-ratio 抽一部分走 chaipay 扫码，
-     * 剩余仍按现金收款——两种收款方式并存才是真实收费台的样子。
+     * 扫码收款：门诊缴费按 pay-ratio 抽一部分走「收费台出码 → chaipay 建单 → 买家付款 →
+     * 异步通知/查单入账」，剩余仍按现金收款——两种收款方式并存才是真实收费台的样子。
+     * 住院中途结算与出院结算（医保分账后的个人自付差额）默认一律先走扫码。
      */
     public static class Chaipay {
         /** 关掉就是纯现金收费，chaipay 侧不会有交易。 */
         private boolean enabled = true;
         /** chaipay 开放网关根地址（不含尾部斜杠）。 */
         private String gatewayUrl = "http://localhost:8099/openapi/chaipay";
-        /** 缴费走扫码的比例（0~1）。 */
-        private double payRatio = 0.25;
+        /** 门诊缴费走扫码的比例（0~1），扫码为主、现金兜底。 */
+        private double payRatio = 0.85;
         /** 出码后等 HIS 落账的轮询次数，每次间隔 400ms；默认盖过 HIS 的 5 秒查单节流。 */
         private int pollTimes = 15;
 
@@ -1723,6 +1749,14 @@ public class BizSimProperties {
         this.autoMinutes = autoMinutes;
     }
 
+    public long getSeed() {
+        return seed;
+    }
+
+    public void setSeed(long seed) {
+        this.seed = seed;
+    }
+
     public int getAutoConcurrency() {
         return autoConcurrency;
     }
@@ -2240,6 +2274,53 @@ public class BizSimProperties {
      * 护理巡视、执行计费，条件成熟才结算出院。这里按轮次推进：每轮扫在途实例，回读 HIS 住院列表
      * 对账，再按阶段与停留时长推下一步。编排上下文落仿真留痕库，业务事实以 HIS 为准。
      */
+    /**
+     * ICU 专科监护链路参数。
+     *
+     * <p>不另外造病人：从 HIS「可入科候选」里挑在院患者入 ICU，按间隔补床边监护记录，
+     * 满设定时长后按转归出科。ICU 床的床旁监护仪（MON-07..18）门禁认 ICU 在科记录，
+     * 有患者在科才会推遥测与波形。
+     */
+    public static class IcuWatch {
+        private boolean enabled = true;
+        private boolean auto = true;
+        private int firstDelaySeconds = 15;
+        private int tickSeconds = 60;
+        /** ICU 科室ID（重症医学科 19580050）。 */
+        private long deptId = 19580050L;
+        /** 在科患者目标上限。 */
+        private int maxInIcu = 4;
+        /** 每轮最多新收入科几位。 */
+        private int admitPerRound = 1;
+        /** 两次监护记录的最小间隔（秒）。 */
+        private int recordIntervalSeconds = 45;
+        /** 在科满多少分钟（仿真口径）后出科。 */
+        private int dischargeAfterMinutes = 90;
+        /** 单步失败冷却（分钟）。 */
+        private int cooldownMinutes = 10;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int v) { this.firstDelaySeconds = v; }
+        public int getTickSeconds() { return tickSeconds; }
+        public void setTickSeconds(int v) { this.tickSeconds = v; }
+        public long getDeptId() { return deptId; }
+        public void setDeptId(long deptId) { this.deptId = deptId; }
+        public int getMaxInIcu() { return maxInIcu; }
+        public void setMaxInIcu(int maxInIcu) { this.maxInIcu = maxInIcu; }
+        public int getAdmitPerRound() { return admitPerRound; }
+        public void setAdmitPerRound(int admitPerRound) { this.admitPerRound = admitPerRound; }
+        public int getRecordIntervalSeconds() { return recordIntervalSeconds; }
+        public void setRecordIntervalSeconds(int v) { this.recordIntervalSeconds = v; }
+        public int getDischargeAfterMinutes() { return dischargeAfterMinutes; }
+        public void setDischargeAfterMinutes(int v) { this.dischargeAfterMinutes = v; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int v) { this.cooldownMinutes = v; }
+    }
+
     public static class InpatientWard {
         /** 总开关：关掉不新收住院、不推进在院仿真患者。 */
         private boolean enabled = false;
@@ -2484,6 +2565,53 @@ public class BizSimProperties {
         /** 单步动作失败后的冷却（分钟）：同一单别每轮都撞同一个报错。 */
         private int cooldownMinutes = 15;
 
+        // ── 自动发起普通会诊申请（滚动造数，仅类别 1；营养会诊由营养链路发起） ──
+
+        /** 是否自动发起新的普通会诊申请（科内/科间/全院，由患者所在科室医师提交）。 */
+        private boolean applyEnabled = true;
+        /** 每天最多新发起多少张（自然日重置，防止刷屏）。 */
+        private int maxApplyPerDay = 60;
+        /** 单轮最多新发起几张（滚动补量，不一次全发完）。 */
+        private int maxApplyPerRound = 1;
+        /** 每轮发起一张的概率（0~1）：按 3 分钟一轮、0.15 约合每小时 3 张，页面全天有滚动数据。 */
+        private double applyChance = 0.15;
+        /** 单轮最多探测几个科室的在院名单（控制接口次数）。 */
+        private int maxDeptProbePerRound = 8;
+        /** 会诊范围比例：科内 / 全院；剩下的都按科间（科间是住院会诊最常见形态）。 */
+        private double inDeptRatio = 0.15;
+        private double wholeHospitalRatio = 0.15;
+        /** 急会诊占比（急会诊应答时限 10 分钟，接诊耗时另用更短区间）。 */
+        private double urgentRatio = 0.10;
+        /** 入院满多少分钟的患者才发起会诊：刚办完入院的患者先在本科处理。 */
+        private int minStayMinutes = 60;
+        /** 急会诊的接诊人工耗时（分钟，[最小, 最大]）：保证在 10 分钟时限内应答，不落成超时红单。 */
+        private int[] urgentAcceptDwellMinutes = {1, 3};
+        /** 每天每位患者最多被发起几次会诊（自然日）。 */
+        private int maxApplyPerPatientPerDay = 1;
+
+        public boolean isApplyEnabled() { return applyEnabled; }
+        public void setApplyEnabled(boolean applyEnabled) { this.applyEnabled = applyEnabled; }
+        public int getMaxApplyPerDay() { return maxApplyPerDay; }
+        public void setMaxApplyPerDay(int maxApplyPerDay) { this.maxApplyPerDay = maxApplyPerDay; }
+        public int getMaxApplyPerRound() { return maxApplyPerRound; }
+        public void setMaxApplyPerRound(int maxApplyPerRound) { this.maxApplyPerRound = maxApplyPerRound; }
+        public double getApplyChance() { return applyChance; }
+        public void setApplyChance(double applyChance) { this.applyChance = applyChance; }
+        public int getMaxDeptProbePerRound() { return maxDeptProbePerRound; }
+        public void setMaxDeptProbePerRound(int maxDeptProbePerRound) { this.maxDeptProbePerRound = maxDeptProbePerRound; }
+        public double getInDeptRatio() { return inDeptRatio; }
+        public void setInDeptRatio(double inDeptRatio) { this.inDeptRatio = inDeptRatio; }
+        public double getWholeHospitalRatio() { return wholeHospitalRatio; }
+        public void setWholeHospitalRatio(double wholeHospitalRatio) { this.wholeHospitalRatio = wholeHospitalRatio; }
+        public double getUrgentRatio() { return urgentRatio; }
+        public void setUrgentRatio(double urgentRatio) { this.urgentRatio = urgentRatio; }
+        public int getMinStayMinutes() { return minStayMinutes; }
+        public void setMinStayMinutes(int minStayMinutes) { this.minStayMinutes = minStayMinutes; }
+        public int[] getUrgentAcceptDwellMinutes() { return urgentAcceptDwellMinutes; }
+        public void setUrgentAcceptDwellMinutes(int[] urgentAcceptDwellMinutes) { this.urgentAcceptDwellMinutes = urgentAcceptDwellMinutes; }
+        public int getMaxApplyPerPatientPerDay() { return maxApplyPerPatientPerDay; }
+        public void setMaxApplyPerPatientPerDay(int maxApplyPerPatientPerDay) { this.maxApplyPerPatientPerDay = maxApplyPerPatientPerDay; }
+
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
         public boolean isAuto() { return auto; }
@@ -2502,6 +2630,81 @@ public class BizSimProperties {
         public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
         public int getMaxPerRound() { return maxPerRound; }
         public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 转科闭环：转出科室医师发起申请 → 转入科室医师用自己科室的账号接收（或转出科室撤销）。
+     *
+     * <p>转科是「两个科室两位医师」的事：申请单必须落在转出科室医师名下，接收必须落在
+     * 转入科室医师名下——HIS 按科室数据范围卡人，不能拿管理员或别科医生顶上。
+     * 按天滚动造数：每天补够日配额，单张单子走完「发起 → 等人工耗时 → 接收/撤销」。
+     */
+    public static class Transfer {
+        /** 总开关：关掉就不再发起、也不再处理待接收转科单。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：滚动发起新单、消化待接收单。 */
+        private int tickMinutes = 3;
+        /** 首轮延后（秒）：启动后先登岗位池，别一上来就空转。 */
+        private int firstDelaySeconds = 30;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每天最多发起多少张转科单（按自然日重置，防止一天刷出几百张）。 */
+        private int maxPerDay = 16;
+        /** 单轮最多新发起几张（滚动补量，不一次全发完）。 */
+        private int maxNewPerRound = 2;
+        /** 单轮最多拉几个科室的在院名单来找候选患者（控制接口次数）。 */
+        private int maxDeptProbePerRound = 10;
+        /** 单轮最多处理多少张待接收单（接收 + 撤销各计）。 */
+        private int maxAcceptPerRound = 8;
+        /** 入院满多少分钟才谈得上转科：刚办完入院的患者不动。 */
+        private int minStayMinutes = 60;
+        /** 发起后转入科室多久看到并接收（分钟，[最小, 最大]）；按单据 id 取定值，重启前后一致。 */
+        private int[] acceptDwellMinutes = {2, 10};
+        /** 待接收单里撤销的比例：床位被占/家属改主意/复查后暂不转，不是张张都能成。 */
+        private double cancelRatio = 0.12;
+        /** 待接收挂多久还没人接就由转出科室撤销（分钟），别一直挂着占患者。 */
+        private int overdueCancelMinutes = 120;
+        /** 普通转科里转入重症医学科的比例：重症床位是稀缺资源，带口子但不多。 */
+        private double icuInRatio = 0.06;
+        /** 会话最长空闲（分钟）：超过就先拿这个账号重登一次再动单，免拿过期 token 撞 401。 */
+        private int tokenRefreshMinutes = 20;
+        /** 单步动作失败后的冷却（分钟）：同一张单/同一位患者别每轮都撞同一个报错。 */
+        private int cooldownMinutes = 15;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxPerDay() { return maxPerDay; }
+        public void setMaxPerDay(int maxPerDay) { this.maxPerDay = maxPerDay; }
+        public int getMaxNewPerRound() { return maxNewPerRound; }
+        public void setMaxNewPerRound(int maxNewPerRound) { this.maxNewPerRound = maxNewPerRound; }
+        public int getMaxDeptProbePerRound() { return maxDeptProbePerRound; }
+        public void setMaxDeptProbePerRound(int maxDeptProbePerRound) { this.maxDeptProbePerRound = maxDeptProbePerRound; }
+        public int getMaxAcceptPerRound() { return maxAcceptPerRound; }
+        public void setMaxAcceptPerRound(int maxAcceptPerRound) { this.maxAcceptPerRound = maxAcceptPerRound; }
+        public int getMinStayMinutes() { return minStayMinutes; }
+        public void setMinStayMinutes(int minStayMinutes) { this.minStayMinutes = minStayMinutes; }
+        public int[] getAcceptDwellMinutes() { return acceptDwellMinutes; }
+        public void setAcceptDwellMinutes(int[] acceptDwellMinutes) { this.acceptDwellMinutes = acceptDwellMinutes; }
+        public double getCancelRatio() { return cancelRatio; }
+        public void setCancelRatio(double cancelRatio) { this.cancelRatio = cancelRatio; }
+        public int getOverdueCancelMinutes() { return overdueCancelMinutes; }
+        public void setOverdueCancelMinutes(int overdueCancelMinutes) { this.overdueCancelMinutes = overdueCancelMinutes; }
+        public double getIcuInRatio() { return icuInRatio; }
+        public void setIcuInRatio(double icuInRatio) { this.icuInRatio = icuInRatio; }
+        public int getTokenRefreshMinutes() { return tokenRefreshMinutes; }
+        public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }

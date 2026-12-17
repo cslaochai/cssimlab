@@ -2,14 +2,9 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 普通会诊闭环节拍器：启动先探一轮，之后每 N 分钟叫一次 {@link ConsultService#sweep()}。
@@ -32,14 +27,14 @@ public class ConsultWatch {
 
     private final ConsultService consultService;
     private final BizSimProperties props;
-
-    private volatile ScheduledExecutorService worker;
+    private final SimTickScheduler ticker;
     /** 启动阶段已追问次数：追问超限就按常规节拍走，别 20 秒一次一直空转。 */
     private volatile int bootPolled;
 
-    public ConsultWatch(ConsultService consultService, BizSimProperties props) {
+    public ConsultWatch(ConsultService consultService, BizSimProperties props, SimTickScheduler ticker) {
         this.consultService = consultService;
         this.props = props;
+        this.ticker = ticker;
     }
 
     @PostConstruct
@@ -53,53 +48,25 @@ public class ConsultWatch {
             log.info("普通会诊闭环已启用但不自动跑（consult.auto=false），只接受手动触发");
             return;
         }
-        ScheduledExecutorService w = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "cs-sim-consult-watch");
-            t.setDaemon(true);
-            return t;
-        });
-        worker = w;
         long first = Math.max(0, cfg.getFirstDelaySeconds());
-        w.schedule(this::tick, first, TimeUnit.SECONDS);
-        log.info("普通会诊闭环已启用：启动后 {} 秒先推一轮，岗位池未就绪每 {} 秒追问，之后每 {} 分钟巡一次（单轮最多 {} 条）",
-                first, Math.max(1, cfg.getPoolPollSeconds()), Math.max(1, cfg.getTickMinutes()), cfg.getMaxPerRound());
-    }
-
-    @PreDestroy
-    public void stop() {
-        ScheduledExecutorService w = worker;
-        if (w != null) {
-            w.shutdownNow();
-        }
-    }
-
-    /** 一轮：岗位池没就绪就短暂追问，就绪了才推状态机，下一轮按常规节拍排。 */
-    private void tick() {
-        BizSimProperties.Consult cfg = props.getConsult();
-        long next;
-        try {
-            if (!consultService.poolReady() && bootPolled < BOOT_POLLS) {
-                bootPolled++;
-                next = Math.max(1, cfg.getPoolPollSeconds());
-                log.debug("普通会诊闭环等岗位池就绪（第 {} 次追问）", bootPolled);
-            } else {
+        long tickSec = Math.max(1, cfg.getTickMinutes()) * 60L;
+        long pollSec = Math.max(1, cfg.getPoolPollSeconds());
+        ticker.registerAdaptive("consult", first, tickSec, () -> {
+            try {
+                if (!consultService.poolReady() && bootPolled < BOOT_POLLS) {
+                    bootPolled++;
+                    log.debug("普通会诊闭环等岗位池就绪（第 {} 次追问）", bootPolled);
+                    return pollSec;
+                }
                 bootPolled = 0;
                 consultService.sweep();
-                next = Math.max(1, cfg.getTickMinutes()) * 60L;
+            } catch (Exception e) {
+                bootPolled = 0;
+                log.debug("普通会诊闭环巡检异常：{}", e.getMessage());
             }
-        } catch (Exception e) {
-            bootPolled = 0;
-            log.debug("普通会诊闭环巡检异常：{}", e.getMessage());
-            next = Math.max(1, cfg.getTickMinutes()) * 60L;
-        }
-        scheduleNext(next);
-    }
-
-    private void scheduleNext(long delaySeconds) {
-        ScheduledExecutorService w = worker;
-        if (w == null || w.isShutdown()) {
-            return;
-        }
-        w.schedule(this::tick, Math.max(0, delaySeconds), TimeUnit.SECONDS);
+            return tickSec;
+        });
+        log.info("普通会诊闭环已启用：启动后 {} 秒先推一轮，岗位池未就绪每 {} 秒追问，之后每 {} 分钟巡一次（单轮最多 {} 条）",
+                first, pollSec, Math.max(1, cfg.getTickMinutes()), cfg.getMaxPerRound());
     }
 }

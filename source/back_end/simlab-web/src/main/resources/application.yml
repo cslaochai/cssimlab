@@ -191,8 +191,11 @@ cs-sim:
     password: admin123
     # 新患者随机参保概率（0~1）：抽中才在医保侧开户，未抽中按自费建档、不建医保账户。
     insured-ratio: 0.70
-    # 已参保者里职工医保占比，其余按居民医保登记（居民个账为 0，只有统筹）。
+    # 已参保者里险种拆分：商业医疗保险 / 公费医疗 各占一份，其余按职工/居民（employee-ratio 决定）。
+    # 商业医疗不进统筹、公费无个账，两者在医保侧的个账余额恒为 0。
     employee-ratio: 0.65
+    commercial-ratio: 0.12
+    free-medical-ratio: 0.08
     employee-account-min: 1500
     employee-account-max: 8000
     region: 长沙市

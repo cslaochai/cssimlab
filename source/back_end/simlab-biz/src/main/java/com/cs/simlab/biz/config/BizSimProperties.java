@@ -1349,7 +1349,14 @@ public class BizSimProperties {
         private double insuredRatio = 0.70;
         /** 职工医保占比（仅在已决定参保的人里拆分），剩下的按居民医保登记（居民个账为 0，只有统筹）。 */
         private double employeeRatio = 0.65;
-        /** 职工个账开户初始余额区间（元）；居民恒为 0。 */
+        /**
+         * 已参保人群里商业医疗保险占比（HIS 费别 0-商业医疗保险）：不进医保统筹、无个账，
+         * 登记到医保侧只为让 HIS 结算能核到参保档案并按「商业医疗保险」费别出账。
+         */
+        private double commercialRatio = 0.12;
+        /** 已参保人群里公费医疗占比（HIS 费别 4-公费医疗）：无个账，按公费政策报销。 */
+        private double freeMedicalRatio = 0.08;
+        /** 职工个账开户初始余额区间（元）；居民/公费/商业恒为 0。 */
         private int employeeAccountMin = 1500;
         private int employeeAccountMax = 8000;
         /** 参保地。 */
@@ -1401,6 +1408,22 @@ public class BizSimProperties {
 
         public void setEmployeeRatio(double employeeRatio) {
             this.employeeRatio = employeeRatio;
+        }
+
+        public double getCommercialRatio() {
+            return commercialRatio;
+        }
+
+        public void setCommercialRatio(double commercialRatio) {
+            this.commercialRatio = commercialRatio;
+        }
+
+        public double getFreeMedicalRatio() {
+            return freeMedicalRatio;
+        }
+
+        public void setFreeMedicalRatio(double freeMedicalRatio) {
+            this.freeMedicalRatio = freeMedicalRatio;
         }
 
         public int getEmployeeAccountMin() {

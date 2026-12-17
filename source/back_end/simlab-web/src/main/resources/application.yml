@@ -975,6 +975,12 @@ cs-sim:
     draft-watch-minutes: 5
     draft-watch-max-per-sweep: 5      # 一轮最多办 5 份，积压慢慢消化，别一次清空刷屏
     draft-watch-cooldown-minutes: 30  # 同一份失败后冷却 30 分钟，避免每轮撞同一个报错
+    # 危急值闭环办理：HIS 里待接收/已接收未处置的危急值由池内临床持权账号（优先临床药师，缺岗退回检验技师）
+    # 真实调接收、处置接口闭环，待办留痕由 HIS 落账，仿真侧只写观察台留痕。
+    critical-value-watch: true
+    critical-value-watch-minutes: 5
+    critical-value-watch-max-per-sweep: 5
+    critical-value-watch-cooldown-minutes: 30
 
     # 医生签名 PIN（不能是系统初始口令 123456，HIS 会拒签）
     sign-pin: "246813"

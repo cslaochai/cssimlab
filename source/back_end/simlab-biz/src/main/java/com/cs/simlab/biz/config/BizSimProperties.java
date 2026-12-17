@@ -825,6 +825,18 @@ public class BizSimProperties {
         /** 同一份草稿办理失败后的冷却（分钟）：别每轮都撞同一个报错。 */
         private int draftWatchCooldownMinutes = 30;
 
+        /**
+         * 危急值闭环办理：每轮把 HIS 里待接收/已接收未处置的危急值捞出来，由池内临床持权账号真实调
+         * 接收与处置接口闭环，待办闭环由 HIS 落账。观察台只读，不暴露手动按钮。
+         */
+        private boolean criticalValueWatch = true;
+        /** 危急值巡检间隔（分钟）。 */
+        private int criticalValueWatchMinutes = 5;
+        /** 一轮最多处置几条：积压慢慢消化，避免一次清空刷屏。 */
+        private int criticalValueWatchMaxPerSweep = 5;
+        /** 同一条危急值办理失败后的冷却（分钟）。 */
+        private int criticalValueWatchCooldownMinutes = 30;
+
         /** 进程起来自动开启门诊链路（默认开）：排班、挂号、接诊不断档，不用上看板点。 */
         private boolean autoStart = true;
         /** 门诊链路并发：>1 走压测节奏（每位患者走完立刻接下一个），=1 按门诊来诊间隔排队。 */
@@ -1135,6 +1147,22 @@ public class BizSimProperties {
         public int getDraftWatchCooldownMinutes() { return draftWatchCooldownMinutes; }
 
         public void setDraftWatchCooldownMinutes(int draftWatchCooldownMinutes) { this.draftWatchCooldownMinutes = draftWatchCooldownMinutes; }
+
+        public boolean isCriticalValueWatch() { return criticalValueWatch; }
+
+        public void setCriticalValueWatch(boolean criticalValueWatch) { this.criticalValueWatch = criticalValueWatch; }
+
+        public int getCriticalValueWatchMinutes() { return criticalValueWatchMinutes; }
+
+        public void setCriticalValueWatchMinutes(int criticalValueWatchMinutes) { this.criticalValueWatchMinutes = criticalValueWatchMinutes; }
+
+        public int getCriticalValueWatchMaxPerSweep() { return criticalValueWatchMaxPerSweep; }
+
+        public void setCriticalValueWatchMaxPerSweep(int criticalValueWatchMaxPerSweep) { this.criticalValueWatchMaxPerSweep = criticalValueWatchMaxPerSweep; }
+
+        public int getCriticalValueWatchCooldownMinutes() { return criticalValueWatchCooldownMinutes; }
+
+        public void setCriticalValueWatchCooldownMinutes(int criticalValueWatchCooldownMinutes) { this.criticalValueWatchCooldownMinutes = criticalValueWatchCooldownMinutes; }
 
         public Long getDrugId() {
             return drugId;

@@ -92,6 +92,10 @@ public class JourneyService {
     private volatile DraftOverdueSweeper draftSweeper;
     /** 最近一轮催办办理汇总，看板只读展示。 */
     private volatile Map<String, Object> lastDraftWatch = Map.of();
+    /** 危急值闭环办理器；首次巡检时按当时的岗位池建一次。 */
+    private volatile com.cs.simlab.biz.journey.CriticalValueSweeper criticalValueSweeper;
+    /** 最近一轮危急值办理汇总，看板只读展示。 */
+    private volatile Map<String, Object> lastCriticalValueWatch = Map.of();
     /** 护理排班仿真；首次触发时建一次，之后复用同一批已登录的排班账号。 */
     private volatile NurseRosterService nurseRoster;
     /** 全院总值班仿真；同样懒建，四条线各用各的归口账号。 */
@@ -1467,6 +1471,68 @@ public class JourneyService {
         }
     }
 
+    /** 危急值闭环办理：用池内临床持权账号把 HIS 里待接收/已接收未处置的危急值接收并处置闭环。 */
+    public Map<String, Object> sweepCriticalValues() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        com.cs.simlab.biz.journey.CriticalValueSweeper sweeper = this.criticalValueSweeper;
+        if (sweeper == null) {
+            sweeper = new com.cs.simlab.biz.journey.CriticalValueSweeper(props, http, current);
+            this.criticalValueSweeper = sweeper;
+        }
+        try {
+            com.cs.simlab.biz.journey.CriticalValueSweeper.Report report = sweeper.sweep();
+            recordCriticalValueWatch(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("handled", report.handled());
+            m.put("failed", report.failed());
+            m.put("skippedCount", report.skippedCount());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            lastCriticalValueWatch = m;
+            return m;
+        } catch (Exception e) {
+            log.warn("危急值闭环办理失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 危急值办理结果写留痕：观察台按 CRITICAL_VALUE 实例回看。 */
+    private void recordCriticalValueWatch(com.cs.simlab.biz.journey.CriticalValueSweeper.Report report) {
+        if (persist == null || !report.moved()) {
+            return;
+        }
+        try {
+            int failed = report.failed();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "CRITICAL_VALUE", "危急值接收处置", null, null, null, null, null, null,
+                    "危急值办理", null, "CRITICAL_VALUE:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (com.cs.simlab.biz.journey.CriticalValueSweeper.Action a : report.actions()) {
+                String title = "危急值 " + a.criticalNo() + " · " + a.patientName() + " · " + a.itemName();
+                steps.add(new SimPersistService.StepRecord(
+                        title, a.handlerName(), a.path(), a.httpStatus(), a.bizCode(),
+                        a.ok(), a.ms(), a.result()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "危急值办理", failed == 0 ? null : failed + " 条未办成", null,
+                    "待处理 " + report.scanned() + " 条，本轮办理 " + report.handled()
+                            + " 条，失败 " + report.failed() + " 条");
+            persist.bumpDaily("CRITICAL_VALUE", "total", 1, null);
+            persist.bumpDaily("CRITICAL_VALUE", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 危急值办理留痕失败: {}", e.getMessage());
+        }
+    }
+
     /** 设备实时快照（按类型过滤），看板与联调用。 */
     public List<Map<String, Object>> deviceSnapshot(String type) {
         List<Map<String, Object>> all = devices.snapshot();
@@ -1666,6 +1732,7 @@ public class JourneyService {
         m.put("metrics", metrics.snapshot());
         m.put("recentFailures", List.copyOf(recentFailures));
         m.put("draftWatch", lastDraftWatch);
+        m.put("criticalValueWatch", lastCriticalValueWatch);
         return m;
     }
 

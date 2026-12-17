@@ -135,7 +135,7 @@ public final class PathwayPlan {
      * 匹配不到返回 null（由调用方回退通用床日口径）。
      */
     public static Plan resolve(JsonHttp http, RoleSession doctor, long admissionId, long deptId,
-                               String diagnosisCode, LocalDate admitDate) {
+                               String diagnosisCode, String diagnosisName, LocalDate admitDate) {
         if (doctor == null || admissionId <= 0) {
             return null;
         }
@@ -150,7 +150,7 @@ public final class PathwayPlan {
             return active;
         }
         // 2. 匹配使用中模板
-        long pathwayId = matchPathway(http, doctor, deptId, diagnosisCode);
+        long pathwayId = matchPathway(http, doctor, deptId, diagnosisCode, diagnosisName);
         if (pathwayId <= 0) {
             return null;
         }
@@ -239,12 +239,14 @@ public final class PathwayPlan {
         return plan;
     }
 
-    private static long matchPathway(JsonHttp http, RoleSession doctor, long deptId, String diagnosisCode) {
+    private static long matchPathway(JsonHttp http, RoleSession doctor, long deptId,
+                                     String diagnosisCode, String diagnosisName) {
         CallResult r = http.get("/emr/pathway/activeSelectList" + (deptId > 0 ? "?deptId=" + deptId : ""), doctor.token());
         if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
             return 0;
         }
         String code = diagnosisCode == null ? "" : diagnosisCode.trim().toUpperCase();
+        String diag = diagnosisName == null ? "" : diagnosisName.trim();
         long bestId = 0;
         int bestScore = -1;
         for (JsonNode n : r.data()) {
@@ -253,16 +255,40 @@ public final class PathwayPlan {
                 continue;
             }
             String prefixes = text(n, "icd10Prefix");
-            if (prefixes.isBlank()) {
-                continue;
+            if (!code.isEmpty() && !prefixes.isBlank()) {
+                for (String raw : prefixes.split("[,，]")) {
+                    String p = raw.trim().toUpperCase();
+                    if (!p.isEmpty() && code.startsWith(p) && p.length() > bestScore) {
+                        bestScore = p.length();
+                        bestId = id;
+                    }
+                }
             }
-            if (code.isEmpty()) {
-                continue;
-            }
-            for (String raw : prefixes.split("[,，]")) {
-                String p = raw.trim().toUpperCase();
-                if (!p.isEmpty() && code.startsWith(p) && p.length() > bestScore) {
-                    bestScore = p.length();
+        }
+        if (bestId > 0) {
+            return bestId;
+        }
+        // 入院诊断未带 ICD 编码的历史数据：按诊断名称对路径模板名（去掉「临床路径」后缀与合并症括注）
+        if (diag.length() >= 2 && !diag.contains("待查")) {
+            int nameScore = -1;
+            for (JsonNode n : r.data()) {
+                long id = n.path("id").asLong(0);
+                if (id <= 0) {
+                    continue;
+                }
+                String pname = text(n, "pathwayName");
+                int cut = pname.indexOf('（');
+                if (cut > 0 && pname.indexOf("临床路径") > cut) {
+                    pname = pname.substring(0, cut);
+                }
+                if (pname.endsWith("临床路径")) {
+                    pname = pname.substring(0, pname.length() - 4);
+                }
+                pname = pname.trim();
+                int score = pname.equals(diag) ? 1000
+                        : (pname.startsWith(diag) || diag.startsWith(pname) ? 500 + Math.min(pname.length(), diag.length()) : -1);
+                if (score > nameScore) {
+                    nameScore = score;
                     bestId = id;
                 }
             }

@@ -314,7 +314,7 @@ public final class InpatientWardActor {
 
         // 按入院诊断入临床路径：入径记录推送到「医疗质量 → 临床路径」，第 1 天路径步骤同时作为入院当日临时医嘱开立
         PathwayPlan.Plan pathway = PathwayPlan.resolve(http, doctor, ctx.admissionId, ctx.deptId,
-                ctx.diagnosisCode, admitAt.toLocalDate());
+                ctx.diagnosisCode, ctx.diagnosisName, admitAt.toLocalDate());
         List<String[]> pathItems = new ArrayList<>();
         if (pathway != null) {
             Map<String, String[]> picked = new LinkedHashMap<>();

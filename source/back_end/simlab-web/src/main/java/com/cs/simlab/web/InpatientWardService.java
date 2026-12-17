@@ -241,6 +241,10 @@ public class InpatientWardService {
                 if (diagnosisCode.isBlank()) {
                     diagnosisCode = n.path("admitDiagnosisCode").asText("");
                 }
+                String diagnosisName = n.path("diagnosis").asText("");
+                if (diagnosisName.isBlank()) {
+                    diagnosisName = n.path("admitDiagnosisName").asText("");
+                }
                 // 已生成日清单的日期（按住院号查账，缺失的日期才补）
                 CallResult bill = http.get("/charge/inpatient/account/dailyBill?admissionId=" + admissionId
                         + "&beginDate=" + admitDate + "&endDate=" + todayDate, reader.token());
@@ -270,16 +274,16 @@ public class InpatientWardService {
                     doctor = pool.one("doctor");
                 }
                 PathwayPlan.Plan plan = PathwayPlan.resolve(http, doctor, admissionId, deptId,
-                        diagnosisCode, admitDate);
+                        diagnosisCode, diagnosisName, admitDate);
                 if (plan != null) {
                     pathEnrolled++;
                 }
-                patients++;
                 if (missing.isEmpty()) {
                     // 当日已有费用（如入院当日医嘱执行费）：不断言缺日，但已按路径入径
                     chargedToday.add(key);
                     continue;
                 }
+                patients++;
                 boolean allOk = true;
                 int gotTotal = 0;
                 for (LocalDate date : missing) {

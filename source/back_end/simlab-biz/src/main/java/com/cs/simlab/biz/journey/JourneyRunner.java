@@ -172,12 +172,26 @@ public final class JourneyRunner {
         }
 
         CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
-        if (!ok(created)) {
+        if (!ok(created) && created.message() != null && created.message().contains("已建档")) {
+            // HIS 是「一人一档」：这张身份证前几天来过了，再建就被按重复证件号挡回。
+            // 真实门诊里这就是窗口最常见的「调档」——按身份证把老档调出来接着走，不是失败。
+            CallResult matched = http.get("/patient/matchByIdCard?idCard="
+                    + java.net.URLEncoder.encode(s.idCard, java.nio.charset.StandardCharsets.UTF_8), cashier.token());
+            if (ok(matched) && matched.data() != null && matched.data().path("id").asLong() > 0) {
+                s.patientId = matched.data().path("id").asLong();
+                s.patientNo = matched.data().path("patientNo").asText("");
+                s.stage = "建档";
+                steps.add(new StepTrace("建档", true, 200, "调档复用既有患者档案", matched.elapsedMs()));
+            } else {
+                return fail(s, "建档", created.message());
+            }
+        } else if (!ok(created)) {
             return fail(s, "建档", created.message());
+        } else {
+            s.patientId = created.data().path("id").asLong();
+            s.patientNo = created.data().path("patientNo").asText("");
+            s.stage = "建档";
         }
-        s.patientId = created.data().path("id").asLong();
-        s.patientNo = created.data().path("patientNo").asText("");
-        s.stage = "建档";
         if (allergy.hasAllergy() && allergyNurse != null) {
             AllergyWriter.write(http, allergyNurse, s.patientId, allergy);
         }
@@ -950,7 +964,9 @@ public final class JourneyRunner {
      */
     private List<RoleSession> pickLabAuditors(RoleSession reportedBy) {
         List<RoleSession> out = new ArrayList<>();
-        for (String role : List.of("lab", "bloodbank", "medtech")) {
+        // lab2 是本科室第二位检验技师，排在前面：审核要求「同科室 + 有签名证书」，
+        // 跨科借人会被 HIS 按数据范围挡掉，没证书的人会被签名闸挡掉，顺序错了就是白撞。
+        for (String role : List.of("lab2", "lab", "medtech")) {
             for (RoleSession candidate : pool.all(role)) {
                 if (candidate == null) {
                     continue;
@@ -1066,15 +1082,21 @@ public final class JourneyRunner {
                 return null;
             }
             lastErr = audited.message();
-            // 证书类失败（未签发/已过期/未配密钥对）换个审核人还有救，其余失败原样上抛
-            if (lastErr != null && (lastErr.contains("签名证书") || lastErr.contains("证书"))) {
+            // 换人不解决问题的是业务校验（报告状态、项目不符等），原样上抛；
+            // 「没证书」「不在岗位数据范围」这两类换个审核人就有救，记下来换下一位。
+            boolean replaceable = lastErr != null
+                    && (lastErr.contains("证书") || lastErr.contains("数据范围"));
+            if (replaceable) {
                 noCertStaff.add(labAudit.realName());
-                log.warn("审核人 {} 无可用签名证书，换下一位：{}", labAudit.realName(), lastErr);
+                log.warn("审核人 {} 不可用（{}），换下一位", labAudit.realName(), lastErr);
                 continue;
             }
             return "审核：" + lastErr;
         }
-        return "审核：" + (lastErr == null ? "没有可用的审核人" : lastErr);
+        // 全院找不到能签这张报告的第二个检验医师：报告留成「待审核」，不把患者动线判死
+        steps.add(new StepTrace("审核报告", false, 0,
+                "跳过：没有可用的检验审核人（无证书或不在本科室数据范围）", 0));
+        return null;
     }
 
     private String runInspection(RoleSession inspection, RoleSession radiodoc, RoleSession radioaudit,

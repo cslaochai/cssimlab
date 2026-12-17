@@ -96,6 +96,10 @@ public class JourneyService {
     private volatile com.cs.simlab.biz.journey.CriticalValueSweeper criticalValueSweeper;
     /** 最近一轮危急值办理汇总，看板只读展示。 */
     private volatile Map<String, Object> lastCriticalValueWatch = Map.of();
+    /** 设备告警处理巡检器；首次巡检时按当时的岗位池建一次。 */
+    private volatile com.cs.simlab.biz.journey.DeviceAlarmSweeper deviceAlarmSweeper;
+    /** 最近一轮设备告警处理汇总，看板只读展示。 */
+    private volatile Map<String, Object> lastDeviceAlarmWatch = Map.of();
     /** 护理排班仿真；首次触发时建一次，之后复用同一批已登录的排班账号。 */
     private volatile NurseRosterService nurseRoster;
     /** 全院总值班仿真；同样懒建，四条线各用各的归口账号。 */
@@ -1533,6 +1537,69 @@ public class JourneyService {
         }
     }
 
+    /** 设备告警处理：用池内设备科岗位账号把 HIS 设备告警中心里待处理的告警走 handle 接口人工闭环。 */
+    public Map<String, Object> sweepDeviceAlarms() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        com.cs.simlab.biz.journey.DeviceAlarmSweeper sweeper = this.deviceAlarmSweeper;
+        if (sweeper == null) {
+            sweeper = new com.cs.simlab.biz.journey.DeviceAlarmSweeper(props, http, current);
+            this.deviceAlarmSweeper = sweeper;
+        }
+        try {
+            com.cs.simlab.biz.journey.DeviceAlarmSweeper.Report report = sweeper.sweep();
+            recordDeviceAlarmWatch(report);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("handled", report.handled());
+            m.put("failed", report.failed());
+            m.put("skippedCount", report.skippedCount());
+            m.put("skipped", report.skipped());
+            m.put("actions", report.actions());
+            lastDeviceAlarmWatch = m;
+            return m;
+        } catch (Exception e) {
+            log.warn("设备告警处理失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 设备告警处理结果写留痕：观察台按 DEVICE_ALARM 实例回看。 */
+    private void recordDeviceAlarmWatch(com.cs.simlab.biz.journey.DeviceAlarmSweeper.Report report) {
+        if (persist == null || !report.moved()) {
+            return;
+        }
+        try {
+            int failed = report.failed();
+            Long instanceId = persist.startInstance(new SimPersistService.InstanceCreate(
+                    "DEVICE_ALARM", "设备告警处理", null, null, null, null, null, null,
+                    "设备告警办理", null, "DEVICE_ALARM:" + System.currentTimeMillis(), null));
+            List<SimPersistService.StepRecord> steps = new ArrayList<>();
+            for (com.cs.simlab.biz.journey.DeviceAlarmSweeper.Action a : report.actions()) {
+                String title = "设备告警 " + (a.deviceNo().isBlank() ? a.deviceType() : a.deviceNo())
+                        + " · " + a.eventCodeText() + " · " + a.levelText();
+                steps.add(new SimPersistService.StepRecord(
+                        title, a.handlerName(), a.path(), a.httpStatus(), a.bizCode(),
+                        a.ok(), a.ms(), a.result()));
+            }
+            persist.appendSteps(instanceId, steps);
+            persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
+                    "设备告警办理", failed == 0 ? null : failed + " 条未办成", null,
+                    "待处理 " + report.scanned() + " 条，本轮处理 " + report.handled()
+                            + " 条，失败 " + report.failed() + " 条");
+            persist.bumpDaily("DEVICE_ALARM", "total", 1, null);
+            persist.bumpDaily("DEVICE_ALARM", failed == 0 ? "ok" : "bizError", 1, null);
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 设备告警处理留痕失败: {}", e.getMessage());
+        }
+    }
+
     /** 设备实时快照（按类型过滤），看板与联调用。 */
     public List<Map<String, Object>> deviceSnapshot(String type) {
         List<Map<String, Object>> all = devices.snapshot();
@@ -1733,6 +1800,7 @@ public class JourneyService {
         m.put("recentFailures", List.copyOf(recentFailures));
         m.put("draftWatch", lastDraftWatch);
         m.put("criticalValueWatch", lastCriticalValueWatch);
+        m.put("deviceAlarmWatch", lastDeviceAlarmWatch);
         return m;
     }
 

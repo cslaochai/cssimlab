@@ -439,6 +439,27 @@ cs-sim:
     urgent-accept-dwell-minutes: [1, 3]   # 急会诊接诊人工耗时（分钟内应答，不落成超时红单）
     max-apply-per-patient-per-day: 1      # 每位患者每天最多被发起几次会诊
 
+  # ───────────── 出院随访 → 满意度评价闭环 ─────────────
+  # 随访任务来自 HIS 按真实出院记录自动生成的计划（remark 带 G20-FUV: 前缀）。公卫医师岗位逐轮
+  # 消化几条「开始随访 → 完成随访」，完成时 HIS 自动发放满意度问卷（source_type=1 随访任务）；
+  # 门诊办岗位再按真人节奏推进发放单：标记已推送、回收答卷（少量低分自动转投诉）、标记拒答。
+  # 每天上限 24 条、每轮 2 条，慢慢把 HIS 里积压的出院随访任务跑成满意度数据。
+  followup-survey:
+    enabled: true                # 总开关
+    auto: true                   # 开机自动巡检
+    tick-minutes: 3              # 巡检间隔
+    first-delay-seconds: 45      # 启动后多少秒先探一轮
+    pool-poll-seconds: 20        # 岗位池还没登录完时的追问间隔
+    max-followup-per-round: 2    # 单轮最多完成几条随访
+    max-followup-per-day: 24     # 每天最多完成几条随访（自然日重置）
+    max-answer-per-round: 2      # 单轮最多回收几份答卷
+    max-push-per-round: 2        # 单轮最多标记几条已推送
+    max-refuse-per-round: 1      # 单轮最多标记几条拒答
+    new-dispatch-quiet-minutes: 15  # 刚发放的问卷先留在待推送，过一会儿再推
+    token-refresh-minutes: 20    # 会话空闲超过这个分钟数先重登再动单
+    low-score-ratio: 0.06        # 低分答卷占比（低于 60 分自动转投诉）
+    cooldown-minutes: 15         # 单步失败冷却
+
   # ───────────── 转科闭环：转出科室医师发起 → 转入科室医师接收（或转出科室撤销）─────────────
   # 转科是两个科室两套账号的事：申请用转出科室医师会话，接收用转入科室医师会话，各登各的。
   # 按天滚动造：每天补够日配额；单张单有真人耗时（发起后等几分钟转入科室才看到），
@@ -981,6 +1002,12 @@ cs-sim:
     critical-value-watch-minutes: 5
     critical-value-watch-max-per-sweep: 5
     critical-value-watch-cooldown-minutes: 30
+    # 设备告警处理：HIS 设备告警中心里待处理的告警由池内设备科岗位账号（asset）真实调
+    # /iot/event/handle 接口确认处理/忽略，处理人按登录人落账（HIS 侧不再自动归档）。
+    device-alarm-watch: true
+    device-alarm-watch-seconds: 20
+    device-alarm-watch-max-per-sweep: 10
+    device-alarm-watch-cooldown-seconds: 120
 
     # 医生签名 PIN（不能是系统初始口令 123456，HIS 会拒签）
     sign-pin: "246813"

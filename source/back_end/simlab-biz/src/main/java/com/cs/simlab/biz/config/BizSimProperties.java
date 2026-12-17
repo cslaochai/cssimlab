@@ -132,6 +132,9 @@ public class BizSimProperties {
     /** 普通科间/药学/其他会诊闭环：按受邀科室账号接诊并出结论，只处理真实患者单据。 */
     private Consult consult = new Consult();
 
+    /** 出院随访 → 满意度评价闭环：消化真实出院生成的随访任务，自动发放问卷并回收/推送/拒答。 */
+    private FollowupSurvey followupSurvey = new FollowupSurvey();
+
     /** 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡，跨轮次推进。 */
     private Emergency emergency = new Emergency();
 
@@ -254,6 +257,14 @@ public class BizSimProperties {
 
     public void setConsult(Consult consult) {
         this.consult = consult;
+    }
+
+    public FollowupSurvey getFollowupSurvey() {
+        return followupSurvey;
+    }
+
+    public void setFollowupSurvey(FollowupSurvey followupSurvey) {
+        this.followupSurvey = followupSurvey;
     }
 
     /** 转科闭环：转出科室医师发起申请，转入科室医师用本科室账号接收（或转出科室撤销）。 */
@@ -837,6 +848,18 @@ public class BizSimProperties {
         /** 同一条危急值办理失败后的冷却（分钟）。 */
         private int criticalValueWatchCooldownMinutes = 30;
 
+        /**
+         * 设备告警处理（设备告警中心人工闭环）：每轮把 HIS 里待处理（handledFlag=0）的设备告警捞出来，
+         * 由池内设备科岗位账号真实调 /iot/event/handle 接口确认处理/忽略，处理人由 HIS 按登录人落账。
+         */
+        private boolean deviceAlarmWatch = true;
+        /** 设备告警巡检间隔（秒）。 */
+        private int deviceAlarmWatchSeconds = 20;
+        /** 一轮最多处理几条：积压慢慢消化，避免一次清空刷屏。 */
+        private int deviceAlarmWatchMaxPerSweep = 10;
+        /** 同一条告警办理失败后的冷却（秒）。 */
+        private int deviceAlarmWatchCooldownSeconds = 120;
+
         /** 进程起来自动开启门诊链路（默认开）：排班、挂号、接诊不断档，不用上看板点。 */
         private boolean autoStart = true;
         /** 门诊链路并发：>1 走压测节奏（每位患者走完立刻接下一个），=1 按门诊来诊间隔排队。 */
@@ -1163,6 +1186,22 @@ public class BizSimProperties {
         public int getCriticalValueWatchCooldownMinutes() { return criticalValueWatchCooldownMinutes; }
 
         public void setCriticalValueWatchCooldownMinutes(int criticalValueWatchCooldownMinutes) { this.criticalValueWatchCooldownMinutes = criticalValueWatchCooldownMinutes; }
+
+        public boolean isDeviceAlarmWatch() { return deviceAlarmWatch; }
+
+        public void setDeviceAlarmWatch(boolean deviceAlarmWatch) { this.deviceAlarmWatch = deviceAlarmWatch; }
+
+        public int getDeviceAlarmWatchSeconds() { return deviceAlarmWatchSeconds; }
+
+        public void setDeviceAlarmWatchSeconds(int deviceAlarmWatchSeconds) { this.deviceAlarmWatchSeconds = deviceAlarmWatchSeconds; }
+
+        public int getDeviceAlarmWatchMaxPerSweep() { return deviceAlarmWatchMaxPerSweep; }
+
+        public void setDeviceAlarmWatchMaxPerSweep(int deviceAlarmWatchMaxPerSweep) { this.deviceAlarmWatchMaxPerSweep = deviceAlarmWatchMaxPerSweep; }
+
+        public int getDeviceAlarmWatchCooldownSeconds() { return deviceAlarmWatchCooldownSeconds; }
+
+        public void setDeviceAlarmWatchCooldownSeconds(int deviceAlarmWatchCooldownSeconds) { this.deviceAlarmWatchCooldownSeconds = deviceAlarmWatchCooldownSeconds; }
 
         public Long getDrugId() {
             return drugId;
@@ -3257,6 +3296,74 @@ public class BizSimProperties {
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
         public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
+    }
+
+    /**
+     * 出院随访 → 满意度评价闭环。
+     *
+     * <p>随访任务由 HIS 的定时任务按真实出院记录生成（remark 带 G20-FUV: 前缀）。仿真用公卫医师
+     * 岗位逐轮挑几条待随访任务走「开始随访 → 完成随访」，HIS 完成随访时自动发放满意度问卷；
+     * 再用门诊办岗位按真人节奏推进发放单：标记已推送、回收答卷（含少量低分自动转投诉）、
+     * 标记拒答。全程只走真实 HTTP 接口，不直连业务库。
+     */
+    public static class FollowupSurvey {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）。 */
+        private int tickMinutes = 3;
+        /** 启动后首轮延迟（秒）。 */
+        private int firstDelaySeconds = 45;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 单轮最多完成几条随访任务（慢节奏造数）。 */
+        private int maxFollowupPerRound = 2;
+        /** 每天最多完成几条随访任务（自然日重置）。 */
+        private int maxFollowupPerDay = 24;
+        /** 单轮最多回收几份答卷。 */
+        private int maxAnswerPerRound = 2;
+        /** 单轮最多标记几条已推送。 */
+        private int maxPushPerRound = 2;
+        /** 单轮最多标记几条拒答。 */
+        private int maxRefusePerRound = 1;
+        /** 问卷刚发放多少分钟内不推进（留出待推送的自然停留）。 */
+        private int newDispatchQuietMinutes = 15;
+        /** 会话最长空闲（分钟），超时先用本人账号重登再动单。 */
+        private int tokenRefreshMinutes = 20;
+        /** 低分答卷占比（区间 0~1，低于 60 分自动转投诉）。 */
+        private double lowScoreRatio = 0.06;
+        /** 单步失败冷却（分钟）。 */
+        private int cooldownMinutes = 15;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxFollowupPerRound() { return maxFollowupPerRound; }
+        public void setMaxFollowupPerRound(int maxFollowupPerRound) { this.maxFollowupPerRound = maxFollowupPerRound; }
+        public int getMaxFollowupPerDay() { return maxFollowupPerDay; }
+        public void setMaxFollowupPerDay(int maxFollowupPerDay) { this.maxFollowupPerDay = maxFollowupPerDay; }
+        public int getMaxAnswerPerRound() { return maxAnswerPerRound; }
+        public void setMaxAnswerPerRound(int maxAnswerPerRound) { this.maxAnswerPerRound = maxAnswerPerRound; }
+        public int getMaxPushPerRound() { return maxPushPerRound; }
+        public void setMaxPushPerRound(int maxPushPerRound) { this.maxPushPerRound = maxPushPerRound; }
+        public int getMaxRefusePerRound() { return maxRefusePerRound; }
+        public void setMaxRefusePerRound(int maxRefusePerRound) { this.maxRefusePerRound = maxRefusePerRound; }
+        public int getNewDispatchQuietMinutes() { return newDispatchQuietMinutes; }
+        public void setNewDispatchQuietMinutes(int newDispatchQuietMinutes) { this.newDispatchQuietMinutes = newDispatchQuietMinutes; }
+        public int getTokenRefreshMinutes() { return tokenRefreshMinutes; }
+        public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
+        public double getLowScoreRatio() { return lowScoreRatio; }
+        public void setLowScoreRatio(double lowScoreRatio) { this.lowScoreRatio = lowScoreRatio; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }
 
     /**

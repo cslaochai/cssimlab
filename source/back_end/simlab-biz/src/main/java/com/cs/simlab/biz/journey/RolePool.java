@@ -85,6 +85,9 @@ public final class RolePool {
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
             Map.entry("outpatient", "10035"),
+            // 公卫医师（10032，全院数据范围）：出院随访任务的开始/完成（inpatient:followup:edit），
+            // 完成随访时 HIS 自动发放满意度问卷
+            Map.entry("followup", "10032"),
             // 医保结算员：预结算/正式结算/报盘/撤销都要 finance:insurance:edit|delete，收费员没有这几个码
             Map.entry("insurance", "10027"),
             // 营养师：膳食方案接收/退回、订餐生成与配餐签收、营养会诊应答、营养指标生成都只授给 10031，

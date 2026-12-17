@@ -45,6 +45,7 @@ public class SimController {
     private final MerchantOnboardService merchantOnboard;
     private final NutritionService nutrition;
     private final ConsultService consult;
+    private final FollowupSurveyService followupSurvey;
     private final DaySurgeryService daySurgery;
     private final CheckupService checkup;
     private final TransferService transfer;
@@ -60,6 +61,7 @@ public class SimController {
                          OperationTheatreService operationTheatre, PayFlowTrafficService payFlow,
                          MerchantOnboardService merchantOnboard, NutritionService nutrition,
                          ConsultService consult,
+                         FollowupSurveyService followupSurvey,
                          DaySurgeryService daySurgery,
                          CheckupService checkup,
                          TransferService transfer,
@@ -80,6 +82,7 @@ public class SimController {
         this.merchantOnboard = merchantOnboard;
         this.nutrition = nutrition;
         this.consult = consult;
+        this.followupSurvey = followupSurvey;
         this.daySurgery = daySurgery;
         this.checkup = checkup;
         this.transfer = transfer;
@@ -584,6 +587,20 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", daySurgery.sweep());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 出院随访-满意度闭环运行态：只读观察（随访完成/发放/推送/回收/拒答计数与最近动作）。 */
+    @GetMapping("/followup-survey/status")
+    public Map<String, Object> followupSurveyStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("code", 200);
+        try {
+            out.put("data", followupSurvey.status());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());

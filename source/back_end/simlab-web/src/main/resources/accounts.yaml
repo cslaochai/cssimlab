@@ -59,7 +59,11 @@ cs-sim:
     - role: scheduler
       username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
     - role: outpatient
-      username: liudonglin     # 门诊办（审核发布排班）
+      username: liudonglin     # 门诊办（审核发布排班；满意度发放推进/答卷代填 qc:survey:add/edit）
+    # 出院随访 → 满意度闭环：随访员岗（公卫医师 10032，全院数据范围），开始/完成随访
+    # 完成随访时 HIS 自动发放满意度问卷；满意度回收与推送仍走 outpatient（门诊办 10035）
+    - role: followup
+      username: xuexiaowei    # 公卫医师 薛晓薇（inpatient:followup:list/edit/add，全院）
     - role: nurse
       username: luweibin       # 心血管内科 护士（双人核对里的第一人；必须与患者所在科室同科）
     - role: nurse2

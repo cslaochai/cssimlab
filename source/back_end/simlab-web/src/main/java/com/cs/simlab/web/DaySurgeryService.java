@@ -79,13 +79,14 @@ public class DaySurgeryService {
     private LocalDate counterDate = LocalDate.now();
     private LocalDateTime lastRoundAt;
     private String lastNote = "";
+    private volatile String lastPatientLoad = "";
     private int roundNo;
 
     public DaySurgeryService(BizSimProperties props, JourneyService journey) {
         this.props = props;
         this.journey = journey;
         this.actor = new DaySurgeryActor(new JsonHttp(props.getBaseUrl()));
-        int seed = props.getSeed();
+        long seed = props.getSeed();
         this.rnd = new Random(seed == 0 ? System.currentTimeMillis() : seed + 7919L);
     }
 
@@ -128,16 +129,21 @@ public class DaySurgeryService {
             counts.put(k, 0);
         }
         List<String> missingRoles = new ArrayList<>();
+        Map<Long, Integer> itemCounts = new LinkedHashMap<>();
         Set<Long> busyPatients = new HashSet<>();
         int budgetNew = Math.max(0, c.getMaxNewPerRound());
 
         // 读取患者候选只需要登录态，用管理员只读会话；写操作一律走医生/护士岗位。
         RoleSession reader = pool.one("admin");
+        if (reader != null) {
+            reader = pool.reloginOrSelf(reader, TOKEN_REFRESH_MINUTES);
+        }
         List<JsonNode> patientPool = reader == null ? List.of() : loadPatients(reader);
         if (patientPool.isEmpty()) {
             for (Long deptId : depts) {
                 RoleSession d = pool.loginDoctorForDept(deptId);
                 if (d != null) {
+                    d = pool.reloginOrSelf(d, TOKEN_REFRESH_MINUTES);
                     patientPool = loadPatients(d);
                     if (!patientPool.isEmpty()) {
                         break;
@@ -207,6 +213,7 @@ public class DaySurgeryService {
                 int today = todayCreatedByDept.getOrDefault(deptId, 0);
                 if (today < c.getMaxNewPerDay() && open.size() < c.getMaxOpenPerDept()) {
                     List<JsonNode> items = itemsFor(deptId, doctor);
+                    itemCounts.put(deptId, items.size());
                     if (!items.isEmpty()) {
                         JsonNode pat = pickPatient(patientPool, busyPatients);
                         if (pat != null) {
@@ -233,6 +240,9 @@ public class DaySurgeryService {
         out.put("at", lastRoundAt.format(TS));
         out.putAll(counts);
         out.put("actions", actions);
+        out.put("patientCandidates", patientPool.size());
+        out.put("patientLoad", lastPatientLoad);
+        out.put("itemCounts", itemCounts);
         out.put("missingRoles", missingRoles);
         if (!actions.isEmpty()) {
             Act last = null;
@@ -448,18 +458,25 @@ public class DaySurgeryService {
     private List<JsonNode> loadPatients(RoleSession s) {
         CallResult r = actor.patients(s.token(), 1, SCAN_PAGE_SIZE);
         List<JsonNode> list = new ArrayList<>();
+        int raw = 0;
+        int ageOut = 0;
         if (r.httpStatus() == 200 && r.bizCode() == 200 && r.data() != null) {
             JsonNode records = r.data().path("records");
             if (records.isArray()) {
-                records.forEach(n -> {
+                raw = records.size();
+                for (JsonNode n : records) {
                     int age = n.path("age").asInt(0);
                     int status = n.path("status").asInt(1);
                     if (age >= 18 && age <= 75 && status == 1) {
                         list.add(n);
+                    } else {
+                        ageOut++;
                     }
-                });
+                }
             }
         }
+        lastPatientLoad = "http=" + r.httpStatus() + " code=" + r.bizCode() + " raw=" + raw + " accepted=" + list.size()
+                + " filtered=" + ageOut + " msg=" + r.message();
         return list;
     }
 

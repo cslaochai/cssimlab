@@ -74,7 +74,7 @@ public final class DaySurgeryActor {
         ObjectNode b = OM.createObjectNode();
         b.put("pageNum", Math.max(1, pageNum));
         b.put("pageSize", Math.max(20, pageSize));
-        return http.post("/patient/patient/listPage", token, b.toString());
+        return http.post("/patient/listPage", token, b.toString());
     }
 
     /** 预约登记（新增）：入参 doctorId 是术者员工 ID，HIS 会按术式级别校验手术授权。 */

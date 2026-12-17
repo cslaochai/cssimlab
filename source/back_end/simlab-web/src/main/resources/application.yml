@@ -362,7 +362,7 @@ cs-sim:
     max-in-icu: 4                 # 在科上限
     admit-per-round: 1            # 每轮最多新收 1 位
     record-interval-seconds: 45   # 两次床边监护记录最小间隔
-    discharge-after-minutes: 90   # 在科满 90 分钟出科（仿真压缩口径）
+    discharge-after-minutes: 10   # 在科满 10 分钟出科（仿真压缩口径：1 分钟≈1 天，对应 10+ 天 ICU 住院）
     # ICU 出科转普通病区后，按「恢复期 5~7 天」压缩为 5~7 分钟办理出院结算
     post-icu-discharge-min-minutes: 5
     post-icu-discharge-max-minutes: 7

@@ -1356,6 +1356,7 @@ public class JourneyService {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("scanned", report.scanned());
             m.put("due", report.due());
+            m.put("assigned", report.assigned());
             m.put("maintained", report.maintained());
             m.put("failed", report.failed());
             m.put("skipped", report.skipped());
@@ -1383,14 +1384,14 @@ public class JourneyService {
             List<SimPersistService.StepRecord> steps = new ArrayList<>();
             for (com.cs.simlab.biz.journey.EquipmentMaintainSweeper.Action a : report.actions()) {
                 steps.add(new SimPersistService.StepRecord(
-                        a.subject(), "asset", "/equipment/maintain/create", null, null,
+                        a.subject(), "asset", "/equipment/maintain/order/finish", null, null,
                         a.ok(), null, a.detail()));
             }
             persist.appendSteps(instanceId, steps);
             persist.finishInstance(instanceId, failed == 0 ? "SUCCESS" : "ABORTED",
-                    "维保巡检", failed == 0 ? null : failed + " 台未登记成功", null,
-                    "在用 " + report.scanned() + " 台，到期 " + report.due()
-                            + " 台，本轮登记保养 " + report.maintained() + " 台");
+                    "维保巡检", failed == 0 ? null : failed + " 台未处理成功", null,
+                    "到期计划 " + report.due() + " 条，新派工 " + report.assigned()
+                            + " 单，本轮完工 " + report.maintained() + " 台");
             persist.bumpDaily("MAINTAIN", "total", 1, null);
             persist.bumpDaily("MAINTAIN", "maintained", report.maintained(), null);
             persist.bumpDaily("MAINTAIN", failed == 0 ? "ok" : "bizError", 1, null);

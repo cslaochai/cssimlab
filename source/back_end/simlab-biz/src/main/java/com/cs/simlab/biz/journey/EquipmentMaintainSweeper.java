@@ -10,25 +10,22 @@ import org.slf4j.LoggerFactory;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
- * 设备维保巡检：每天由设备科把「到了保养周期」的机器过一遍，真到期的登记保养记录。
+ * 设备维保巡检：设备科一天的完整闭环——领派工单 → 完工登记（没有单就先按到期计划派工）。
  *
- * <p>为什么要有这一条：HIS 的设备档案里「下次维保日期」= 最近维保日期 + 维保周期，
- * 是现算的；只要没人登记保养，逾期天数就一天天往上涨，大屏上永远一片红。
- * 真实医院这件事是人做的（设备科按排期上门保养，登记保养记录、写处理结果），
- * 仿真里也必须由一次真实动作来推动，不能靠改档案日期把红字抹掉。
+ * <p>为什么要有这一条：HIS 的设备维保走「年度计划 → 派工单 → 完工登记」，只有完工登记会
+ * 生成维保记录并把设备档案的最近维保日期往前推。计划躺在库里不派工、派了工不完工，
+ * 逾期天数就一天天往上涨，大屏上永远一片红。真实医院这件事是人做的，
+ * 仿真里也必须由真实动作推动，不能靠改档案日期把红字抹掉。
  *
  * <p>口径：
  * <ul>
- *   <li>只保养「在用」设备（停用/维修中/报废不在排期里）；</li>
- *   <li>按逾期天数从长到短，一轮最多 {@link #MAX_PER_RUN} 台——真实设备科一天也做不了几十台；</li>
- *   <li>同一台设备 {@link #COOLDOWN_DAYS} 天内不重复登记，避免刷记录；</li>
- *   <li>保养费用按购置价的 1.2% 计（在保设备免费，但档案不区分，统一按小额耗材+人工记）。</li>
+ *   <li>只做「已派工」的工单（status=2），做完即完工登记；</li>
+ *   <li>手上没有单，就从「已到期且待执行」的年度计划里派工，再完工——一次派一天的量；</li>
+ *   <li>一轮最多 {@link #MAX_PER_RUN} 台：真实设备科一天做不了几十台；</li>
+ *   <li>完工费用取计划预算（预算就是这次保养的预估费用），没预算按设备类别基线。</li>
  * </ul>
  */
 public final class EquipmentMaintainSweeper {
@@ -36,23 +33,13 @@ public final class EquipmentMaintainSweeper {
     private static final Logger log = LoggerFactory.getLogger(EquipmentMaintainSweeper.class);
 
     /** HIS 分页上限 200，写大了也会被夹回来。 */
-    private static final int PAGE_SIZE = 200;
-    private static final int MAX_PAGES = 10;
-    /** 一轮最多登记几台：设备科一天的真实产能。 */
+    private static final int PAGE_SIZE = 50;
+    /** 一轮最多完工几台：设备科一天的真实产能。 */
     private static final int MAX_PER_RUN = 8;
-    /** 同一台设备重复登记的冷却天数。 */
-    private static final int COOLDOWN_DAYS = 20;
-    private static final int MAINTAIN_TYPE_KEEP = 1;
 
     private final BizSimProperties props;
     private final JsonHttp http;
     private final RolePool pool;
-
-    /** 上次登记时间（设备 id → 毫秒），给重复触发降温。 */
-    private final Map<Long, Long> lastActionAt = new HashMap<>();
-
-    /** 扫描时顺手记下的购置价（设备 id → 元），费用计算用，不额外查一次档案。 */
-    private final Map<Long, Double> purchasePrices = new HashMap<>();
 
     public EquipmentMaintainSweeper(BizSimProperties props, JsonHttp http, RolePool pool) {
         this.props = props;
@@ -60,170 +47,136 @@ public final class EquipmentMaintainSweeper {
         this.pool = pool;
     }
 
-    /** 一条动作：一台设备的保养登记。 */
+    /** 一条动作：一台设备的派工或完工。 */
     public record Action(String subject, String detail, boolean ok) {
     }
 
-    /** 一轮巡检的汇总。{@code skipped} 非空表示这一轮没跑（缺设备科岗位或台账取不到）。 */
-    public record Report(int scanned, int due, int maintained, List<Action> actions, String skipped) {
+    /** 一轮巡检的汇总。{@code skipped} 非空表示这一轮没跑（缺设备科岗位或取不到单）。 */
+    public record Report(int scanned, int due, int maintained, int assigned, List<Action> actions, String skipped) {
         public long failed() {
             return actions.stream().filter(a -> !a.ok()).count();
         }
     }
 
-    private record Due(long id, String code, String name, String dept, int cycleDays,
-                       long overdueDays, LocalDate next) {
+    private record Order(long id, String no, String code, String name, String planDate) {
+    }
+
+    private record Plan(long id, String code, String name, String dept, String planDate) {
     }
 
     public synchronized Report sweep() {
         RoleSession asset = pool.one("asset");
         if (asset == null) {
-            return new Report(0, 0, 0, List.of(), "缺设备科岗位（asset），维保巡检无法登记");
+            return new Report(0, 0, 0, 0, List.of(), "缺设备科岗位（asset），维保巡检无法执行");
         }
-        List<Due> dues = new ArrayList<>();
-        int scanned = loadDue(asset, dues);
-        if (scanned <= 0) {
-            return new Report(0, 0, 0, List.of(), "设备台账取不到，本轮跳过");
+        List<Action> actions = new ArrayList<>();
+        int assigned = 0;
+
+        List<Order> orders = loadOrders(asset, MAX_PER_RUN);
+        int dueCount = orders.size();
+        // 手上没单（或不够一天的量）：从到期的年度计划里派工，再把这些单做完
+        if (orders.size() < MAX_PER_RUN) {
+            List<Plan> plans = loadDuePlans(asset, MAX_PER_RUN - orders.size());
+            dueCount = plans.size();
+            if (!plans.isEmpty()) {
+                assigned = assign(asset, plans, actions);
+                orders = loadOrders(asset, MAX_PER_RUN);
+            }
         }
-        if (dues.isEmpty()) {
-            log.info("设备维保巡检：{} 台在用设备，没有到期的", scanned);
-            return new Report(scanned, 0, 0, List.of(), null);
+        if (orders.isEmpty()) {
+            log.info("设备维保巡检：没有可执行的派工单（到期计划 {} 条）", dueCount);
+            return new Report(0, dueCount, 0, assigned, actions, null);
         }
-        dues.sort(Comparator.comparingLong(Due::overdueDays).reversed());
 
         LocalDate today = LocalDate.now();
-        long now = System.currentTimeMillis();
-        long cooldownMs = COOLDOWN_DAYS * 24 * 3600_000L;
-        List<Action> actions = new ArrayList<>();
-        int maintained = 0;
-        int considered = 0;
-        for (Due d : dues) {
-            if (maintained >= MAX_PER_RUN) {
-                break;
-            }
-            considered++;
-            Long last = lastActionAt.get(d.id());
-            if (last != null && now - last < cooldownMs) {
-                continue;
-            }
-            Action a = keep(asset, d, today);
+        int finished = 0;
+        for (Order o : orders) {
+            Action a = finish(asset, o, today);
             actions.add(a);
             if (a.ok()) {
-                lastActionAt.put(d.id(), now);
-                maintained++;
+                finished++;
             }
         }
-        log.info("设备维保巡检：在用 {} 台，到期 {} 台，本轮登记保养 {} 台（候选 {} 台）",
-                scanned, dues.size(), maintained, considered);
-        return new Report(scanned, dues.size(), maintained, actions, null);
+        log.info("设备维保巡检：到期计划 {} 条，新派工 {} 单，本轮完工 {} 台", dueCount, assigned, finished);
+        return new Report(orders.size(), dueCount, finished, assigned, actions, null);
     }
 
-    /** 登记一次周期保养，顺带把下次维保日期推到「今天 + 周期」。 */
-    private Action keep(RoleSession asset, Due d, LocalDate today) {
-        ObjectNode body = http.mapper().createObjectNode();
-        body.put("equipmentId", d.id());
-        body.put("maintainType", MAINTAIN_TYPE_KEEP);
-        body.put("maintainDate", today.toString());
-        body.put("nextMaintainDate", today.plusDays(Math.max(30, d.cycleDays())).toString());
-        body.put("cost", costOf(d));
-        body.put("handleResult", "按维保周期保养：清洁除尘、功能与安全性能检查，附件齐全，运行正常");
-        body.put("maintainResult", 1);
-        CallResult r = http.post("/equipment/maintain/create", asset.token(), body.toString());
-        String subject = d.name() + "（" + d.code() + "）";
+    /** 已派工的工单（status=2），按计划日期早的优先。 */
+    private List<Order> loadOrders(RoleSession asset, int limit) {
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("status", 2);
+        q.put("pageNum", 1);
+        q.put("pageSize", Math.max(1, Math.min(PAGE_SIZE, limit)));
+        CallResult r = http.post("/equipment/maintain/order/listPage", asset.token(), q.toString());
         if (r.bizCode() != 200) {
-            return new Action(subject, "保养登记失败：" + r.message(), false);
+            log.warn("维保巡检取派工单失败：{} {}", r.bizCode(), r.message());
+            return List.of();
         }
-        return new Action(subject, String.format("%s 逾期 %d 天（原计划 %s），已登记保养，下次 %s",
-                d.dept().isBlank() ? "使用科室" : d.dept(), d.overdueDays(), d.next(),
-                today.plusDays(Math.max(30, d.cycleDays()))), true);
+        List<Order> list = new ArrayList<>();
+        for (JsonNode n : r.data().path("records")) {
+            long id = n.path("id").asLong(0);
+            if (id <= 0) {
+                continue;
+            }
+            list.add(new Order(id, n.path("orderNo").asText(""), n.path("equipmentCode").asText(""),
+                    n.path("equipmentName").asText(""), n.path("planDate").asText("")));
+        }
+        return list;
     }
 
-    /**
-     * 保养费用：有购置价按 1.2%（含耗材+人工）；
-     * 档案没价格（院内自制/捐赠/老台账）按设备类别给基线，外委校准的设备本来就贵，不能记 0 元。
-     */
-    private double costOf(Due d) {
-        double price = purchasePrices.getOrDefault(d.id(), 0.0);
-        if (price > 0) {
-            return Math.max(20, Math.round(price * 0.012 * 100) / 100.0);
+    /** 已到期且待执行的年度计划（overdueOnly：planDate < 今天）。 */
+    private List<Plan> loadDuePlans(RoleSession asset, int limit) {
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("status", 1);
+        q.put("overdueOnly", true);
+        q.put("pageNum", 1);
+        q.put("pageSize", Math.max(1, Math.min(PAGE_SIZE, limit)));
+        CallResult r = http.post("/equipment/maintain/plan/listPage", asset.token(), q.toString());
+        if (r.bizCode() != 200) {
+            log.warn("维保巡检取到期计划失败：{} {}", r.bizCode(), r.message());
+            return List.of();
         }
-        String n = d.name();
-        if (n.contains("彩超") || n.contains("超声") || n.contains("内镜")
-                || n.contains("支气管镜") || n.contains("心电图")) {
-            return 1200;
+        List<Plan> list = new ArrayList<>();
+        for (JsonNode n : r.data().path("records")) {
+            long id = n.path("id").asLong(0);
+            if (id <= 0) {
+                continue;
+            }
+            list.add(new Plan(id, n.path("equipmentCode").asText(""), n.path("equipmentName").asText(""),
+                    n.path("deptName").asText(""), n.path("planDate").asText("")));
         }
-        if (n.contains("呼吸机") || n.contains("麻醉") || n.contains("血气")) {
-            return 800;
-        }
-        if (n.contains("监护") || n.contains("除颤")) {
-            return 260;
-        }
-        if (n.contains("输液泵") || n.contains("注射泵") || n.contains("营养泵") || n.contains("雾化")) {
-            return 120;
-        }
-        return 80;
+        return list;
     }
 
-    /**
-     * 扫在用设备，把「下次维保日期已过」的收进 {@code dues}。
-     *
-     * @return 扫到的在用设备台数（0 表示台账取不到，这轮不能当「没有到期」处理）
-     */
-    private int loadDue(RoleSession asset, List<Due> dues) {
-        LocalDate today = LocalDate.now();
-        int scanned = 0;
-        for (int page = 1; page <= MAX_PAGES; page++) {
-            ObjectNode q = http.mapper().createObjectNode();
-            q.put("pageNum", page);
-            q.put("pageSize", PAGE_SIZE);
-            CallResult r = http.post("/equipment/equipment/listPage", asset.token(), q.toString());
-            if (r.bizCode() != 200) {
-                log.warn("维保巡检取设备台账失败：{} {}", r.bizCode(), r.message());
-                return scanned;
-            }
-            JsonNode records = r.data().path("records");
-            if (!records.isArray() || records.size() == 0) {
-                break;
-            }
-            for (JsonNode n : records) {
-                if (n.path("status").asInt(0) != 1) {
-                    continue;
-                }
-                scanned++;
-                long id = n.path("id").asLong(0);
-                if (id <= 0) {
-                    continue;
-                }
-                int cycle = n.path("maintainCycleDays").asInt(0);
-                LocalDate next = date(n.path("nextMaintainDate").asText(""));
-                if (next == null) {
-                    continue;
-                }
-                long overdue = today.toEpochDay() - next.toEpochDay();
-                if (overdue <= 0) {
-                    continue;
-                }
-                purchasePrices.put(id, n.path("purchasePrice").asDouble(0));
-                dues.add(new Due(id, n.path("equipmentCode").asText(""),
-                        n.path("equipmentName").asText(""), n.path("deptName").asText(""),
-                        cycle, overdue, next));
-            }
-            long total = r.data().path("total").asLong(records.size());
-            if ((long) page * PAGE_SIZE >= total) {
-                break;
-            }
+    private int assign(RoleSession asset, List<Plan> plans, List<Action> actions) {
+        var body = http.mapper().createObjectNode();
+        var ids = body.putArray("planIds");
+        plans.forEach(p -> ids.add(p.id()));
+        CallResult r = http.post("/equipment/maintain/order/assign", asset.token(), body.toString());
+        if (r.bizCode() != 200) {
+            actions.add(new Action("维保派工", "派工失败：" + r.message(), false));
+            return 0;
         }
-        return scanned;
+        int n = r.data().asInt(0);
+        for (Plan p : plans) {
+            actions.add(new Action(p.name() + "（" + p.code() + "）",
+                    String.format("%s 计划 %s 到期，已派工", p.dept().isBlank() ? "使用科室" : p.dept(), p.planDate()), true));
+        }
+        return n;
     }
 
-    private static LocalDate date(String text) {
-        if (text == null || text.length() < 10) {
-            return null;
+    /** 完工登记：HIS 侧生成维保记录、回写最近维保日期、把计划置已完成。 */
+    private Action finish(RoleSession asset, Order o, LocalDate today) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("orderId", o.id());
+        body.put("finishDate", today.toString());
+        body.put("maintainResult", 1);
+        body.put("handleResult", "按维保周期保养：清洁除尘、功能与安全性能检查，附件齐全，运行正常");
+        CallResult r = http.post("/equipment/maintain/order/finish", asset.token(), body.toString());
+        String subject = o.name() + "（" + o.code() + "）";
+        if (r.bizCode() != 200) {
+            return new Action(subject, "完工登记失败：" + r.message(), false);
         }
-        try {
-            return LocalDate.parse(text.substring(0, 10));
-        } catch (Exception e) {
-            return null;
-        }
+        return new Action(subject, String.format("工单 %s（计划 %s）已完工，维保记录已生成", o.no(), o.planDate()), true);
     }
 }

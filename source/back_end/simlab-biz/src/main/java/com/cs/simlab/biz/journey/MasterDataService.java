@@ -375,11 +375,11 @@ public final class MasterDataService {
             }
             String unit = hit.path("unit").asText("盒");
             drug = new Drug(hit.path("id").asLong(), hit.path("drugCode").asText(""), hit.path("drugName").asText(""),
-                    hit.path("specification").asText(""), unit, unit);
+                    hit.path("specification").asText(""), unit, unit, hit.path("specialFlag").asInt(0));
         } else if (wantId > 0) {
             // 目录拉取失败的兜底：名称留配置值，规格/单位空着，避免拿空名去库存里对批次。
             String name = cfg.getDrugName() == null ? "" : cfg.getDrugName();
-            drug = new Drug(wantId, "", name, "", "盒", "盒");
+            drug = new Drug(wantId, "", name, "", "盒", "盒", 0);
         }
         return drug;
     }
@@ -425,7 +425,7 @@ public final class MasterDataService {
             }
             String unit = n.path("unit").asText("盒");
             out.add(new Drug(id, n.path("drugCode").asText(""), name,
-                    n.path("specification").asText(""), unit, unit));
+                    n.path("specification").asText(""), unit, unit, n.path("specialFlag").asInt(0)));
         }
         log.info("药品目录就绪：drugType={}，{} 味", drugType, out.size());
         return out;
@@ -528,8 +528,19 @@ public final class MasterDataService {
         return r.data().get(0);
     }
 
-    /** 药房目录里的一味药。 */
-    public record Drug(long id, String code, String name, String specification, String unit, String dispenseUnit) {
+    /**
+     * 药房目录里的一味药。
+     *
+     * <p>{@code specialFlag} 是 HIS 药品主数据的特殊管理分类：1 麻醉、2 一类精神、3 二类精神、
+     * 4 毒性。门诊随机处方必须绕开这几档——麻精处方要走专用处方、双人复核和限量校验，
+     * 混进普通随机方只会让发药端报「含麻精药品但未填写临床诊断」把整条动线卡死。
+     */
+    public record Drug(long id, String code, String name, String specification, String unit, String dispenseUnit,
+                       int specialFlag) {
+
+        public boolean controlled() {
+            return specialFlag > 0;
+        }
     }
 
     /** 检验/检查项目（只需要 id）。 */

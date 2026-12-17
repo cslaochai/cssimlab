@@ -52,6 +52,12 @@ public final class JourneyRunner {
     private volatile Set<Long> stockedDrugIds;
     private volatile long stockedDrugIdsAt;
 
+    /**
+     * 已知没有可用签名证书的员工（姓名）：检验/检查报告审核要落电子签名，
+     * 没配证书的人一签就报错。记住一次就不再往他身上试，免得当天几百份报告反复撞同一堵墙。
+     */
+    private final Set<String> noCertStaff = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
                          RolePool pool, MetricsRegistry metrics, MssInsuranceClient insurance) {
         this.props = props;
@@ -373,7 +379,7 @@ public final class JourneyRunner {
         // ⑩ 检验出报告
         if (withLab && lab != null) {
             // 报告医师与审核医师必须是两个人（HIS 硬校验），审核人从同岗位另取一位
-            String labErr = signed ? runLaboratory(lab, pickLabAuditor(lab), s)
+            String labErr = signed ? runLaboratory(lab, pickLabAuditors(lab), s)
                     : skipStep(s, "检验", "跳过：无签结诊不记检验费，申请单不会转检验记录");
             if (labErr != null) {
                 return fail(s, "检验", labErr);
@@ -935,10 +941,15 @@ public final class JourneyRunner {
     // ── 医技 ───────────────────────────────────────────────
 
     /**
-     * 检验审核人：HIS 不允许「自己写的报告自己审」，报告医师与审核医师必须是两名员工。
-     * 同岗位先找第二个人，没有就从医技岗借一位；都找不到就返回 null，由调用方跳过审核段。
+     * 检验审核人：HIS 不允许「自己写的报告自己审」，报告医师与审核医师必须是两名员工；
+     * 而且审核要落电子签名，HIS 还要求审核人手里有已签发的签名证书——科室里没配证书的人
+     * 一签就报「没有有效的签名证书」。
+     *
+     * <p>所以这里给的是候选人序列（同岗位其他人 → 输血科 → 医技岗），调用方按序试签，
+     * 签不过的记进 {@link #noCertStaff} 下次跳过，不让一个没证书的账号把当天所有检验都拖死。
      */
-    private RoleSession pickLabAuditor(RoleSession reportedBy) {
+    private List<RoleSession> pickLabAuditors(RoleSession reportedBy) {
+        List<RoleSession> out = new ArrayList<>();
         for (String role : List.of("lab", "bloodbank", "medtech")) {
             for (RoleSession candidate : pool.all(role)) {
                 if (candidate == null) {
@@ -947,13 +958,18 @@ public final class JourneyRunner {
                 if (reportedBy != null && Objects.equals(candidate.realName(), reportedBy.realName())) {
                     continue;
                 }
-                return candidate;
+                if (noCertStaff.contains(candidate.realName())) {
+                    continue;
+                }
+                if (!out.contains(candidate)) {
+                    out.add(candidate);
+                }
             }
         }
-        return null;
+        return out;
     }
 
-    private String runLaboratory(RoleSession lab, RoleSession labAudit, VisitSession s) {
+    private String runLaboratory(RoleSession lab, List<RoleSession> labAuditors, VisitSession s) {
         // 缴费推进生成检验记录与缴费同一请求内完成，但落库可见有百毫秒级延迟，空列表重查几次
         CallResult list = null;
         for (int attempt = 0; attempt < 5; attempt++) {
@@ -1031,20 +1047,34 @@ public final class JourneyRunner {
             return "录结果：" + input.message();
         }
 
-        if (labAudit == null || Objects.equals(labAudit.realName(), lab.realName())) {
+        if (labAuditors == null || labAuditors.isEmpty()) {
             // 全院只有一个人在检验岗时审不了自己的报告：报告留着待审核，别把整条动线判死
-            steps.add(new StepTrace("审核报告", false, 0, "跳过：没有第二位检验医师可审核", 0));
+            steps.add(new StepTrace("审核报告", false, 0, "跳过：没有第二位持证检验医师可审核", 0));
             return null;
         }
-        ObjectNode audit = http.mapper().createObjectNode();
-        audit.put("recordId", recordId);
-        audit.put("auditBy", labAudit.realName());
-        audit.put("pin", props.getJourney().getSignPin());
-        CallResult audited = call("审核报告", "/medicaltech/laboratory/audit", labAudit, audit);
-        if (!ok(audited)) {
-            return "审核：" + audited.message();
+        String lastErr = null;
+        for (RoleSession labAudit : labAuditors) {
+            if (Objects.equals(labAudit.realName(), lab.realName())) {
+                continue;
+            }
+            ObjectNode audit = http.mapper().createObjectNode();
+            audit.put("recordId", recordId);
+            audit.put("auditBy", labAudit.realName());
+            audit.put("pin", props.getJourney().getSignPin());
+            CallResult audited = call("审核报告", "/medicaltech/laboratory/audit", labAudit, audit);
+            if (ok(audited)) {
+                return null;
+            }
+            lastErr = audited.message();
+            // 证书类失败（未签发/已过期/未配密钥对）换个审核人还有救，其余失败原样上抛
+            if (lastErr != null && (lastErr.contains("签名证书") || lastErr.contains("证书"))) {
+                noCertStaff.add(labAudit.realName());
+                log.warn("审核人 {} 无可用签名证书，换下一位：{}", labAudit.realName(), lastErr);
+                continue;
+            }
+            return "审核：" + lastErr;
         }
-        return null;
+        return "审核：" + (lastErr == null ? "没有可用的审核人" : lastErr);
     }
 
     private String runInspection(RoleSession inspection, RoleSession radiodoc, RoleSession radioaudit,
@@ -1256,11 +1286,18 @@ public final class JourneyRunner {
         return copy.subList(0, Math.min(n, copy.size()));
     }
 
-    /** 门诊口服/外用为主：注射剂、疫苗、输液类不进随机处方（那属于输液室和皮试流程）。 */
+    /**
+     * 门诊口服/外用为主：注射剂、疫苗、输液类不进随机处方（那属于输液室和皮试流程）；
+     * 麻精毒放药（specialFlag&gt;0）同样不进随机方——它们要走专用处方、双人复核、限量登记，
+     * 混进普通随机方会被发药端按「含麻精药品但未填写临床诊断/超限量」直接拦下，整条动线白跑。
+     */
     private static List<MasterDataService.Drug> dispensible(List<MasterDataService.Drug> catalog) {
         List<MasterDataService.Drug> out = new ArrayList<>();
         for (MasterDataService.Drug d : catalog) {
             String n = d.name();
+            if (d.controlled()) {
+                continue;
+            }
             if (n.contains("注射") || n.contains("粉针") || n.contains("输液") || n.contains("疫苗")) {
                 continue;
             }

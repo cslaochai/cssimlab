@@ -288,6 +288,10 @@ public class IcuService {
                 if (inCooldown("ADMIT@" + admissionId, now)) {
                     continue;
                 }
+                // 刚出科转普通病区、仍在恢复期的患者不再回收入 ICU，避免同一位患者原地出科又入科
+                if (postIcu.containsKey(admissionId)) {
+                    continue;
+                }
                 candidates.add(a);
                 // 急诊转 ICU 病区（待分床）的患者优先收：保证「急诊→ICU→普通病房→出院」链路闭合
                 if (a.path("admitWay").asInt(0) == 2) {

@@ -191,6 +191,36 @@ public final class HisDbDirectory {
 
     // ───────────────────────── SQL ─────────────────────────
 
+    /**
+     * 患者最近一份已提交/已归档的门诊病历 id。
+     *
+     * <p>复诊挂号要带 revisitRecordId（HIS 按原就诊记录算收费策略与间隔天数），
+     * 这个 id 属于「基础资料回读」，走只读直连；写仍然只能调 HIS 接口。
+     *
+     * @return 没有历史病历返回 0
+     */
+    public long latestOutpatientRecordId(long patientId) {
+        if (!available() || patientId <= 0) {
+            return 0L;
+        }
+        String sql = """
+                SELECT id FROM biz_medical_record
+                WHERE patient_id = ? AND del_flag = 0 AND record_status IN (2, 3)
+                ORDER BY visit_date DESC, create_time DESC
+                LIMIT 1
+                """;
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong("id") : 0L;
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 取患者 {} 最近病历失败：{}", patientId, e.getMessage());
+            return 0L;
+        }
+    }
+
     /** 唯一口径：在岗员工 × 有效期覆盖今天的岗位 × 启用角色 × 启用账号。 */
     private static final String SQL = """
             SELECT u.user_name, u.real_name, u.last_login_time,

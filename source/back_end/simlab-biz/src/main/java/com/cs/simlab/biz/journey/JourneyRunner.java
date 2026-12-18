@@ -48,6 +48,9 @@ public final class JourneyRunner {
     /** 固定种子：患者画像、体征、站点停留时长可复现（0 = 每次不同）。 */
     private final java.util.Random random;
 
+    /** 直连 HIS 库的只读资料口（在岗人员、患者历史病历）：写一律走接口。 */
+    private final HisDbDirectory hisDb;
+
     /** 药房在架可用药品集合，5 分钟复用一次，避免每开一张方都翻一遍库存。 */
     private volatile Set<Long> stockedDrugIds;
     private volatile long stockedDrugIdsAt;
@@ -67,6 +70,7 @@ public final class JourneyRunner {
         this.metrics = metrics;
         this.insurance = insurance;
         this.qrPayer = new ChaipayPayer(props, http, metrics);
+        this.hisDb = HisDbDirectory.from(props);
         this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x51A7C3E9L);
     }
 
@@ -258,7 +262,19 @@ public final class JourneyRunner {
             }
             // 复诊老患者按 VisitTypeEnum 记 2-复诊：HIS 的挂号判重按「患者+排班+就诊类型」，
             // 写成初诊会和这位患者之前的初诊号撞上，整条复诊链路断在窗口。
-            a.put("visitType", reused != null ? 2 : 1);
+            // 复诊还要求 revisitSource + revisitRecordId（收费策略按原就诊记录判定）：
+            // 原病历 id 属于基础资料回读，直连 HIS 库取最近一份已提交病历；取不到就按初诊挂号。
+            boolean revisit = reused != null;
+            long originRecordId = 0L;
+            if (revisit) {
+                originRecordId = hisDb == null ? 0L : hisDb.latestOutpatientRecordId(s.patientId);
+                revisit = originRecordId > 0;
+            }
+            a.put("visitType", revisit ? 2 : 1);
+            if (revisit) {
+                a.put("revisitSource", 3);
+                a.put("revisitRecordId", originRecordId);
+            }
             a.put("registSource", 1);
             regist = call("挂号", "/appoint/appointUpsert", registrar, a);
             if (ok(regist)) {
@@ -357,7 +373,7 @@ public final class JourneyRunner {
         // 产科、产前诊断不做常规胸片：放射线对胎儿，检查段整段跳过（不是失败）
         boolean doInspection = withInspection && profile.inspectionAllowed();
         ObjectNode rec = recordBody(s, slot, plans, withLab, doInspection, profile, visit);
-        CallResult submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
+        CallResult submitted = submitRecord(doctor, rec);
         if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
             // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
             // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
@@ -372,8 +388,7 @@ public final class JourneyRunner {
         if (!ok(submitted)) {
             return fail(s, "结诊", submitted.message());
         }
-        s.recordId = parseLong(submitted.data().asText(""), 0);
-        s.stage = "结诊";
+        s.recordId = parseLong(submitted.data().asText(""), 0);        s.stage = "结诊";
 
         // ⑧ 缴诊疗费
         if (!payEncounter(cashier, s.registId, 0, 2, insured)) {
@@ -1686,6 +1701,33 @@ public final class JourneyRunner {
         // 只能靠翻库反推是哪一步挂了。
         log.warn("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
         return new Trace(false, step, reason, s, List.copyOf(steps));
+    }
+
+    /**
+     * 结诊提交：并发高时 HIS 会在检验/检查申请单与签名证书的行上死锁
+     * （MySQLTransactionRollbackException: Deadlock found），报「系统内部错误」。
+     * 死锁是瞬时冲突，同一份报文重发一次就过去了；不重试等于把已经做好的接诊白扔。
+     */
+    private CallResult submitRecord(RoleSession doctor, ObjectNode body) {
+        CallResult r = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            r = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, body);
+            if (ok(r)) {
+                return r;
+            }
+            String msg = r.message() == null ? "" : r.message();
+            boolean transient_ = msg.contains("系统内部错误") || msg.contains("Deadlock") || msg.contains("死锁");
+            if (!transient_) {
+                return r;
+            }
+            try {
+                Thread.sleep(120L * (attempt + 1));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return r;
+            }
+        }
+        return r;
     }
 
     private static long parseLong(String v, long def) {

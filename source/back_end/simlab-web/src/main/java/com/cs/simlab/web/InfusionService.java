@@ -482,7 +482,7 @@ public class InfusionService {
         }
         var nurse = nurseSession();
         if (nurse == null) {
-            out.put("error", "缺门诊输液护士岗位（10056）");
+            out.put("error", "缺门诊护士岗位（10020）");
             return out;
         }
         CallResult r = http.get("/medicaltech/infusionRoom/board", nurse.token());
@@ -527,7 +527,7 @@ public class InfusionService {
     }
 
     private com.cs.simlab.biz.journey.RoleSession nurseSession() {
-        // 门诊输液护士(10056，岗位挂在门诊部 19580096)：medtech:infusion:* 只授给这个岗位
+        // 门诊护士(10020，岗位挂在门诊部 19580096)：medtech:infusion:* 归它（sql589 把 46/47 并回 10020）
         var infusionNurse = journey.pool().one("infusionnurse");
         if (infusionNurse != null) {
             return infusionNurse;

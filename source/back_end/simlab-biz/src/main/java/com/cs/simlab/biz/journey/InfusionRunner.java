@@ -253,7 +253,8 @@ public final class InfusionRunner {
                 }
                 long skinTestId = skin.data().path("skinTestId").asLong();
                 data.put("skinTestId", skinTestId);
-                sleep(SKIN_TEST_OBSERVE_MS);
+                // 观察窗按倍速折算：1 倍时就是真实 15 分钟，演示调到 10 倍即 90 秒
+                sleep((long) (SKIN_TEST_OBSERVE_MS / Math.max(1.0, cfg.getTimeScale())));
                 boolean positive = rnd() < cfg.getSkinTestPositiveRatio();
                 ObjectNode sr = http.mapper().createObjectNode();
                 sr.put("skinTestId", skinTestId);
@@ -682,10 +683,10 @@ public final class InfusionRunner {
         // 一个输液组：溶媒 + 主药同组（comboGroup=1），输液站按组聚合成一瓶；
         // 组号不一致会被拆成「一瓶生理盐水 + 一瓶药」两张输液单
         if (solvent != null) {
-            addDetail(details, solvent, "250ml", 1, "瓶", 1);
+            addDetail(details, solvent, "250ml", 1, "瓶", 1, false);
         }
         addDetail(details, main, "1支", 1, main.dispenseUnit() == null || main.dispenseUnit().isBlank()
-                ? "支" : main.dispenseUnit(), 1);
+                ? "支" : main.dispenseUnit(), 1, wantSkinTest);
 
         CallResult submitted = call("结诊开方", "/medicalRecord/recordSubmitDirect", doctor, b, steps);
         if (!ok(submitted)) {
@@ -712,7 +713,7 @@ public final class InfusionRunner {
     }
 
     private void addDetail(ArrayNode details, MasterDataService.Drug drug, String singleDosage, int quantity,
-                           String unit, int comboGroup) {
+                           String unit, int comboGroup, boolean skinTest) {
         ObjectNode dt = details.addObject();
         dt.put("drugId", drug.id());
         dt.put("drugName", drug.name());
@@ -725,7 +726,8 @@ public final class InfusionRunner {
         dt.put("duration", 1);
         dt.put("remark", "静脉滴注，现配现用");
         dt.put("comboGroup", comboGroup);
-        dt.put("isSkinTest", needsSkinTest(drug.name()) ? 1 : 0);
+        // 皮试标志以本次开方意图为准：forceSkinTest 才带皮试，否则开普通静滴（护士按处方标志决定要不要打皮试）
+        dt.put("isSkinTest", skinTest ? 1 : 0);
     }
 
     private long findPrescriptionId(RoleSession reader, long patientId, long registId) {
@@ -1071,7 +1073,7 @@ public final class InfusionRunner {
 
     // ── 工具 ─────────────────────────────────────────────────
 
-    /** 输液护士：门诊输液护士(10056) 岗位——medtech:infusion:* 只授给它；旧 10014 住院护士仅作兜底。 */
+    /** 输液护士：门诊护士(10020) 岗位——medtech:infusion:* 归它（sql589 把 46/47 并回 10020）；旧 10014 住院护士仅作兜底。 */
     private RoleSession nurseSession() {
         RoleSession infusionNurse = pool.one("infusionnurse");
         if (infusionNurse != null) {

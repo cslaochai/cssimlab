@@ -336,7 +336,7 @@ cs-sim:
     max-not-found-rounds: 3       # 连续多少轮回读 HIS 查无此单，按失联兜底收尾
     daily-charge-enabled: true    # 在院患者每天自动补床日费（床位/护理/诊查/药品/检查影像）
     daily-charge-limit: 40        # 单轮最多补几位患者（入径 + 补齐缺失日清单）
-    daily-charge-pages: 5         # 在院列表按 200/页，单轮最多翻几页找人
+    daily-charge-pages: 10        # 在院列表按 200/页，单轮最多翻几页找人（10 页 = 2000 人，覆盖全院 1801 在院）
     daily-charge-interval-seconds: 45  # 床日计费节拍（秒）
 
   # ───────────── 营养科链路：筛查 → 膳食医嘱 → 营养科接收 → 订餐 → 配餐/配送/签收 → 会诊 → 月报 ─────────────
@@ -1568,7 +1568,7 @@ cs-sim:
   infusion:
     auto-start: true             # 随进程自动开输液室（配合上面的 auto-start 一起用）
     nurse-dept-id: 19580005      # 输液室归口科室（处方由该科医生开、护士接单，HIS 按科室数据范围校验）
-    nurse-username: luweibin     # 门诊输液护士(10056)@门诊部19580096：medtech:infusion:*（接单签到/分座/皮试/巡视/结束）；552 拆岗后 10014 住院护士不再有该权限
+    nurse-username: dingyao      # 门诊护士(10020)@门诊部19580096：medtech:infusion:*（接单签到/分座/皮试/巡视/结束）；sql589 已把 46/47 并回 10020，10014 住院护士无该权限
     # 输液单来源是医生开的静滴处方：挂号 → 接诊 → 医生开方 → 缴费 → 输液站待接单队列签到。
     # 下面 with-treatment / treatment-item-* 是旧的「护士开治疗单、打卡计费」参数，已不再使用，
     # 保留只是让旧配置文件不报未知字段。

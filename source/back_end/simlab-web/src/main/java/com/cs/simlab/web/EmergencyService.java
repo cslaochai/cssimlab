@@ -425,13 +425,36 @@ public class EmergencyService {
         actions.add(action(nextStage, v.patientName, true, res.message(), res.bizCode(), res.httpStatus()));
     }
 
-    /** 危重判定：I/II 级必转 ICU，其余按配置比例模拟病情恶化（一次掷骰，调用方只调一次）。 */
+    /**
+     * ICU 收治指征：分诊 I/II 级 <b>且</b> 落的是危重症诊断，缺一不算。
+     *
+     * <p>早先口径是「I/II 级 或 25% 概率」，于是急性咽炎、踝关节扭伤这类 III 级轻症也能被骰子
+     * 抽进重症医学科——真实三甲不会因为「分级中级」就把咽炎送 ICU，ICU 只收需要持续生命支持的患者。
+     * 现在改为：I 级（随时有生命危险）直接进；II 级要命中 {@link #ICU_INDICATIONS} 之一；
+     * III 级以下一律走普通病区。{@code icu-admit-ratio} 退化为总开关（&gt;0 才启用 ICU 分流）。
+     */
     private boolean criticalForIcu(Visit v, BizSimProperties.Emergency cfg) {
         if (cfg.getIcuAdmitRatio() <= 0) {
             return false;
         }
-        return v.level <= 2 || SimRand.r().nextDouble() < cfg.getIcuAdmitRatio();
+        if (v.level <= 1) {
+            return true;
+        }
+        if (v.level > 2 || v.diagnosis == null) {
+            return false;
+        }
+        for (String key : ICU_INDICATIONS) {
+            if (v.diagnosis.contains(key)) {
+                return true;
+            }
+        }
+        return false;
     }
+
+    /** 急诊诊断里真正构成 ICU 收治指征的那几类（持续生命支持/器官功能不全/大创伤）。 */
+    private static final java.util.List<String> ICU_INDICATIONS = java.util.List.of(
+            "心力衰竭", "呼吸衰竭", "休克", "多发伤", "脑血管", "意识障碍",
+            "脓毒症", "心肌梗死", "冠脉", "重症肺炎", "胰腺炎", "中毒", "脑出血");
 
     // ── 候诊兜底巡查 ────────────────────────────────────────
 

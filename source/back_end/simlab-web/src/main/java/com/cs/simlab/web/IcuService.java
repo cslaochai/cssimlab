@@ -1,59 +1,33 @@
 package com.cs.simlab.web;
 
-import java.util.Random;
-import java.util.Comparator;
-import com.cs.simlab.common.util.SimRand;
-
-import java.util.Random;
 import com.cs.simlab.biz.auth.AuthClient;
-import java.util.Random;
 import com.cs.simlab.biz.auth.Session;
-import java.util.Random;
 import com.cs.simlab.biz.config.BizSimProperties;
-import java.util.Random;
 import com.cs.simlab.biz.journey.ChaipayPayer;
-import java.util.Random;
+import com.cs.simlab.biz.journey.IcuDayCharge;
 import com.cs.simlab.biz.journey.RolePool;
-import java.util.Random;
 import com.cs.simlab.biz.journey.RoleSession;
-import java.util.Random;
 import com.cs.simlab.common.http.CallResult;
-import java.util.Random;
 import com.cs.simlab.common.http.JsonHttp;
-import java.util.Random;
+import com.cs.simlab.common.util.SimRand;
 import com.fasterxml.jackson.databind.JsonNode;
-import java.util.Random;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.util.Random;
 import com.fasterxml.jackson.databind.node.ArrayNode;
-import java.util.Random;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.util.Random;
 import org.slf4j.Logger;
-import java.util.Random;
 import org.slf4j.LoggerFactory;
-import java.util.Random;
 import org.springframework.stereotype.Service;
 
-import java.util.Random;
 import java.math.BigDecimal;
-import java.util.Random;
 import java.time.Duration;
-import java.util.Random;
 import java.time.LocalDateTime;
-import java.util.Random;
 import java.time.format.DateTimeFormatter;
-import java.util.Random;
 import java.util.ArrayDeque;
-import java.util.Random;
 import java.util.ArrayList;
-import java.util.Random;
+import java.util.Comparator;
 import java.util.Deque;
-import java.util.Random;
 import java.util.LinkedHashMap;
-import java.util.Random;
 import java.util.List;
-import java.util.Random;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
@@ -166,7 +140,7 @@ public class IcuService {
         List<JsonNode> remaining = new ArrayList<>();
         for (JsonNode stay : active) {
             if (dueForDischarge(stay, now, c.getDischargeAfterMinutes())) {
-                if (discharge(nurse, stay, now, actions)) {
+                if (discharge(pool, nurse, stay, now, actions)) {
                     continue;
                 }
             }
@@ -310,8 +284,11 @@ public class IcuService {
             if (candidates.isEmpty()) {
                 return false;
             }
-            // 等床队列先进先出：真实 ICU 按病情+等床时长排床，仿真只保留「等得久先收」这一维
-            candidates.sort(Comparator.comparing(a -> a.path("admitTime").asText("")));
+            // 排床两维：①刚到（30 分钟内）的急诊危重患者优先抢床——真实 ICU 空床先给新到的 I/II 级，
+            // 老队列再长也不能把刚推上来的危重挡在门外；②其余按等床时长先进先出。
+            candidates.sort(Comparator
+                    .comparing((JsonNode a) -> isFreshArrival(a, now) ? 0 : 1)
+                    .thenComparing(a -> a.path("admitTime").asText("")));
 
             Random rnd = SimRand.r();
             JsonNode bed = freeBeds.get(rnd.nextInt(freeBeds.size()));
@@ -345,6 +322,12 @@ public class IcuService {
             fail(actions, "ADMIT", null, "入科异常：" + e.getMessage(), null);
             return false;
         }
+    }
+
+    /** 刚到（30 分钟内入院）的待分床患者：仿真 1 分钟≈1 天，30 分钟内到达相当于「今天刚从急诊推上来」。 */
+    private boolean isFreshArrival(JsonNode candidate, LocalDateTime now) {
+        LocalDateTime admitAt = parseTime(candidate.path("admitTime").asText(""));
+        return admitAt != null && Duration.between(admitAt, now).toMinutes() <= 30;
     }
 
     private boolean recordMonitor(RoleSession nurse, JsonNode stay, LocalDateTime now,
@@ -438,7 +421,7 @@ public class IcuService {
         return body;
     }
 
-    private boolean discharge(RoleSession nurse, JsonNode stay, LocalDateTime now,
+    private boolean discharge(RolePool pool, RoleSession nurse, JsonNode stay, LocalDateTime now,
                               List<Map<String, Object>> actions) {
         long stayId = stay.path("id").asLong(0);
         if (stayId <= 0) {
@@ -463,6 +446,9 @@ public class IcuService {
             outGcs = rnd.nextInt(13, 16);
         }
         try {
+            // 出科前先把这段 ICU 停留的床日费用补记上（重症监护/特级护理/监护仪/床位 + 高值治疗档）：
+            // 急诊直收进 ICU 的患者没走病区日清单，不补的话出院结算会回「没有待结算的费用」，人永远出不了院。
+            chargeIcuStay(pool, nurse, stay, now, actions);
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("id", String.valueOf(stayId));
             body.put("outTime", now.format(TS));
@@ -494,6 +480,48 @@ public class IcuService {
             fail(actions, "OUT", stayId, "出科异常：" + e.getMessage(), null);
             return false;
         }
+    }
+
+    /**
+     * 补记一位 ICU 患者整段停留的床日费用（出科前调用）。
+     *
+     * <p>天数按压缩时间轴换算：仿真 1 分钟≈1 天 ICU 住院，所以 {now - inTime} 的分钟数就是床日数，
+     * 上限 90 天（长住患者不至于把数量记成天文数字）。失败只留痕不拦出科——
+     * 费用漏记还可以补记（feeRecord/book 幂等），人被卡在 ICU 出不来才是真问题。
+     */
+    private void chargeIcuStay(RolePool pool, RoleSession nurse, JsonNode stay, LocalDateTime now,
+                               List<Map<String, Object>> actions) {
+        long stayId = stay.path("id").asLong(0);
+        long admissionId = stay.path("admissionId").asLong(0);
+        if (stayId <= 0 || admissionId <= 0) {
+            return;
+        }
+        String patientName = stay.path("patientName").asText("");
+        LocalDateTime inTime = parseTime(stay.path("inTime").asText(""));
+        long minutes = inTime == null ? 1 : Math.max(1, Duration.between(inTime, now).toMinutes());
+        int days = (int) Math.min(90, minutes);
+        JsonNode rec = findAdmission(nurse, admissionId, patientName);
+        RoleSession cashier = pool.one("cashier");
+        if (rec == null || cashier == null) {
+            fail(actions, "CHARGE", stayId, "ICU 床日计费跳过：住院单或收费员会话缺失", stay.path("bedNo").asText(""));
+            return;
+        }
+        long patientId = rec.path("patientId").asLong(0);
+        String patientNo = rec.path("patientNo").asText("");
+        String name = rec.path("patientName").asText(patientName);
+        Long deptId = rec.path("deptId").asLong(0) > 0 ? rec.path("deptId").asLong(0) : null;
+        String deptName = rec.path("deptName").asText("");
+        Long doctorId = rec.path("doctorId").asLong(0) > 0 ? rec.path("doctorId").asLong(0) : null;
+        String doctorName = rec.path("doctorName").asText("");
+        int ok = IcuDayCharge.chargeStay(http, cashier, stayId, admissionId, patientId, patientNo, name,
+                deptId, deptName, doctorId, doctorName, days,
+                "仿真：重症医学科（ICU）停留 " + days + " 天床日费用（1 分钟≈1 天）");
+        if (ok <= 0) {
+            fail(actions, "CHARGE", stayId, "ICU 床日计费失败：一天费用都没记上", stay.path("bedNo").asText(""));
+            return;
+        }
+        actions.add(action("CHARGE", stayId, "ICU 床日计费",
+                name + " 补记 " + days + " 天床日费用（" + ok + " 项）", stayId));
     }
 
     /** 任选一张非 ICU 的空闲普通病床（出科转回病区用）；没有空闲床返回 null。 */
@@ -558,8 +586,12 @@ public class IcuService {
     }
 
     /**
-     * 进程重启补种：回读最近 2 小时内出科（转普通/专科病房）且 admissionId 有效的记录，
+     * 进程重启补种：回读最近 12 小时内出科（转普通/专科病房）且 admissionId 有效的记录，
      * 把仍在恢复期队列里的患者补回来，避免重启丢队列。
+     *
+     * <p>窗口定 12 小时而不是「最近 2 小时」：仿真 1 分钟≈1 天，重启时正在病区恢复的患者
+     * 出科时间可能已经过去很久；窗口太窄会让这些患者既不在 ICU 在科、也不在恢复期队列，
+     * 永远停在「在院、已出科、无人办理出院」的孤儿状态（实测卡过三例）。
      */
     private void seedPostIcu(RoleSession nurse, LocalDateTime now, List<Map<String, Object>> actions) {
         if (postIcuSeeded) {
@@ -570,12 +602,12 @@ public class IcuService {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("status", 2);
             body.put("pageNum", 1);
-            body.put("pageSize", 20);
+            body.put("pageSize", 50);
             CallResult r = http.post("/patient/icu/stay/listPage", nurse.token(), mapper.writeValueAsString(body));
             if (r.bizCode() != 200 || r.data() == null) {
                 return;
             }
-            LocalDateTime cutoff = now.minusMinutes(120);
+            LocalDateTime cutoff = now.minusHours(12);
             for (JsonNode s : r.data().path("records")) {
                 long admissionId = s.path("admissionId").asLong(0);
                 if (admissionId <= 0 || postIcu.containsKey(admissionId)) {
@@ -735,11 +767,18 @@ public class IcuService {
                 settle.put("remark", "仿真：ICU 转出普通病区恢复期结束，办理出院结算");
                 CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
                 if (s.bizCode() != 200) {
-                    fail(actions, "POSTICU", p.admissionId, "住院结算失败：" + s.message(), null);
-                    return false;
+                    String msg = s.message() == null ? "" : s.message();
+                    if (!msg.contains("没有待结算的费用") && !msg.contains("无待结算")) {
+                        fail(actions, "POSTICU", p.admissionId, "住院结算失败：" + msg, null);
+                        return false;
+                    }
+                    // 无应收＝这次住院确实没有待结算费用（如急诊直入 ICU 且费用已由他处结清）：
+                    // 没有账单就没有收款动作，照常办出院，别把患者卡在「已出院评估、永远不落出院」。
+                    billId = 0;
+                } else {
+                    billId = s.data() == null ? 0 : s.data().path("id").asLong(0);
+                    freshlySettled = billId > 0;
                 }
-                billId = s.data() == null ? 0 : s.data().path("id").asLong(0);
-                freshlySettled = billId > 0;
             }
             if (freshlySettled) {
                 if (insured) {

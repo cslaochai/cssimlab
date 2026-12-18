@@ -97,7 +97,9 @@ cs-sim:
     # 急诊动线：登记/复评/交班归分诊护士（10054），接诊与转回归急诊医生（10019）。
     # 两个角色都是本科室数据范围，登记科室必须与本人岗位同科，跨科直接 403。
     - role: ertriage
-      username: tangshi        # 急诊内科 分诊护士 汤诗（opd:emergency:add/edit/reeval）
+      username: zhengqianjie   # 急诊内科 分诊护士 郑倩洁（opd:emergency:add/edit/reeval）
+    - role: ertriage
+      username: zhanglu        # 急诊内科 分诊护士 张露（同上，多会话轮转，避免留观区登记人全是同一个人）
     - role: erdoctor
       username: zhouhaiyong    # 急诊内科 医生 周海永（opd:emergencyDoctor:edit，接诊/转归）
     # 急诊内科还有两位 10019：接诊按「号主医生」认人，派单派给谁就必须谁去接，

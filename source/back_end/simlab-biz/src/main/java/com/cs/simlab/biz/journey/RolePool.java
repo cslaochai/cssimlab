@@ -418,6 +418,28 @@ public final class RolePool {
         return list.get(SimRand.r().nextInt(list.size()));
     }
 
+    /**
+     * 取「本科室」的岗位会话：急诊登记这类单据会被 HIS {@code DeptScopeGuard} 按岗位科室收口，
+     * 登进来的账号只要不在该科室，登记就直接 403（实测把急诊从动线上摘掉一小时）。
+     * 先挑同科室会话，没有才退回 {@link #one(String)} 的随机派发。
+     */
+    public synchronized RoleSession oneForDept(String role, long deptId) {
+        List<RoleSession> list = byRole.get(role);
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        List<RoleSession> same = new ArrayList<>();
+        for (RoleSession s : list) {
+            if (s.deptId() == deptId) {
+                same.add(s);
+            }
+        }
+        if (same.isEmpty()) {
+            return one(role);
+        }
+        return same.size() == 1 ? same.get(0) : same.get(SimRand.r().nextInt(same.size()));
+    }
+
     public boolean has(String role) {
         return !byRole.getOrDefault(role, List.of()).isEmpty();
     }

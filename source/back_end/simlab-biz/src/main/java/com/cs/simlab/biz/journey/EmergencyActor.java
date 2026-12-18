@@ -46,6 +46,9 @@ public final class EmergencyActor {
     private static final Logger log = LoggerFactory.getLogger(EmergencyActor.class);
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+    /** ICU 待分床队列上限：超过就留观等床，不让急诊把 ICU 待床队列灌成几百条。 */
+    private static final int ICU_QUEUE_CAP = 6;
+
     /** 候诊中（登记完成，等医生接诊）。 */
     public static final String STAGE_WAITING = "WAITING";
     /** 诊治中（已接诊，等处置结论）。 */
@@ -151,8 +154,9 @@ public final class EmergencyActor {
 
     /** 建档（收费员）→ 急诊登记（分诊护士）→ 回读列表拿急诊记录 ID 与急诊号。 */
     public StageResult register(Visit v) {
-        RoleSession triage = pool.one("ertriage");
-        RoleSession doctor = pool.one("erdoctor");
+        // 登记与复评都必须落在「本人岗位科室」：DeptScopeGuard 按登记科室收口，跨科直接 403
+        RoleSession triage = pool.oneForDept("ertriage", v.deptId);
+        RoleSession doctor = pool.oneForDept("erdoctor", v.deptId);
         RoleSession cashier = pool.one("cashier");
         if (triage == null) {
             return StageResult.fail(STAGE_WAITING, "缺急诊分诊护士岗位账号（ertriage）", null);
@@ -289,7 +293,7 @@ public final class EmergencyActor {
      * 复评是台账质控的抓手，原因必须写，且要能看出「凭什么改级」。
      */
     public StageResult reevaluate(Visit v) {
-        RoleSession triage = pool.one("ertriage");
+        RoleSession triage = pool.oneForDept("ertriage", v.deptId);
         if (triage == null) {
             return StageResult.fail(STAGE_WAITING, "缺急诊分诊护士岗位账号（复评要用 opd:emergency:reeval）", null);
         }
@@ -485,8 +489,9 @@ public final class EmergencyActor {
     /**
      * ICU 还有没有能收下这位患者的位子。
      *
-     * <p>床位看板上的 ICU 床位数多于仿真在科上限（{@code max-in-icu}），只看空床会让急诊一直往里送，
-     * 待分床队列越堆越长。真实医院算的是「在科 + 等床 < 可收治位子」：位子没了，危重患者留在急诊抢救室/留观等床。
+     * <p>两件事分开算：①在科数（物理床）满了才是真的进不去，危重患者留在急诊抢救室/留观等床；
+     * ②待分床队列只做上限保护（{@link #ICU_QUEUE_CAP}），不能让历史积压把刚到的危重患者挡在门外——
+     * 一刀切「在科 + 等床 < 上限」的写法跑久了必然把 ICU 从急诊动线上彻底摘掉。
      * 判断失败（令牌缺失、接口异常）按「有位子」放行，不让权限抖动挡住临床主线。
      */
     public boolean icuBedAvailable(long icuDeptId, int maxInIcu) {
@@ -509,7 +514,10 @@ public final class EmergencyActor {
             if (queueRes.bizCode() == 200 && queueRes.data() != null && queueRes.data().isArray()) {
                 waiting = queueRes.data().size();
             }
-            return occupied + waiting < Math.max(1, maxInIcu);
+            // 位子判断拆成两件事：①物理床（在科数）——满了才是真的进不去，急诊危重只能留观等床；
+            // ②待分床队列上限——只做「别把 ICU 待床队列灌爆」的保护，不拿历史积压挡住刚到的危重患者。
+            // 早先按「在科 + 待分床 < 上限」一刀切，队列一积压急诊就再也进不去，等于把 ICU 从急诊动线上摘掉了。
+            return occupied < Math.max(1, maxInIcu) && waiting < ICU_QUEUE_CAP;
         } catch (Exception e) {
             log.warn("[急诊仿真] ICU 可收治位子探测失败，按有位子放行：{}", e.getMessage());
             return true;
@@ -709,7 +717,7 @@ public final class EmergencyActor {
      */
     private RoleSession doctorOf(Visit v) {
         RoleSession mine = pool.erDoctorByEmployeeId(v.doctorId);
-        return mine != null ? mine : pool.one("erdoctor");
+        return mine != null ? mine : pool.oneForDept("erdoctor", v.deptId);
     }
 
     // ── 选床 ───────────────────────────────────────────────────
@@ -832,7 +840,8 @@ public final class EmergencyActor {
             case 1 -> List.of("突发意识不清 10 分钟", "胸痛伴大汗、濒死感 30 分钟", "车祸伤后呼之不应",
                     "呼吸困难、口唇发绀 1 小时", "抽搐持续不止");
             case 2 -> List.of("压榨性胸痛 1 小时，向左肩放射", "突发右侧肢体无力、言语不清 2 小时",
-                    "高处坠落致左下肢畸形、疼痛", "持续性上腹痛伴呕吐 6 小时", "高热 39.8℃ 伴寒战、精神差");
+                    "高处坠落致左下肢畸形、疼痛", "持续性上腹痛伴呕吐 6 小时", "高热 39.8℃ 伴寒战、精神差",
+                    "夜间阵发性呼吸困难、不能平卧 2 天");
             case 3 -> List.of("发热 3 天，咳嗽咳痰", "右下腹痛 8 小时", "头晕伴恶心呕吐 1 天",
                     "腰部绞痛向会阴放射 2 小时", "腹泻 5 次伴轻度脱水");
             default -> List.of("右踝扭伤 2 小时", "全身皮疹伴瘙痒 1 天", "咽痛 2 天", "手指割伤，要求换药",
@@ -843,6 +852,10 @@ public final class EmergencyActor {
 
     /** 初步诊断跟着主诉走，别出现「扭伤」配「急性心梗」这种自相矛盾的组合。 */
     public static String diagnosisOf(String complaint) {
+        // 心衰是急诊最常见的危重收治来源：端坐呼吸/夜间阵发性呼吸困难/下肢水肿加重，不是「待查」
+        if (complaint.contains("不能平卧") || complaint.contains("阵发性呼吸困难") || complaint.contains("水肿加重")) {
+            return "急性心力衰竭";
+        }
         if (complaint.contains("胸痛")) {
             return "急性冠脉综合征待排";
         }
@@ -890,7 +903,7 @@ public final class EmergencyActor {
         if (diagnosis == null || diagnosis.isBlank()) {
             return null;
         }
-        if (diagnosis.contains("冠脉") || diagnosis.contains("心肌")) {
+        if (diagnosis.contains("冠脉") || diagnosis.contains("心肌") || diagnosis.contains("心力衰竭")) {
             return "心血管内科";
         }
         if (diagnosis.contains("脑血管") || diagnosis.contains("意识障碍") || diagnosis.contains("眩晕")) {

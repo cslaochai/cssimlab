@@ -181,6 +181,16 @@ cs-sim:
   # 只有需要「同一医院不同角色各造各的数据」时才手工指定。
   posts: []
 
+  # 人员目录直连 HIS 库（只读）。谁在岗、岗位有效期到哪天、登录账号叫什么，一条 SQL 从
+  # sys_employee × sys_employee_post × sys_role × sys_user 取，不经过 /system/employee|user 的分页接口：
+  # 接口按科室/角色过滤、一页 200 条，会漏人；accounts.yaml 是快照，人离职/停岗后不会自己失效。
+  # 进登录前先按这里验「这个号还在岗吗」，不在岗就换同科室同角色的在岗账号；url 留空 = 退回接口 + 快照。
+  # 与 spring.datasource（hn_simlab 留痕库）分开：这是 HIS 的库，仿真只读不写。
+  his-db:
+    url: jdbc:mysql://192.168.88.132:3306/hn_biz_his?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: xz_feng
+    password: Feng123456!
+
   # 医保局端（csmis）对接：新患者建档前先参保开户，再回写费别/医保号。
   # HIS 不存个账余额，账户在医保侧；不开户的话挂号/收费走 2301 医保侧认不到人。
   # 历史患者批量补档用 tools/insurance_onboard.py seed（接口回身份证是脱敏的，脚本走只读库补明文）。
@@ -362,8 +372,8 @@ cs-sim:
     first-delay-seconds: 15       # 启动后先探一轮
     tick-seconds: 60              # 巡检节拍
     dept-id: 19580050             # 重症医学科(ICU)
-    max-in-icu: 4                 # 在科上限
-    admit-per-round: 1            # 每轮最多新收 1 位
+    max-in-icu: 10                 # 在科上限：对齐重症医学科病区实配 12 张床，留 2 张机动
+    admit-per-round: 2            # 每轮最多新收 2 位（等床队列消化速度）
     record-interval-seconds: 45   # 两次床边监护记录最小间隔
     discharge-after-minutes: 10   # 在科满 10 分钟出科（仿真压缩口径：1 分钟≈1 天，对应 10+ 天 ICU 住院）
     # ICU 出科转普通病区后，按「恢复期 5~7 天」压缩为 5~7 分钟办理出院结算
@@ -398,18 +408,20 @@ cs-sim:
     cooldown-minutes: 15         # 单步失败冷却
 
   # ───────────── 床旁设备接入巡检：随机给在院患者接上床旁设备（输液泵共享池）─────────────
-  # 病区患者监护页上的床旁设备必须走 HIS 真链路：病区护士借用申请 → 护士长审批 → 设备科发放（自动绑到住院号，
-  # 监控页立刻出现该患者的泵与遥测）→ 出院或治疗结束 → 护士申请归还 → 设备科验收（解绑，泵回共享池）。
-  # 巡检每轮随缘挑几位在院、当前没有泵的患者发放；在用台数维持在一个小范围内（不会把共享池薅空）。
-  # 泵的上电/下机跟着 HIS 在用绑定走（BindWatcher 每 10 秒对账），这里只管业务单据。
+  # 病区患者监护页上的床旁设备必须走 HIS 真链路：病区护士借用申请 → 设备科在统一待办审批 → 设备科发放
+  # （自动绑到住院号，监控页立刻出现该患者的泵与遥测）→ 出院或治疗结束 → 护士申请归还 → 设备科验收（解绑，泵回共享池）。
+  # 巡检每个病区按「占用床位数 × 比例」配泵，并保证每区至少一台：真实三甲每个病区常备两三台输液泵，
+  # 不是全院只有两台、也不是每个患者人手一台。挑谁挂是随机的，泵的上电/下机跟着 HIS 在用绑定走。
   bedside-watch:
     enabled: true
-    interval-seconds: 60          # 巡检节拍（秒）
-    min-active: 2                 # 共享池里至少保持这么多台在用（低于就补）
-    max-active: 4                 # 同时挂在患者床旁的泵上限
-    assign-probability: 0.6       # 在用台数没到上限时，每轮尝试补 1~2 台的概率
-    min-hold-minutes: 20          # 一台泵至少用满多少分钟才会随机「治疗结束」归还
-    return-probability: 0.12      # 用满时长后，每轮随机让一位患者归还的概率
+    interval-seconds: 45          # 巡检节拍（秒）
+    target-ratio: 0.22            # 每个病区按在院人数配泵的比例（22% 左右）
+    per-ward-min: 1               # 每个病区至少保持几台在用（低于就补）
+    per-ward-max: 4               # 单个病区在用泵上限（小病区不会被塞满）
+    max-active: 120               # 全院同时挂在患者床旁的泵上限
+    assign-per-round: 3           # 每轮最多新接入几台（逐台走申请→审批→发放，别一次刷爆待办）
+    min-hold-minutes: 25          # 一台泵至少用满多少分钟才会随机「治疗结束」归还
+    return-probability: 0.15      # 用满时长后，每轮随机让一位患者归还的概率
 
   # ───────────── 普通科间 / 药学 / 其他会诊闭环：受邀科室医师接诊 → 出结论 → 回写病历 ─────────────
   # 营养会诊走 nutrition 链路；这里只收口类别 1/3/4。接诊与完成都用受邀本科室医师会话，

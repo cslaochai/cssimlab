@@ -1,6 +1,7 @@
 package com.cs.simlab.web;
 
 import java.util.Random;
+import java.util.Comparator;
 import com.cs.simlab.common.util.SimRand;
 
 import java.util.Random;
@@ -134,9 +135,15 @@ public class IcuService {
             lastNote = "岗位池未就绪";
             return out;
         }
-        RoleSession nurse = pool.wardNurseFor(c.getDeptId());
+        // ICU 入出科与床旁监护记录挂的是 ipd:icu:* 权限码，只授给「医生」(10013) 与「护士长」(10021)；
+        // 住院护士(10014) 没有这份权限，用它会 403「没有权限访问」。所以 ICU 链路固定取护士长会话，
+        // 科室没有护士长账号时才退回病区护士（此时只能记一条缺岗位，不拿管理员顶）。
+        RoleSession nurse = pool.headNurseFor(c.getDeptId());
         if (nurse == null) {
-            out.put("skipped", "缺 ICU 护理岗位（科室 " + c.getDeptId() + " 无护士/护士长账号）");
+            nurse = pool.wardNurseFor(c.getDeptId());
+        }
+        if (nurse == null) {
+            out.put("skipped", "缺 ICU 护理岗位（科室 " + c.getDeptId() + " 无护士长/护士账号）");
             lastNote = "缺 ICU 护理岗位";
             return out;
         }
@@ -263,28 +270,34 @@ public class IcuService {
                 return false;
             }
 
-            // 可入科候选：在院且当前无在科记录。
-            // 护理岗位的数据范围是「本部门」，ICU 护士长只能看到 ICU 本科室的住院患者；
-            // ICU 收人实际来自全院各病区，候选查询走全院账号读取，入科仍用护士长会话落权限与记录人。
+            // 待分床队列：按 ICU 科室收口查询（deptId），只取「已转入 ICU 病区、还没占床」的在院患者。
+            // 不分页之外的全院在院患者不参与——ICU 不会去普通病区随机拉人。
+            long icuDeptId = cfg().getDeptId();
+            String candUrl = "/patient/icu/stay/admissions?deptId=" + icuDeptId + "&limit=200";
             String readerToken = adminTokenOr(nurse.token());
-            CallResult candRes = http.get("/patient/icu/stay/admissions?limit=40", readerToken);
+            CallResult candRes = http.get(candUrl, readerToken);
             if ((candRes.bizCode() == 401 || candRes.bizCode() == 403) && !readerToken.equals(nurse.token())) {
                 adminToken = null;
-                candRes = http.get("/patient/icu/stay/admissions?limit=40", adminTokenOr(nurse.token()));
+                candRes = http.get(candUrl, adminTokenOr(nurse.token()));
             }
             if (candRes.bizCode() != 200 || candRes.data() == null || !candRes.data().isArray()) {
                 fail(actions, "ADMIT", null, "可入科候选读取失败：" + candRes.message(), null);
                 return false;
             }
+            // 「待分床」= 已转入 ICU 科室、还没落到 ICU 床上的在院患者：
+            // 急诊危重转 ICU 就落在这里等床；ICU 只认这一队列。
             List<JsonNode> candidates = new ArrayList<>();
-            List<JsonNode> erCandidates = new ArrayList<>();
             for (JsonNode a : candRes.data()) {
                 long admissionId = a.path("admissionId").asLong(0);
                 long patientId = a.path("patientId").asLong(0);
                 if (admissionId <= 0 || patientId <= 0) {
                     continue;
                 }
-                // 排除已在别的科室 ICU 在科的（候选接口已过滤，这里防一手并避开冷却中的患者）
+                if (a.path("deptId").asLong(0) != icuDeptId) {
+                    continue;
+                }
+                // 已在本 ICU 床上（有在科记录）的不会是候选，候选接口已按在科记录过滤；
+                // 这里再按科室收口，排掉普通病区的在院患者
                 if (inCooldown("ADMIT@" + admissionId, now)) {
                     continue;
                 }
@@ -293,21 +306,16 @@ public class IcuService {
                     continue;
                 }
                 candidates.add(a);
-                // 急诊转 ICU 病区（待分床）的患者优先收：保证「急诊→ICU→普通病房→出院」链路闭合
-                if (a.path("admitWay").asInt(0) == 2) {
-                    erCandidates.add(a);
-                }
             }
             if (candidates.isEmpty()) {
                 return false;
             }
-            if (!erCandidates.isEmpty()) {
-                candidates = erCandidates;
-            }
+            // 等床队列先进先出：真实 ICU 按病情+等床时长排床，仿真只保留「等得久先收」这一维
+            candidates.sort(Comparator.comparing(a -> a.path("admitTime").asText("")));
 
             Random rnd = SimRand.r();
             JsonNode bed = freeBeds.get(rnd.nextInt(freeBeds.size()));
-            JsonNode cand = candidates.get(rnd.nextInt(candidates.size()));
+            JsonNode cand = candidates.get(0);
             long admissionId = cand.path("admissionId").asLong();
             String bedNo = bed.path("bedNo").asText("");
             String candDiag = cand.path("diagnosis").asText("");
@@ -505,6 +513,12 @@ public class IcuService {
                     continue;
                 }
                 if (b.path("bedStatus").asInt(0) != 1) {
+                    continue;
+                }
+                // 妇产类病区按性别收治（HIS 出院时有临床规则校验「产科仅适用于女患者」），
+                // 仿真不带患者性别挑床，出科转病区直接跳过这类病区，避免男性患者进去后卡在出院
+                String wardText = b.path("wardName").asText("") + b.path("deptName").asText("");
+                if (wardText.contains("产科") || wardText.contains("妇科") || wardText.contains("妇产")) {
                     continue;
                 }
                 String bedId = b.path("bedId").asText("");

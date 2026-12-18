@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -112,6 +113,12 @@ public class JourneyService {
     private volatile boolean running;
     private volatile Instant startedAt;
     private volatile String mode = "journey";
+    /** 可复诊患者池：新建的患者跑完就进来，之后优先从池里取，不再无限建档案。 */
+    private final com.cs.simlab.biz.journey.PatientPool patientPool = new com.cs.simlab.biz.journey.PatientPool();
+    /** 当日新建患者计数：超过上限就只复诊，宁可空转也不凑档案数。 */
+    private final java.util.concurrent.atomic.AtomicInteger newPatientToday =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private volatile LocalDate newPatientDate = LocalDate.now();
     private ExecutorService workers;
 
     /** 漏斗：每级各算各的，一眼能看出断在哪。 */
@@ -350,13 +357,22 @@ public class JourneyService {
     public synchronized Map<String, Object> once() {
         init();
         attempted.increment();
-        JourneyRunner.Trace t = runner.run(true, random.nextBoolean());
+        // 单次跑与常驻同一个口径：优先从患者池取个老患者复诊，池空才建档。
+        com.cs.simlab.biz.journey.ReusedPatient reuse =
+                random.nextDouble() < props.getJourney().getReuseRatio()
+                        ? patientPool.next(random, LocalDate.now()) : null;
+        JourneyRunner.Trace t = reuse != null
+                ? runner.run(reuse, true, random.nextBoolean())
+                : runner.run(true, random.nextBoolean());
+        rememberPatient(t, reuse == null);
         account(t);
         persistTrace(t);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("success", t.success());
         m.put("failedStep", t.failedStep());
         m.put("failedReason", t.failedReason());
+        m.put("reused", reuse != null);
+        m.put("poolSize", patientPool.size());
         Map<String, Object> sess = new LinkedHashMap<>();
         sess.put("patientId", t.session().patientId);
         sess.put("patientNo", t.session().patientNo);
@@ -737,14 +753,30 @@ public class JourneyService {
                 continue;
             }
             attempted.increment();
+            // 优先复诊：池里取出一个老患者直接挂号，不再为他建一次档。
+            // 只有池空（比如进程刚重启）或概率落在新建档位时才建档，并受当日配额约束。
+            com.cs.simlab.biz.journey.ReusedPatient reuse =
+                    random.nextDouble() < props.getJourney().getReuseRatio()
+                            ? patientPool.next(random, LocalDate.now()) : null;
             JourneyRunner.Trace t;
             try {
-                t = runner.run(true, random.nextBoolean());
+                if (reuse != null) {
+                    t = runner.run(reuse, true, random.nextBoolean());
+                } else {
+                    if (!allowNewPatient()) {
+                        // 池子空、当天新建额度也用完：宁可空转等复诊，也不为凑指标再建空壳档案
+                        log.info("当日新建患者已达上限 {}，等待可复诊患者回流", props.getJourney().getNewPatientDailyCap());
+                        sleep(30_000L);
+                        continue;
+                    }
+                    t = runner.run(true, random.nextBoolean());
+                }
             } catch (Exception e) {
                 pushFailure("异常", e.getMessage());
                 sleep(1000);
                 continue;
             }
+            rememberPatient(t, reuse == null);
             account(t);
             persistTrace(t);
             // 真实节奏下：这一位刚走，下一位才来，间隔就是「上一位离院到下一个患者到院」的随机抖动；
@@ -762,6 +794,35 @@ public class JourneyService {
         if (System.currentTimeMillis() >= deadline) {
             stop();
         }
+    }
+
+    /**
+     * 跑完入池：新建的按配额记账，复用的原样留着。
+     *
+     * <p>只要患者档案落成了就进池——哪怕这一轮中途断在某站，
+     * 档案还在 HIS 里，下一轮正好从复诊接着用，不会变成「建完就扔」。
+     */
+    private void rememberPatient(JourneyRunner.Trace t, boolean created) {
+        if (t == null || t.session() == null || t.session().patientId <= 0) {
+            return;
+        }
+        var s = t.session();
+        if (created) {
+            newPatientToday.incrementAndGet();
+        }
+        patientPool.offer(new com.cs.simlab.biz.journey.ReusedPatient(
+                s.patientId, s.patientNo, s.patientName, s.gender, s.age, s.maritalStatus));
+    }
+
+    /** 当日还能不能再新建患者：跨天自动归零，上限 ≤0 表示不限。 */
+    private boolean allowNewPatient() {
+        LocalDate today = LocalDate.now();
+        if (!today.equals(newPatientDate)) {
+            newPatientDate = today;
+            newPatientToday.set(0);
+        }
+        int cap = props.getJourney().getNewPatientDailyCap();
+        return cap <= 0 || newPatientToday.get() < cap;
     }
 
     /** 门诊间隔：上午密集、午后稀疏，再叠加一点随机抖动。 */

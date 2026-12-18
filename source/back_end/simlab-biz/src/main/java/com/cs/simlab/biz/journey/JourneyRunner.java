@@ -81,7 +81,7 @@ public final class JourneyRunner {
     private final List<StepTrace> steps = new ArrayList<>();
 
     public Trace run(boolean withLab, boolean withInspection) {
-        return run(null, withLab, withInspection);
+        return run(null, null, withLab, withInspection);
     }
 
     /**
@@ -90,6 +90,20 @@ public final class JourneyRunner {
      *                根因就是以前人先造好、号源再随手挑，两边各抽各的。
      */
     public Trace run(Persona persona, boolean withLab, boolean withInspection) {
+        return run(persona, null, withLab, withInspection);
+    }
+
+    /**
+     * 复诊：档案已经在 HIS 里，跳过建档直接挂号走链路。
+     *
+     * <p>这是「建了就要用」的落点——新建过一次的患者从池子里再回来，
+     * 涨的是就诊次，不再是患者档案。
+     */
+    public Trace run(ReusedPatient reused, boolean withLab, boolean withInspection) {
+        return run(null, reused, withLab, withInspection);
+    }
+
+    private Trace run(Persona persona, ReusedPatient reused, boolean withLab, boolean withInspection) {
         steps.clear();
         VisitSession s = new VisitSession();
 
@@ -98,20 +112,26 @@ public final class JourneyRunner {
             return fail(s, "号源", "当天没有可用号源（排班补号失败，检查 journey.dept-id / doctor-id / room-id）");
         }
         DeptProfile profile = DeptProfile.of(slot.deptName());
-        if (persona == null) {
+        if (persona == null && reused == null) {
             persona = PersonaFactory.forDept(slot.deptName());
         }
-        int age = DeptProfile.ageOf(persona.birthDate());
-        DeptProfile.Visit visit = profile.visit(persona.gender(), random);
-        Vitals vitals = Vitals.of(persona.birthDate(), persona.gender(), feverOf(visit), random);
+        // 复诊患者只有年龄、没有生日：按「今天减 N 年」还原一个生日。
+        // 体征与过敏史的抽样只看年龄段，不影响链路任何一步。
+        int gender = persona != null ? persona.gender() : reused.gender();
+        LocalDate birthDate = persona != null
+                ? persona.birthDate()
+                : LocalDate.now().minusYears(Math.max(1, reused.age()));
+        int age = DeptProfile.ageOf(birthDate);
+        DeptProfile.Visit visit = profile.visit(gender, random);
+        Vitals vitals = Vitals.of(birthDate, gender, feverOf(visit), random);
         // 过敏史跟人走：同一份数据既写病历「过敏史」，也写健康档案的过敏明细
-        AllergyFactory.Profile allergy = AllergyFactory.of(persona.birthDate(), persona.gender(), random);
+        AllergyFactory.Profile allergy = AllergyFactory.of(birthDate, gender, random);
 
-        s.patientName = persona.name();
-        s.gender = persona.gender();
-        s.maritalStatus = persona.maritalStatus();
-        s.idCard = persona.idCard();
-        s.phone = persona.phone();
+        s.patientName = persona != null ? persona.name() : reused.patientName();
+        s.gender = gender;
+        s.maritalStatus = persona != null ? persona.maritalStatus() : reused.maritalStatus();
+        s.idCard = persona != null ? persona.idCard() : null;
+        s.phone = persona != null ? persona.phone() : null;
         s.age = age;
         s.allergyText = allergy.text();
         s.chiefComplaint = visit.chief();
@@ -142,58 +162,68 @@ public final class JourneyRunner {
         RoleSession lab = pool.one("lab");
         RoleSession inspection = pool.one("inspection");
 
-        // ① 建档
-        ObjectNode p = http.mapper().createObjectNode();
-        p.put("patientName", s.patientName);
-        p.put("gender", s.gender);
-        p.put("idCard", s.idCard);
-        p.put("birthDate", persona.birthDate().toString());
-        p.put("phone", s.phone);
-        p.put("address", persona.address());
-        p.put("nation", persona.nation());
-        p.put("maritalStatus", persona.maritalStatus());
-        p.put("bloodType", persona.bloodType());
-        p.put("occupation", persona.occupation());
-        p.put("cardType", 1);
-        p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
-        // 护士在岗时走结构化明细；缺岗位才退回主档文本，避免 HIS 自动迁移出一条「未评估」的重复记录
-        if (allergy.hasAllergy() && allergyNurse == null) {
-            p.put("allergyHistory", allergy.summary());
-        }
-
-        // 先在医保局端参保开户：HIS 只存费别和医保号，个账余额在医保侧，
-        // 没有参保档案，挂号/收费走 2301 时医保侧认不到人，个账一分都扣不动。
-        String insType = insurance == null ? null
-                : insurance.ensureInsured(s.idCard, s.patientName, s.gender, age);
-        boolean insured = insType != null;
-        if (insured) {
-            p.put("medicalInsuranceType", insType);
-            p.put("medicalInsuranceNo", s.idCard);
-        }
-
-        CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
-        if (!ok(created) && created.message() != null && created.message().contains("已建档")) {
-            // HIS 是「一人一档」：这张身份证前几天来过了，再建就被按重复证件号挡回。
-            // 真实门诊里这就是窗口最常见的「调档」——按身份证把老档调出来接着走，不是失败。
-            CallResult matched = http.get("/patient/matchByIdCard?idCard="
-                    + java.net.URLEncoder.encode(s.idCard, java.nio.charset.StandardCharsets.UTF_8), cashier.token());
-            if (ok(matched) && matched.data() != null && matched.data().path("id").asLong() > 0) {
-                s.patientId = matched.data().path("id").asLong();
-                s.patientNo = matched.data().path("patientNo").asText("");
-                s.stage = "建档";
-                steps.add(new StepTrace("建档", true, 200, "调档复用既有患者档案", matched.elapsedMs()));
-            } else {
-                return fail(s, "建档", created.message());
-            }
-        } else if (!ok(created)) {
-            return fail(s, "建档", created.message());
-        } else {
-            s.patientId = created.data().path("id").asLong();
-            s.patientNo = created.data().path("patientNo").asText("");
+        boolean insured = false;
+        if (reused != null) {
+            // ① 调档：老患者直接挂回原档案，复诊不再建一次档。
+            // 「建了就要用」的落点——池子里的患者反复回来，涨的是就诊次，不是档案数。
+            s.patientId = reused.patientId();
+            s.patientNo = reused.patientNo();
             s.stage = "建档";
-        }
-        if (allergy.hasAllergy() && allergyNurse != null) {
-            AllergyWriter.write(http, allergyNurse, s.patientId, allergy);
+            steps.add(new StepTrace("建档", true, 200, "调档复用既有患者 " + reused.patientNo(), 0));
+        } else {
+            // ① 建档
+            ObjectNode p = http.mapper().createObjectNode();
+            p.put("patientName", s.patientName);
+            p.put("gender", s.gender);
+            p.put("idCard", s.idCard);
+            p.put("birthDate", birthDate.toString());
+            p.put("phone", s.phone);
+            p.put("address", persona.address());
+            p.put("nation", persona.nation());
+            p.put("maritalStatus", persona.maritalStatus());
+            p.put("bloodType", persona.bloodType());
+            p.put("occupation", persona.occupation());
+            p.put("cardType", 1);
+            p.put("remark", PersonaFactory.SIM_PATIENT_REMARK);
+            // 护士在岗时走结构化明细；缺岗位才退回主档文本，避免 HIS 自动迁移出一条「未评估」的重复记录
+            if (allergy.hasAllergy() && allergyNurse == null) {
+                p.put("allergyHistory", allergy.summary());
+            }
+
+            // 先在医保局端参保开户：HIS 只存费别和医保号，个账余额在医保侧，
+            // 没有参保档案，挂号/收费走 2301 时医保侧认不到人，个账一分都扣不动。
+            String insType = insurance == null ? null
+                    : insurance.ensureInsured(s.idCard, s.patientName, s.gender, age);
+            insured = insType != null;
+            if (insured) {
+                p.put("medicalInsuranceType", insType);
+                p.put("medicalInsuranceNo", s.idCard);
+            }
+
+            CallResult created = call("建档", "/patient/patientUpsert", cashier, p);
+            if (!ok(created) && created.message() != null && created.message().contains("已建档")) {
+                // HIS 是「一人一档」：这张身份证前几天来过了，再建就被按重复证件号挡回。
+                // 真实门诊里这就是窗口最常见的「调档」——按身份证把老档调出来接着走，不是失败。
+                CallResult matched = http.get("/patient/matchByIdCard?idCard="
+                        + java.net.URLEncoder.encode(s.idCard, java.nio.charset.StandardCharsets.UTF_8), cashier.token());
+                if (ok(matched) && matched.data() != null && matched.data().path("id").asLong() > 0) {
+                    s.patientId = matched.data().path("id").asLong();
+                    s.patientNo = matched.data().path("patientNo").asText("");
+                    s.stage = "建档";
+                    steps.add(new StepTrace("建档", true, 200, "调档复用既有患者档案", matched.elapsedMs()));
+                } else {
+                    return fail(s, "建档", created.message());
+                }
+            } else if (!ok(created)) {
+                return fail(s, "建档", created.message());
+            } else {
+                s.patientId = created.data().path("id").asLong();
+                s.patientNo = created.data().path("patientNo").asText("");
+                s.stage = "建档";
+            }
+            if (allergy.hasAllergy() && allergyNurse != null) {
+                AllergyWriter.write(http, allergyNurse, s.patientId, allergy);
+            }
         }
         // 真实节奏：窗口建卡要排队，不是点一下就好
         dwell("register");
@@ -226,13 +256,17 @@ public final class JourneyRunner {
             if (!use.slotTime().isBlank()) {
                 a.put("slotTime", use.slotTime());
             }
-            a.put("visitType", 1);
+            // 复诊老患者按 VisitTypeEnum 记 2-复诊：HIS 的挂号判重按「患者+排班+就诊类型」，
+            // 写成初诊会和这位患者之前的初诊号撞上，整条复诊链路断在窗口。
+            a.put("visitType", reused != null ? 2 : 1);
             a.put("registSource", 1);
             regist = call("挂号", "/appoint/appointUpsert", registrar, a);
             if (ok(regist)) {
                 break;
             }
-            if (!regist.message().contains("约满")) {
+            // 约满换号段；「不可重复」是同一患者撞了同一排班（当天已挂过这一科），
+            // 同样换个号段继续——窗口的真实处理就是换医生，不是把患者赶走。
+            if (!regist.message().contains("约满") && !regist.message().contains("不可重复")) {
                 break;
             }
             // 这个号段真被约满了：从本地池摘掉，别让下一个患者再撞它

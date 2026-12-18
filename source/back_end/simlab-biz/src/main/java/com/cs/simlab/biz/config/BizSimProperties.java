@@ -76,6 +76,15 @@ public class BizSimProperties {
      */
     private boolean directoryFill = true;
 
+    /**
+     * 人员目录直连 HIS 库（权威口径）。
+     *
+     * <p>账号/在职员工/岗位有效期从 {@code sys_employee × sys_employee_post × sys_role × sys_user}
+     * 直接读，不经过接口：接口按科室/角色分页过滤，会漏人；yml 里的账号是快照，人离职/停岗后不会自己变。
+     * url 留空即退回「接口目录 + yml 快照」的老路径。
+     */
+    private HisDb hisDb = new HisDb();
+
     /** 排班业务异常的处置助手（模型兜底），默认关闭。 */
     private AiArbiter aiArbiter = new AiArbiter();
 
@@ -340,6 +349,51 @@ public class BizSimProperties {
 
     public void setDirectoryFill(boolean directoryFill) {
         this.directoryFill = directoryFill;
+    }
+
+    public HisDb getHisDb() {
+        return hisDb;
+    }
+
+    public void setHisDb(HisDb hisDb) {
+        this.hisDb = hisDb;
+    }
+
+    /**
+     * HIS 库只读连接：仿真只借它查人（在岗/岗位/账号），不写任何一张表。
+     *
+     * <p>与 {@code spring.datasource}（hn_simlab 留痕库）分开配：一个是自己的库，一个是 HIS 的库，
+     * 混用会在「留痕库换地址」时把人员目录一起带走。
+     */
+    public static class HisDb {
+        /** 形如 jdbc:mysql://host:3306/hn_biz_his?...；留空 = 不直读，退回接口目录。 */
+        private String url = "";
+        private String username = "";
+        private String password = "";
+
+        public String getUrl() {
+            return url;
+        }
+
+        public void setUrl(String url) {
+            this.url = url;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+
+        public String getPassword() {
+            return password;
+        }
+
+        public void setPassword(String password) {
+            this.password = password;
+        }
     }
 
     public Journey getJourney() {
@@ -765,6 +819,20 @@ public class BizSimProperties {
          */
         private int paceMinSeconds = 180;
         private int paceMaxSeconds = 600;
+        /**
+         * 复诊优先比例：每轮先按这个概率从「可复用患者池」里取老患者挂号。
+         *
+         * <p>取不到（池空）或概率落在新建档位时才建档，建档还受 new-patient-daily-cap 约束。
+         * 这一条是「不许无限建患者」的总闸：仿真跑一天，涨的是就诊次，不是患者档案。
+         */
+        private double reuseRatio = 0.85;
+        /**
+         * 单个进程每天最多新建几个患者档案。0 = 不限。
+         *
+         * <p>患者池是进程内存，重启后为空，需要新建几个把池子撑起来；
+         * 但绝不能回到「每秒建一个、建完就扔」——那样的档案永远没有就诊脉络。
+         */
+        private int newPatientDailyCap = 200;
         /** 门诊营业时段：这个区间之外不接诊，免得半夜还在造挂号。 */
         private String businessStart = "08:00";
         private String businessEnd = "17:00";
@@ -1015,6 +1083,22 @@ public class BizSimProperties {
 
         public void setPaceMaxSeconds(int paceMaxSeconds) {
             this.paceMaxSeconds = paceMaxSeconds;
+        }
+
+        public double getReuseRatio() {
+            return reuseRatio;
+        }
+
+        public void setReuseRatio(double reuseRatio) {
+            this.reuseRatio = reuseRatio;
+        }
+
+        public int getNewPatientDailyCap() {
+            return newPatientDailyCap;
+        }
+
+        public void setNewPatientDailyCap(int newPatientDailyCap) {
+            this.newPatientDailyCap = newPatientDailyCap;
         }
 
         public String getBusinessStart() {

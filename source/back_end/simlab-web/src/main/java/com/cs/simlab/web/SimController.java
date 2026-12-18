@@ -518,6 +518,10 @@ public class SimController {
     public Map<String, Object> journeyStatus() {
         Map<String, Object> m = journey.status();
         m.put("wardWatch", wardService.statusMap());
+        // 人员目录取数口径：直连 HIS 库（his-db）还是退回接口 + yml 快照；顺带在岗人数/账号数。
+        if (journey.pool() != null) {
+            m.put("peopleDirectory", journey.pool().directoryStatus());
+        }
         return m;
     }
 

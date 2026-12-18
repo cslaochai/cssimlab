@@ -67,6 +67,13 @@ public final class NurseRosterService {
     private final AuthClient auth;
     private final ObjectMapper mapper = new ObjectMapper();
 
+    /**
+     * HIS 库只读人员目录：配置里的 {@code head-nurses} 是科室 → 账号的快照，
+     * 有人调科室、护士长换人时不会自己变。配置里没有的科室按 10021 + dept_id 问它要人，
+     * 库不可用（没配 his-db）时为 null，退回「配置账号 → 护理调配员兜底」的老路径。
+     */
+    private final HisDbDirectory directory;
+
     /** 账号 → 已切好岗位的会话。56 个账号各登录一次，别每个病区重新登。 */
     private final Map<String, RoleSession> sessions = new HashMap<>();
     /** 科室 → 上级科室，查审核人时上溯用。 */
@@ -79,9 +86,14 @@ public final class NurseRosterService {
     private volatile Map<String, Object> lastRun = new LinkedHashMap<>();
 
     public NurseRosterService(BizSimProperties props, JsonHttp http) {
+        this(props, http, HisDbDirectory.from(props));
+    }
+
+    public NurseRosterService(BizSimProperties props, JsonHttp http, HisDbDirectory directory) {
         this.props = props;
         this.http = http;
         this.auth = new AuthClient(http);
+        this.directory = directory;
     }
 
     // ───────────────────────── 对外入口 ─────────────────────────
@@ -491,6 +503,13 @@ public final class NurseRosterService {
     /** 铺班会话：有本科室护士长用护士长；护士长岗失效/缺失时降级护理调配员(10044，全院数据范围)兜底，单个科室不可用不阻塞整轮。 */
     private RoleSession rosterSession(Unit u) {
         String head = props.getNurseRoster().getHeadNurses().get(String.valueOf(u.deptId()));
+        if (head == null || head.isBlank()) {
+            // 配置里没有这个科室：按 10021 + dept_id 问 HIS 库要一位在岗护士长（库里也没有就不硬顶）
+            head = directory == null ? null : directory.findUsername(ROLE_HEAD_NURSE, u.deptId(), null);
+            if (head != null && !head.isBlank()) {
+                log.info("科室 {} 配置里没有护士长账号，按 HIS 库取到 {}", u.deptId(), head);
+            }
+        }
         if (head != null) {
             try {
                 return session(ROLE_HEAD_NURSE, head, u.deptId());

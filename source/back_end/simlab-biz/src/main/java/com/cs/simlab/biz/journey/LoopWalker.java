@@ -9,6 +9,7 @@ import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.loop.LoopSpec;
 import com.cs.simlab.common.scenario.JsonPathLite;
 import com.cs.simlab.common.scenario.VarContext;
+import com.cs.simlab.common.util.SimRand;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
@@ -293,7 +294,12 @@ public final class LoopWalker {
         admit.put("bedId", bedId);
         admit.put("deptId", deptId);
         admit.put("admitDoctorId", doctor.employeeId());
-        admit.put("admitTime", LocalDateTime.now().format(TS));
+        // 铺底的在院患者不是「刚刚入院」：入院时点往回拨 1~5 天，住院天数才有梯度，
+        // 不然床日费、平均住院日、今日出院统计全是 0~1 天
+        admit.put("admitTime", LocalDateTime.now()
+                .minusDays(1 + SimRand.r().nextInt(5))
+                .minusHours(1 + SimRand.r().nextInt(10))
+                .format(TS));
         admit.put("admitWay", 1);
         admit.put("admitDiagnosisName", diag.name());
         admit.put("admitDiagnosisCode", diag.icd());

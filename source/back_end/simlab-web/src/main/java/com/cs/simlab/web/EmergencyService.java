@@ -320,16 +320,20 @@ public class EmergencyService {
                     return;
                 }
                 double roll = SimRand.r().nextDouble();
-                if (shouldTryIcu(v, cfg)) {
-                    // 危重/病情恶化：直接收入 ICU 病区（待分床），由 ICU 分床入科接手
+                boolean critical = criticalForIcu(v, cfg);
+                if (critical && actor.icuBedAvailable(props.getIcuWatch().getDeptId(), props.getIcuWatch().getMaxInIcu())) {
+                    // 危重 + ICU 有空床：直接收入 ICU 病区（待分床），由 ICU 分床入科接手
                     res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
                     path = "/emergency/admit";
-                    if (res.ok()) {
-                        // 已转 ICU，不再走普通住院/离院出口
-                    } else {
+                    if (!res.ok()) {
                         log.warn("[急诊仿真] 转 ICU 失败，回退普通出口：{}", res.message());
                         res = null;
                     }
+                } else if (critical) {
+                    // 危重但 ICU 满床：留在急诊抢救室/留观等床，不下发普通病房
+                    res = actor.observe(v);
+                    path = "/emergency/updateStatus";
+                    log.info("[急诊仿真] {} 危重但 ICU 满床，转留观等床", v.patientName);
                 } else {
                     res = null;
                 }
@@ -359,12 +363,19 @@ public class EmergencyService {
                     return;
                 }
                 res = null;
-                if (shouldTryIcu(v, cfg)) {
-                    res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
-                    path = "/emergency/admit";
-                    if (!res.ok()) {
-                        log.warn("[急诊仿真] 留观转 ICU 失败，回退普通出口：{}", res.message());
-                        res = null;
+                boolean critical = criticalForIcu(v, cfg);
+                if (critical) {
+                    if (actor.icuBedAvailable(props.getIcuWatch().getDeptId(), props.getIcuWatch().getMaxInIcu())) {
+                        res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
+                        path = "/emergency/admit";
+                        if (!res.ok()) {
+                            log.warn("[急诊仿真] 留观转 ICU 失败，回退普通出口：{}", res.message());
+                            res = null;
+                        }
+                    } else {
+                        // 留观等床：ICU 没床就不下发普通病房，下一轮再看
+                        actions.add(action(stage, v.patientName, true, "ICU 满床，留观等床", null, null));
+                        return;
                     }
                 }
                 if (res == null) {
@@ -414,8 +425,8 @@ public class EmergencyService {
         actions.add(action(nextStage, v.patientName, true, res.message(), res.bizCode(), res.httpStatus()));
     }
 
-    /** 是否直接收入 ICU：I/II 级危重必转，其余按配置比例模拟病情恶化。 */
-    private boolean shouldTryIcu(Visit v, BizSimProperties.Emergency cfg) {
+    /** 危重判定：I/II 级必转 ICU，其余按配置比例模拟病情恶化（一次掷骰，调用方只调一次）。 */
+    private boolean criticalForIcu(Visit v, BizSimProperties.Emergency cfg) {
         if (cfg.getIcuAdmitRatio() <= 0) {
             return false;
         }
@@ -583,6 +594,9 @@ public class EmergencyService {
             long doctorId = row.path("doctorId").asLong(0);
             int level = row.path("triageLevel").asInt(3);
             String diagnosis = row.path("diagnosis").asText("");
+            // 床位要按患者本人年龄/性别挑：这里以前传死 30 岁男性，81 岁老人被收进急诊儿科
+            int ageYears = row.path("age").asInt(0);
+            int gender = row.path("gender").asInt(0);
             if (cooledWait("TREAT_CLOSE@" + id)) {
                 continue;
             }
@@ -604,7 +618,7 @@ public class EmergencyService {
                     died.increment();
                 }
             } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio()) {
-                res = actor.observeById(doctor, id, no);
+                res = actor.observeById(doctor, id, no, ageYears, gender);
                 if (res.ok()) {
                     observedN++;
                     observed.increment();
@@ -620,7 +634,7 @@ public class EmergencyService {
                     }
                 }
             } else if (roll < cfg.getDeathRatio() + cfg.getObserveRatio() + cfg.getAdmitRatio()) {
-                res = actor.admitById(doctor, id, no, diagnosis);
+                res = actor.admitById(doctor, id, no, diagnosis, ageYears, gender);
                 if (res.ok()) {
                     admittedN++;
                     admitted.increment();
@@ -735,7 +749,8 @@ public class EmergencyService {
                 }
             } else if (level <= 2 || SimRand.r().nextDouble() < cfg.getOverdueAdmitRatio()) {
                 // I/II 级不论配比一律先试收住院；取不到床再改离院，不留挂着
-                res = actor.admitById(doctor, id, no, row.path("diagnosis").asText(""));
+                res = actor.admitById(doctor, id, no, row.path("diagnosis").asText(""),
+                        row.path("age").asInt(0), row.path("gender").asInt(0));
                 if (res.ok()) {
                     admittedN++;
                     admitted.increment();
@@ -866,12 +881,17 @@ public class EmergencyService {
 
         double roll = SimRand.r().nextDouble();
         res = null;
-        if (shouldTryIcu(v, cfg)) {
+        boolean critical = criticalForIcu(v, cfg);
+        if (critical && actor.icuBedAvailable(props.getIcuWatch().getDeptId(), props.getIcuWatch().getMaxInIcu())) {
             res = actor.admitToIcu(v, props.getIcuWatch().getDeptId());
             if (!res.ok()) {
                 log.warn("[急诊仿真] once 转 ICU 失败，回退普通出口：{}", res.message());
                 res = null;
             }
+        } else if (critical) {
+            // 危重但 ICU 满床：转留观等床
+            res = actor.observe(v);
+            log.info("[急诊仿真] {} 危重但 ICU 满床，转留观等床", v.patientName);
         }
         if (res == null) {
             if (roll < cfg.getDeathRatio()) {

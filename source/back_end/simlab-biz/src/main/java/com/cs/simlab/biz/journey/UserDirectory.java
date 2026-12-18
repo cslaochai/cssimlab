@@ -69,6 +69,102 @@ public final class UserDirectory {
     }
 
     /**
+     * 优先直连 HIS 库组建目录，库不可用才回落到接口。
+     *
+     * <p>接口那条路要按页拉「全量账号 + 在职员工」，一页 200 条、上限 50 页，且离职/停岗口径由接口自己拼；
+     * 库直读是一条 SQL，口径写在 SQL 里（在岗 + 岗位有效期覆盖今天 + 账号启用），漏不了人也解释得清。
+     * 见 {@link HisDbDirectory}。
+     */
+    public static UserDirectory load(JsonHttp http, AuthClient auth, String username, String password,
+                                     HisDbDirectory db) {
+        if (db != null && db.available()) {
+            try {
+                List<HisDbDirectory.Person> rows = db.snapshot();
+                if (!rows.isEmpty()) {
+                    return fromDb(rows);
+                }
+                log.warn("HIS 库里没有任何在岗人员（账号/岗位全空），退回接口目录");
+            } catch (RuntimeException e) {
+                log.warn("人员目录直读 HIS 库失败，退回接口：{}", e.getMessage());
+            }
+        }
+        return load(http, auth, username, password);
+    }
+
+    /** 库里的「在岗员工 × 岗位 × 账号」行 → 账号清单 + 员工档案（多岗位合并成一条 Staff）。 */
+    private static UserDirectory fromDb(List<HisDbDirectory.Person> rows) {
+        List<Account> accounts = new ArrayList<>();
+        Map<String, Account> accountByName = new LinkedHashMap<>();
+        Map<Long, StaffBuilder> staff = new LinkedHashMap<>();
+        int enabled = 0;
+        int never = 0;
+        for (HisDbDirectory.Person p : rows) {
+            if (p.hasAccount()) {
+                Account a = accountByName.get(p.userName());
+                if (a == null) {
+                    String realName = p.realName() == null || p.realName().isBlank() ? p.empName() : p.realName();
+                    a = new Account(p.userName(), realName, p.empId(), 1, p.lastLoginTime());
+                    accountByName.put(p.userName(), a);
+                    accounts.add(a);
+                    enabled++;
+                    if (a.neverLogged()) {
+                        never++;
+                    }
+                }
+            }
+            StaffBuilder b = staff.get(p.empId());
+            if (b == null) {
+                b = new StaffBuilder(p.empId(), p.empName(), p.empCode(), p.empType(),
+                        p.deptId(), p.deptName(), p.hasAccount() ? p.userName() : null);
+                staff.put(p.empId(), b);
+            }
+            if (p.primary() && b.deptId <= 0) {
+                b.deptId = p.deptId();
+                b.deptName = p.deptName();
+            }
+            if (b.userName == null && p.hasAccount()) {
+                b.userName = p.userName();
+            }
+            if (p.roleCode() != null && !p.roleCode().isBlank()) {
+                b.roles.add(p.roleCode());
+            }
+        }
+        List<Staff> list = new ArrayList<>(staff.size());
+        Map<Integer, Integer> byType = new LinkedHashMap<>();
+        for (StaffBuilder b : staff.values()) {
+            list.add(new Staff(b.empId, b.empName, b.empCode, b.empType, b.deptId, b.deptName, b.userName, b.roles));
+            byType.merge(b.empType, 1, Integer::sum);
+        }
+        UserDirectory dir = new UserDirectory(accounts, list);
+        log.info("HIS 人员目录已按库直读缓存：账号 {} 个（启用 {}，从未登录 {}），在岗员工 {} 人（按类型 {}）",
+                accounts.size(), enabled, never, list.size(), byType);
+        return dir;
+    }
+
+    /** 建档用的可变壳：一条员工可能挂多条岗位，合并完再转成不可变 Staff。 */
+    private static final class StaffBuilder {
+        final long empId;
+        final String empName;
+        final String empCode;
+        final int empType;
+        long deptId;
+        String deptName;
+        String userName;
+        final Set<String> roles = new LinkedHashSet<>();
+
+        StaffBuilder(long empId, String empName, String empCode, int empType,
+                     long deptId, String deptName, String userName) {
+            this.empId = empId;
+            this.empName = empName;
+            this.empCode = empCode;
+            this.empType = empType;
+            this.deptId = deptId;
+            this.deptName = deptName;
+            this.userName = userName;
+        }
+    }
+
+    /**
      * 拉全量账号 + 在职员工并缓存；HIS 不可用时返回空目录，不抛异常（仿真照旧靠 yml 账号跑）。
      */
     public static UserDirectory load(JsonHttp http, AuthClient auth, String username, String password) {

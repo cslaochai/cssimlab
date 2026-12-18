@@ -116,6 +116,8 @@ public final class RolePool {
     private JsonHttp http;
     private AuthClient auth;
     private PostDirectory directory;
+    /** HIS 库直读的人员目录（权威口径）：配了 his-db 才非空，所有账号先过它验在岗。 */
+    private HisDbDirectory hisDb;
     /** HIS 全量账号 + 在职员工快照（启动时拉一次）。 */
     private UserDirectory userDirectory;
     /** token → 账号名：会话过期要重登时，得知道当时是拿哪个账号登的。 */
@@ -134,9 +136,11 @@ public final class RolePool {
             accounts = List.of(defaultAdmin(props));
         }
         java.util.Set<String> logged = new java.util.LinkedHashSet<>();
-        // 第一件事：把 HIS「用户管理」里的全量账号与在职员工拉下来缓存。
-        // 后面缺岗位、补人手、挑人登录都从这份缓存里取，不再只认 yml 里那几个快照账号。
-        UserDirectory dir = UserDirectory.load(http, auth, props.getUsername(), props.getPassword());
+        // 先拿 HIS 库只读目录：谁在岗、岗位什么时候到期、账号叫什么，一条 SQL 说完。
+        // 账号/员工目录与「配置账号是否还有效」都先问它，再退接口。
+        HisDbDirectory db = HisDbDirectory.from(props);
+        // 第二件事：把 HIS 的人员目录拉下来缓存——库直读优先，连不上才走 /system/user|employee 分页接口。
+        UserDirectory dir = UserDirectory.load(http, auth, props.getUsername(), props.getPassword(), db);
         // 配置里的账号是快照：人调岗、离职之后就对不上了，登录失败时回 HIS 查一次当前在岗的人
         PostDirectory postDir = props.isDirectoryFill()
                 ? new PostDirectory(http, auth, props.getUsername(), props.getPassword()) : null;
@@ -144,6 +148,7 @@ public final class RolePool {
         pool.http = http;
         pool.auth = auth;
         pool.directory = postDir;
+        pool.hisDb = db;
         pool.userDirectory = dir;
         for (BizSimProperties.Account acc : accounts) {
             String role = acc.getRole() == null ? "admin" : acc.getRole();
@@ -259,29 +264,56 @@ public final class RolePool {
      */
     private RoleSession loginWithFallback(String username, String password, String role,
                                           String roleCode, Long deptId) {
-        if (username == null || username.isBlank()) {
-            if (directory == null) {
+        // 进登录之前先问 HIS 库一句「这个号现在还在岗吗」：离职、停岗、岗位过期的人一律不试，
+        // 直接换成本科室同角色在岗的人——配置写的是快照，库才是事实。
+        String user = username;
+        if (user != null && !user.isBlank() && hisDb != null && hisDb.available()
+                && !hisDb.isActiveAccount(user)) {
+            String filled = resolveActive(roleCode, deptId, user);
+            if (filled != null) {
+                log.warn("配置账号 {} 在 HIS 已不在岗（离职/停岗/岗位过期），改用 {}（{}@{}）",
+                        user, filled, roleCode, deptId);
+                user = filled;
+            } else {
+                log.warn("配置账号 {} 在 HIS 已不在岗，且没有同角色在岗的人可顶（{}@{）",
+                        user, roleCode, deptId);
+                user = null;
+            }
+        }
+        if (user == null || user.isBlank()) {
+            if (directory == null && (hisDb == null || !hisDb.available())) {
                 throw new IllegalStateException("未配账号，且已关闭自动补位");
             }
-            String filled = directory.findUsername(roleCode, deptId, null);
+            String filled = resolveActive(roleCode, deptId, null);
             if (filled == null) {
-                throw new IllegalStateException("未配账号，HIS 里也没有在岗的 " + roleCode);
+                throw new IllegalStateException("未配账号，在岗目录里也没有 " + roleCode + "@" + deptId);
             }
-            log.info("岗位 {} 未配账号，按角色码 {} 从 HIS 取到 {}（科室 {}）", role, roleCode, filled, deptId);
+            log.info("岗位 {} 未配账号，按角色码 {} 从在岗目录取到 {}（科室 {}）", role, roleCode, filled, deptId);
             return remember(loginAs(filled, password, role, roleCode, deptId), filled, password);
         }
         try {
-            return remember(loginAs(username, password, role, roleCode, deptId), username, password);
+            return remember(loginAs(user, password, role, roleCode, deptId), user, password);
         } catch (RuntimeException first) {
-            String filled = directory == null ? null : directory.findUsername(roleCode, deptId, username);
+            String filled = resolveActive(roleCode, deptId, user);
             if (filled == null) {
                 throw first;
             }
             RoleSession s = remember(loginAs(filled, password, role, roleCode, deptId), filled, password);
-            log.warn("岗位 {}（{}）登录/切岗失败（{}），改用 HIS 当前在岗的 {}",
-                    role, username, first.getMessage(), filled);
+            log.warn("岗位 {}（{}）登录/切岗失败（{}），改用同角色在岗的 {}",
+                    role, user, first.getMessage(), filled);
             return s;
         }
+    }
+
+    /** 在岗目录：直读 HIS 库优先，库连不上才走接口；都没有返回 null（宁可缺岗位，不拿错人顶）。 */
+    private String resolveActive(String roleCode, Long deptId, String exclude) {
+        if (hisDb != null && hisDb.available()) {
+            String fromDb = hisDb.findUsername(roleCode, deptId, exclude);
+            if (fromDb != null && !fromDb.isBlank()) {
+                return fromDb;
+            }
+        }
+        return directory == null ? null : directory.findUsername(roleCode, deptId, exclude);
     }
 
     /**
@@ -395,6 +427,27 @@ public final class RolePool {
         byRole.forEach((role, list) -> m.put(role,
                 list.stream().map(s -> s.realName() + "@" + s.deptId() + "(" + s.roleCode() + ")").toList()));
         return m;
+    }
+
+    /**
+     * 人员目录的取数口径：看板上要能一眼看出「这些人是从 HIS 库直读的，还是退回接口/yml 快照」。
+     *
+     * <p>直读不可用（没配 his-db 或库连不上）时 source=his-api/yml——那种情况下离职的人不会自动失效，
+     * 只能靠 accounts.yaml 手工维护，正是这个改造要消掉的状态。
+     */
+    public Map<String, Object> directoryStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean db = hisDb != null && hisDb.available();
+        out.put("source", db ? "his-db" : "his-api/yml");
+        out.put("directoryFill", props != null && props.isDirectoryFill());
+        if (hisDb != null) {
+            out.put("hisDb", hisDb.snapshotSummary());
+        }
+        out.put("configuredAccounts", props == null ? 0 : props.getAccounts().size());
+        Map<String, Integer> roleCount = new LinkedHashMap<>();
+        byRole.forEach((role, list) -> roleCount.put(role, list.size()));
+        out.put("roles", roleCount);
+        return out;
     }
 
     /** 医生岗位必须与排班医生同科室，否则叫号/接诊会落到别的科室队列上。 */
@@ -614,11 +667,18 @@ public final class RolePool {
             try {
                 RoleSession s = null;
                 if (user != null && !user.isBlank()) {
-                    s = remember(loginAs(user, props.getPassword(), "headnurse", "10021", deptId), user, props.getPassword());
-                } else if (directory != null) {
-                    String filled = directory.findUsername("10014", deptId, null);
-                    if (filled != null && !filled.isBlank()) {
-                        s = remember(loginAs(filled, props.getPassword(), "nurse", "10014", deptId), filled, props.getPassword());
+                    s = loginWithFallback(user, props.getPassword(), "headnurse", "10021", deptId);
+                } else {
+                    // 配置里没这个科室：按「在岗护士长 → 在岗护士」问目录（库直读优先，接口兜底），
+                    // 都不配才对调用方说这块没人——不拿别科护士顶。
+                    user = resolveActive("10021", deptId, null);
+                    if (user != null && !user.isBlank()) {
+                        s = loginWithFallback(user, props.getPassword(), "headnurse", "10021", deptId);
+                    } else {
+                        user = resolveActive("10014", deptId, null);
+                        if (user != null && !user.isBlank()) {
+                            s = loginWithFallback(user, props.getPassword(), "nurse", "10014", deptId);
+                        }
                     }
                 }
                 if (s == null) {
@@ -671,10 +731,14 @@ public final class RolePool {
         synchronized (wardNurseByDept) {
             String user = props.getNurseRoster().getHeadNurses().get(String.valueOf(deptId));
             if (user == null || user.isBlank()) {
+                // 配置里没有本科室护士长：问在岗目录（库直读优先），HIS 里也没有才认「本科室没这个岗」
+                user = resolveActive("10021", deptId, null);
+            }
+            if (user == null || user.isBlank()) {
                 return null;
             }
             try {
-                RoleSession s = remember(loginAs(user, props.getPassword(), "headnurse", "10021", deptId), user, props.getPassword());
+                RoleSession s = loginWithFallback(user, props.getPassword(), "headnurse", "10021", deptId);
                 byRole.computeIfAbsent("headnurse", k -> new ArrayList<>()).add(s);
                 log.info("护士长岗位已就绪：{}（科室 {}）", s.realName(), deptId);
                 return s;

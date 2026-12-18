@@ -406,6 +406,9 @@ public final class EmergencyActor {
         WardDiagnosis.Case admitDx = WardDiagnosis.pick(bed.path("deptName").asText(""),
                 bed.path("wardName").asText(""), v.age * 365, v.gender);
         body.put("diagnosis", admitDx.name());
+        // 入院时间回填：急诊患者是「先留观、再收住院」，登记这一刻并不是入院那一刻。
+        // 不回填的话住院天数恒为 0~1 天，床日费、平均住院日、出院统计全是对不上的。
+        body.put("admitTime", backdatedAdmitTime(1, 3));
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(v.stage, "转住院被拒：" + r.message(), r);
@@ -451,11 +454,20 @@ public final class EmergencyActor {
         body.put("id", v.emergencyId);
         body.put("wardId", icuWard.path("wardId").asLong(0));
         // 不传 bedId：急诊只办入院，床位由 ICU 病区/护士长在待入科池分床
-        body.put("diagnosis", "急性心力衰竭");
+        // 入院诊断：本次急诊结论是明确病名（心衰/呼衰/多发伤）就用它；
+        // 「急诊待查」这类分诊口径不是入 ICU 的诊断，按 ICU 病区常见重症取一个
+        String dx = v.diagnosis == null ? "" : v.diagnosis.trim();
+        if (dx.isEmpty() || dx.contains("待查")) {
+            dx = WardDiagnosis.pick("重症医学科(ICU)", "", v.age * 365, v.gender).name();
+        }
+        body.put("diagnosis", dx);
         RoleSession icuDoctor = pool == null ? null : pool.loginDoctorForDept(icuDeptId);
         if (icuDoctor != null) {
             body.put("admitDoctorId", icuDoctor.employeeId());
         }
+        // ICU 患者多数在抢救室/留观区已经待过一段时间，住院天数不能从「转科这一刻」起算，
+        // 否则 ICU 全是一天出科，危重病例看着像门诊输液
+        body.put("admitTime", backdatedAdmitTime(2, 6));
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(v.stage, "急诊转 ICU 被拒：" + r.message(), r);
@@ -468,6 +480,40 @@ public final class EmergencyActor {
         return StageResult.pass(STAGE_ADMITTED,
                 "急诊转 ICU：" + icuWard.path("wardName").asText("重症医学科(ICU)病区")
                         + " 待分床（住院单 " + v.admissionId + "）", r);
+    }
+
+    /**
+     * ICU 还有没有能收下这位患者的位子。
+     *
+     * <p>床位看板上的 ICU 床位数多于仿真在科上限（{@code max-in-icu}），只看空床会让急诊一直往里送，
+     * 待分床队列越堆越长。真实医院算的是「在科 + 等床 < 可收治位子」：位子没了，危重患者留在急诊抢救室/留观等床。
+     * 判断失败（令牌缺失、接口异常）按「有位子」放行，不让权限抖动挡住临床主线。
+     */
+    public boolean icuBedAvailable(long icuDeptId, int maxInIcu) {
+        RoleSession nurse = pool == null ? null : pool.headNurseFor(icuDeptId);
+        if (nurse == null) {
+            return true;
+        }
+        try {
+            int occupied = 0;
+            CallResult bedRes = http.get("/patient/icu/bedBoard", nurse.token());
+            if (bedRes.bizCode() == 200 && bedRes.data() != null && bedRes.data().isArray()) {
+                for (JsonNode b : bedRes.data()) {
+                    if (!b.path("stayId").isNull() && b.path("stayId").asLong(0) > 0) {
+                        occupied++;
+                    }
+                }
+            }
+            int waiting = 0;
+            CallResult queueRes = http.get("/patient/icu/stay/admissions?deptId=" + icuDeptId + "&limit=200", nurse.token());
+            if (queueRes.bizCode() == 200 && queueRes.data() != null && queueRes.data().isArray()) {
+                waiting = queueRes.data().size();
+            }
+            return occupied + waiting < Math.max(1, maxInIcu);
+        } catch (Exception e) {
+            log.warn("[急诊仿真] ICU 可收治位子探测失败，按有位子放行：{}", e.getMessage());
+            return true;
+        }
     }
 
     /** 离院：状态 5，留观床同时交还，诊查费兜底出账。 */
@@ -596,8 +642,9 @@ public final class EmergencyActor {
     /**
      * 按急诊记录 ID 直接转留观（状态 3）：诊治中兜底用，床位是硬约束，取不到床返回失败由上层改离院。
      */
-    public StageResult observeById(RoleSession doctor, long emergencyId, String emergencyNo) {
-        JsonNode bed = freeBed(doctor.token(), true, 30, 30 * 365, 0, null);
+    public StageResult observeById(RoleSession doctor, long emergencyId, String emergencyNo,
+                                   int ageYears, int gender) {
+        JsonNode bed = freeBed(doctor.token(), true, ageYears, ageYears * 365, gender, null);
         if (bed == null) {
             return StageResult.fail(STAGE_ACCEPTED, "急诊病区没有空闲留观床（床位是硬约束）", null);
         }
@@ -632,8 +679,9 @@ public final class EmergencyActor {
     }
 
     /** 按急诊记录 ID 直接转住院：超时留观兜底用，床位是硬约束，取不到就返回失败由上层改离院。 */
-    public StageResult admitById(RoleSession doctor, long emergencyId, String emergencyNo, String diagnosis) {
-        JsonNode bed = freeBed(doctor.token(), false, 30, 30 * 365, 0, null);
+    public StageResult admitById(RoleSession doctor, long emergencyId, String emergencyNo, String diagnosis,
+                                 int ageYears, int gender) {
+        JsonNode bed = freeBed(doctor.token(), false, ageYears, ageYears * 365, gender, null);
         if (bed == null) {
             return StageResult.fail(STAGE_OBSERVED, "没有空闲住院床位", null);
         }
@@ -642,6 +690,7 @@ public final class EmergencyActor {
         body.put("wardId", bed.path("wardId").asLong(0));
         body.put("bedId", bed.path("bedId").asLong(0));
         body.put("diagnosis", diagnosis == null || diagnosis.isBlank() ? "急诊留观后收住院" : diagnosis);
+        body.put("admitTime", backdatedAdmitTime(1, 3));
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(STAGE_OBSERVED, "留观超时转住院被拒：" + r.message(), r);
@@ -680,11 +729,15 @@ public final class EmergencyActor {
         List<JsonNode> list = new java.util.ArrayList<>();
         wards.data().forEach(list::add);
         if (observation) {
-            // 留观床只在急诊内科/外科/儿科病区里找，找不到就是没有留观床
+            // 留观床只在急诊内科/外科/儿科病区里找，并且要收得下这位患者：
+            // 以前不看年龄直接取第一张空床，81 岁心衰老人被塞进急诊儿科二病区
             for (JsonNode ward : list) {
                 long deptId = ward.path("deptId").asLong(0);
                 boolean erWard = deptId == 19580048L || deptId == 19580049L || deptId == 19580051L;
                 if (!erWard) {
+                    continue;
+                }
+                if (!WardPicker.fits(ward.path("deptName").asText(""), ageYears, ageDays, gender)) {
                     continue;
                 }
                 JsonNode bed = firstFreeBed(token, ward.path("wardId").asLong(0));
@@ -744,8 +797,20 @@ public final class EmergencyActor {
         return null;
     }
 
-    // ── 生成临床内容（分级相关的确定性配比） ────────────────────
+    /**
+     * 回填一个「过去 N 天」的入院时点。
+     *
+     * <p>急诊收住院不是登记这一刻才住进来的：先在抢救室/留观区处置过一阵，才办住院登记。
+     * 不把入院时间往前拨，住院天数恒为 0~1 天，床日费、平均住院日、出院统计全部失真。
+     */
+    private static String backdatedAdmitTime(int minDays, int maxDays) {
+        int span = Math.max(1, maxDays - minDays + 1);
+        int days = minDays + SimRand.r().nextInt(span);
+        int hours = 1 + SimRand.r().nextInt(8);
+        return LocalDateTime.now().minusDays(days).minusHours(hours).format(TS);
+    }
 
+    // ── 生成临床内容（分级相关的确定性配比） ────────────────────
     /** 分级抽样：I 3% / II 12% / III 55% / IV 30%。 */
     public static int pickLevel(double l1, double l2, double l3) {
         double r = SimRand.r().nextDouble();

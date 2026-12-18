@@ -242,6 +242,13 @@ public class InpatientWardService {
                 }
                 long deptId = n.path("deptId").asLong(0);
                 String deptName = n.path("deptName").asText("");
+                // 重症医学科的床日费由 IcuService 按「重症监护/特级护理/监护仪/ICU 床位」出科前整段补记，
+                // 这里再按普通病区日清单记一遍就是同一个人两张床位费（实测 12 天 ICU 患者又被计了 3 天三人间）
+                if (deptId == props.getIcuWatch().getDeptId()
+                        || deptName.contains("重症") || deptName.contains("ICU")) {
+                    chargedToday.add(key);
+                    continue;
+                }
                 String patientNo = n.path("patientNo").asText("");
                 String patientName = n.path("patientName").asText("");
                 String diagnosisCode = n.path("diagnosisCode").asText("");

@@ -73,6 +73,15 @@ public class IcuService {
 
     /** 单步失败冷却：键是「动作@id」，别每轮都撞同一个报错。 */
     private final Map<String, LocalDateTime> cooldown = new ConcurrentHashMap<>();
+
+    /**
+     * 已经补记过床日费用的 ICU 在科记录。
+     *
+     * <p>计费发生在「出科」之前（出科失败也要能重试），而开单接口按 sourceId 不去重，
+     * 同一张 ICU 记录每轮重试都会再记一遍 7 项费用——实测一位患者被记了 114 笔、金额翻了几倍。
+     * 这里按 stayId 只放行一次；失败则移除，下一轮还能重试。
+     */
+    private final java.util.Set<Long> chargedStays = ConcurrentHashMap.newKeySet();
     private final Deque<Map<String, Object>> recent = new ArrayDeque<>();
     private int roundNo;
     private String adminToken;
@@ -496,6 +505,10 @@ public class IcuService {
         if (stayId <= 0 || admissionId <= 0) {
             return;
         }
+        if (!chargedStays.add(stayId)) {
+            // 这张 ICU 记录已经记过账，重试出科不能再记一遍
+            return;
+        }
         String patientName = stay.path("patientName").asText("");
         LocalDateTime inTime = parseTime(stay.path("inTime").asText(""));
         long minutes = inTime == null ? 1 : Math.max(1, Duration.between(inTime, now).toMinutes());
@@ -503,6 +516,7 @@ public class IcuService {
         JsonNode rec = findAdmission(nurse, admissionId, patientName);
         RoleSession cashier = pool.one("cashier");
         if (rec == null || cashier == null) {
+            chargedStays.remove(stayId);
             fail(actions, "CHARGE", stayId, "ICU 床日计费跳过：住院单或收费员会话缺失", stay.path("bedNo").asText(""));
             return;
         }
@@ -517,6 +531,7 @@ public class IcuService {
                 deptId, deptName, doctorId, doctorName, days,
                 "仿真：重症医学科（ICU）停留 " + days + " 天床日费用（1 分钟≈1 天）");
         if (ok <= 0) {
+            chargedStays.remove(stayId);
             fail(actions, "CHARGE", stayId, "ICU 床日计费失败：一天费用都没记上", stay.path("bedNo").asText(""));
             return;
         }
@@ -547,6 +562,11 @@ public class IcuService {
                 // 仿真不带患者性别挑床，出科转病区直接跳过这类病区，避免男性患者进去后卡在出院
                 String wardText = b.path("wardName").asText("") + b.path("deptName").asText("");
                 if (wardText.contains("产科") || wardText.contains("妇科") || wardText.contains("妇产")) {
+                    continue;
+                }
+                // 儿科病区按年龄收治（HIS 出科时会校验「儿科病区仅收治 14 周岁以内」），
+                // 成人患者一律不进，否则出科直接被打回、患者卡在 ICU 反复重试
+                if (wardText.contains("儿科") || wardText.contains("小儿")) {
                     continue;
                 }
                 String bedId = b.path("bedId").asText("");

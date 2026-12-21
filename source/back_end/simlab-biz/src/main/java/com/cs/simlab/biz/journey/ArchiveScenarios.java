@@ -1,0 +1,359 @@
+package com.cs.simlab.biz.journey;
+
+import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.JsonHttp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 病案域造数：归档核验 → 编码任务池 → 病案统计上报 → 急诊交班。
+ *
+ * <p>这四件事在 HIS 里是病案室/统计上报员/急诊医生的岗位动作，门诊与住院动线不产生它们：
+ * 结诊只把病历变成「待归档」，编码任务要人点同步、上报台账要人生成报文、交班要当班医生签字。
+ * 所以单开一条造数线，按岗位账号走真实接口，每轮少做几笔，让页面上一直有「在办」的单子。
+ *
+ * <p>统计上报只在本系统内冻结报文，<b>不调用卫健委直报接口</b>（演示环境不连外网、也不该往真接口放数据）；
+ * 报出那一刻打一行日志，写清「此处应调用哪个接口、参数是什么」，联调时照着接。
+ */
+public final class ArchiveScenarios {
+
+    private static final Logger log = LoggerFactory.getLogger(ArchiveScenarios.class);
+
+    private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    /** 编码结果池：主诊断都取真实 ICD-10 常用码，编码池页面看起来才像病案室在干活。 */
+    private static final String[][] ICD_POOL = {
+            {"J18.900", "肺炎，未特指"},
+            {"I10.x00", "高血压病"},
+            {"K35.900", "急性阑尾炎"},
+            {"E11.900", "2型糖尿病"},
+            {"J44.900", "慢性阻塞性肺疾病"},
+            {"N20.000", "肾结石"},
+            {"I63.900", "脑梗死"},
+            {"K29.700", "慢性胃炎"},
+    };
+
+    private final JsonHttp http;
+    private final RolePool pool;
+    private final int archiveLimit;
+    private final int codeTaskLimit;
+
+    public ArchiveScenarios(JsonHttp http, RolePool pool, int archiveLimit, int codeTaskLimit) {
+        this.http = http;
+        this.pool = pool;
+        this.archiveLimit = Math.max(1, archiveLimit);
+        this.codeTaskLimit = Math.max(1, codeTaskLimit);
+    }
+
+    /** 一轮造数：四段各自记账，缺岗位只少那一段，不影响其它段。 */
+    public Map<String, Object> runAll() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("archive", archiveBacklog());
+        out.put("coding", codingPool());
+        out.put("report", statReport());
+        out.put("handover", handover());
+        return out;
+    }
+
+    // ── 病案归档：纸质签名核验 → 归档 ──────────────────────────
+
+    private List<Map<String, Object>> archiveBacklog() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession op = pool.one("coder");
+        if (op == null) {
+            add(out, "归档核验", false, "没有病案质控员岗位（10026），跳过归档造数");
+            return out;
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("archiveStatus", 1);
+        q.put("pageNum", 1);
+        q.put("pageSize", archiveLimit);
+        CallResult page = http.post("/charge/archive/listPage", op.token(), q.toString());
+        if (page.bizCode() != 200) {
+            add(out, "归档核验", false, "待归档台账读取失败：" + page.message());
+            return out;
+        }
+        int ok = 0;
+        int skipped = 0;
+        int seq = 0;
+        for (JsonNode row : page.data().path("records")) {
+            long id = row.path("id").asLong();
+            if (id <= 0) {
+                continue;
+            }
+            seq++;
+            String certNo = "ZZ" + LocalDate.now().format(DAY) + String.format("%03d", seq);
+            ObjectNode v = http.mapper().createObjectNode();
+            v.put("archiveId", id);
+            v.put("paperCertNo", certNo);
+            v.put("remark", "仿真实验室：病案室纸质签名核验");
+            CallResult verify = http.post("/charge/archive/paperVerify", op.token(), v.toString());
+            // 电子签名已完成的病历 HIS 会拒纸质核验（文案「无需纸质核验」），这类直接归档即可
+            boolean eSigned = verify.bizCode() != 200
+                    && verify.message() != null && verify.message().contains("无需纸质核验");
+            if (verify.bizCode() != 200 && !eSigned) {
+                skipped++;
+                if (skipped <= 2) {
+                    add(out, "纸质签名核验 " + row.path("archiveNo").asText(""), false, verify.message());
+                }
+                continue;
+            }
+            CallResult archive = http.post("/charge/archive/archive?id=" + id, op.token(), "{}");
+            if (archive.bizCode() == 200) {
+                ok++;
+            } else {
+                skipped++;
+                if (skipped <= 2) {
+                    add(out, "归档 " + row.path("archiveNo").asText(""), false, archive.message());
+                }
+            }
+        }
+        add(out, "病案归档", ok > 0,
+                "本轮核验并归档 " + ok + " 份（候选 " + page.data().path("records").size() + "，跳过 " + skipped + "）");
+        return out;
+    }
+
+    // ── 编码任务池：同步 → 分配 → 提交 → 审核（通过/退修） ──────────
+
+    private List<Map<String, Object>> codingPool() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession coder = pool.one("coder");
+        RoleSession auditor = pool.one("codeaudit");
+        if (coder == null) {
+            add(out, "编码任务池", false, "没有病案质控员岗位（10026），跳过编码造数");
+            return out;
+        }
+        long coderId = coder.employeeId() > 0 ? coder.employeeId() : 0L;
+        if (coderId <= 0) {
+            add(out, "编码任务池", false, "病案质控员会话没有员工号，无法分配编码任务");
+            return out;
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("status", 1);
+        q.put("pageNum", 1);
+        q.put("pageSize", codeTaskLimit);
+        CallResult page = http.post("/charge/codeTask/listPage", coder.token(), q.toString());
+        if (page.bizCode() == 200 && page.data().path("records").size() == 0) {
+            // 池子空了才同步：sync 要从全部待归档病历里挑待编码项，积压几千份时很慢（会吃满 20 秒超时），
+            // 而平时池子里本来就躺着几十条待编码，不需要每轮都重建。
+            CallResult sync = http.post("/charge/codeTask/sync", coder.token(), "{}");
+            add(out, "同步任务池", sync.bizCode() == 200,
+                    sync.bizCode() == 200 ? "新建 " + sync.data().asInt(0) + " 条待编码任务" : sync.message());
+            page = http.post("/charge/codeTask/listPage", coder.token(), q.toString());
+        }
+        if (page.bizCode() != 200) {
+            add(out, "待编码任务", false, "任务池读取失败：" + page.message());
+            return out;
+        }
+        int done = 0;
+        int reworked = 0;
+        int idx = 0;
+        JsonNode rows = page.data().path("records");
+        for (JsonNode row : rows) {
+            long id = row.path("id").asLong();
+            if (id <= 0) {
+                continue;
+            }
+            idx++;
+            ObjectNode assign = http.mapper().createObjectNode();
+            assign.put("id", id);
+            assign.put("coderId", coderId);
+            CallResult a = http.post("/charge/codeTask/assign", coder.token(), assign.toString());
+            if (a.bizCode() != 200) {
+                continue;
+            }
+            String[] icd = ICD_POOL[(int) (id % ICD_POOL.length)];
+            ObjectNode submit = http.mapper().createObjectNode();
+            submit.put("id", id);
+            submit.put("mainIcdCode", icd[0]);
+            submit.put("mainIcdName", icd[1]);
+            submit.put("otherIcdText", "J96.900 呼吸衰竭；E78.500 高脂血症");
+            CallResult s = http.post("/charge/codeTask/submit", coder.token(), submit.toString());
+            if (s.bizCode() != 200) {
+                continue;
+            }
+            // 每轮留一条退修：编码池页面要能看到「审出问题打回编码员」的活单
+            boolean reject = idx == rows.size();
+            RoleSession auditOp = auditor != null ? auditor : coder;
+            ObjectNode audit = http.mapper().createObjectNode();
+            audit.put("id", id);
+            audit.put("approve", !reject);
+            audit.put("remark", reject ? "主诊断选择错误，请以出院诊断首页为准重编" : "编码审核通过");
+            CallResult au = http.post("/charge/codeTask/audit", auditOp.token(), audit.toString());
+            if (au.bizCode() == 200) {
+                if (reject) {
+                    reworked++;
+                } else {
+                    done++;
+                }
+            }
+        }
+        add(out, "编码任务", done + reworked > 0,
+                "本轮完成 " + done + " 条、退修 " + reworked + " 条（候选 " + rows.size() + "）");
+        return out;
+    }
+
+    // ── 病案统计上报：生成月报/手术专项 → 报出（只落报文）→ 作废 ─────────
+
+    private List<Map<String, Object>> statReport() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession stat = pool.one("stat");
+        if (stat == null) {
+            add(out, "统计上报", false, "没有统计上报员岗位（10051），跳过上报造数");
+            return out;
+        }
+        YearMonth lastMonth = YearMonth.now().minusMonths(1);
+        // 近三个月月报：先把这个类型近期台账整页读出来，按 period_value 判重。
+        // 只补「这个月还没有任何台账」的期间——已报出/已作废都说明统计员做过这件事。
+        Map<String, Integer> monthly = reportStatusByPeriod(stat, 2, out);
+        long submittedId = 0;
+        for (int i = 0; i < 3; i++) {
+            String period = lastMonth.minusMonths(i).toString();
+            if (monthly.containsKey(period)) {
+                add(out, "出院患者统计月报 " + period, true, "已有台账（状态 " + monthly.get(period) + "），本轮不重复生成");
+                continue;
+            }
+            CallResult g = generate(stat, 2, 1, period);
+            boolean ok = g.bizCode() == 200;
+            // HIS 侧已存在同期间台账时 generate 会被业务拦下（提示「同期间同类型已存在未闭环的上报台账」）。
+            // 这不是造数失败，是统计员本来就做过这件事——按「已有台账」记成功，别每轮刷一条红。
+            boolean exists = !ok && g.message() != null && g.message().contains("已存在");
+            add(out, "生成出院患者统计月报 " + period, ok || exists,
+                    ok ? "台账 " + g.data().path("reportNo").asText("") + "（草稿）"
+                            : exists ? "HIS 已有同期间台账，本轮不重复生成" : g.message());
+            if (ok && i == 0) {
+                submittedId = g.data().path("id").asLong();
+            }
+        }
+        // 手术工作量专项：只有手术台次，按上月生成一份草稿
+        String opPeriod = lastMonth.toString();
+        if (!reportStatusByPeriod(stat, 3, out).containsKey(opPeriod)) {
+            CallResult op = generate(stat, 3, 1, opPeriod);
+            boolean opOk = op.bizCode() == 200;
+            boolean opExists = !opOk && op.message() != null && op.message().contains("已存在");
+            add(out, "生成手术工作量专项报表 " + opPeriod, opOk || opExists,
+                    opOk ? "台账 " + op.data().path("reportNo").asText("") + "（草稿）"
+                            : opExists ? "HIS 已有同期间台账，本轮不重复生成" : op.message());
+        }
+
+        // 报出上月月报：HIS 只冻结报文，外发由对接平台做；这里打印一行「该调什么接口」
+        if (submittedId > 0) {
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("id", submittedId);
+            CallResult s = http.post("/report/statReport/submit", stat.token(), body.toString());
+            if (s.bizCode() == 200) {
+                String reportNo = s.data().path("reportNo").asText("");
+                String period = s.data().path("periodValue").asText(lastMonth.toString());
+                String payload = "{\"orgName\":\"长沙麓康医院\",\"reportNo\":\"" + reportNo
+                        + "\",\"reportType\":2,\"period\":\"" + period + "\"}";
+                log.info("[仿真造数] 病案统计上报已报出 {}：卫健委统计直报接口未调用。"
+                                + "此处应调用 POST /openapi/stat/report/submit，参数={}（报文已在台账冻结，可直接取用）",
+                        reportNo, payload);
+                add(out, "报出 " + period + " 月报", true, "已报出 " + reportNo + "；外发接口只打印未调用");
+            } else {
+                add(out, "报出 " + lastMonth + " 月报", false, s.message());
+            }
+        }
+        return out;
+    }
+
+    /** 某类上报的期间 → 状态（一次读一页，够覆盖近一年的月报；读失败就当没有，交给 HIS 去拦重复）。 */
+    private Map<String, Integer> reportStatusByPeriod(RoleSession s, int reportType, List<Map<String, Object>> out) {
+        Map<String, Integer> map = new LinkedHashMap<>();
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("reportType", reportType);
+        q.put("pageNum", 1);
+        q.put("pageSize", 100);
+        CallResult r = http.post("/report/statReport/listPage", s.token(), q.toString());
+        if (r.bizCode() != 200) {
+            add(out, "读取上报台账（类型 " + reportType + "）", false, r.message());
+            return map;
+        }
+        for (JsonNode row : r.data().path("records")) {
+            String period = row.path("periodValue").asText("");
+            if (!period.isEmpty()) {
+                map.putIfAbsent(period, row.path("status").asInt(0));
+            }
+        }
+        return map;
+    }
+
+    private CallResult generate(RoleSession s, int reportType, int periodType, String period) {
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("reportType", reportType);
+        b.put("periodType", periodType);
+        b.put("periodValue", period);
+        b.put("remark", "仿真实验室：按真实出院与手术数据生成");
+        return http.post("/report/statReport/generate", s.token(), b.toString());
+    }
+
+    // ── 急诊交班：本科室未闭环患者整体过户给接班人 ─────────────────
+
+    private List<Map<String, Object>> handover() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession from = pool.one("erdoctor");
+        if (from == null) {
+            add(out, "急诊交班", false, "没有急诊医生岗位（10019），跳过交班造数");
+            return out;
+        }
+        long deptId = from.deptId();
+        CallResult pending = http.get("/emergency/handoverPendingList?deptId=" + deptId, from.token());
+        if (pending.bizCode() != 200) {
+            add(out, "急诊交班", false, "待交班清单读取失败：" + pending.message());
+            return out;
+        }
+        int count = pending.data().size();
+        if (count == 0) {
+            add(out, "急诊交班", false, "本科室当前没有未闭环患者，本轮不出交班单");
+            return out;
+        }
+        CallResult takes = http.get("/emergency/handoverTakeList?deptId=" + deptId, from.token());
+        JsonNode taker = null;
+        if (takes.bizCode() == 200) {
+            for (JsonNode n : takes.data()) {
+                if (n.path("empId").asLong() != from.employeeId()) {
+                    taker = n;
+                    break;
+                }
+            }
+        }
+        if (taker == null) {
+            add(out, "急诊交班", false, "本科室没有第二位在职医生可接班，本轮不出交班单");
+            return out;
+        }
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("deptId", deptId);
+        b.put("takeEmpId", taker.path("empId").asLong());
+        b.put("remark", "仿真实验室：班次责任过户，接班后复核病情与去向");
+        var items = b.putArray("items");
+        for (JsonNode p : pending.data()) {
+            ObjectNode it = items.addObject();
+            it.put("emergencyId", p.path("emergencyId").asLong());
+            it.put("disposition", "接班后复核生命体征，确定留观或转归");
+            it.put("handoverNote", "仿真交班：候诊/留观患者责任随班次转移");
+        }
+        CallResult save = http.post("/emergency/handoverSave", from.token(), b.toString());
+        boolean ok = save.bizCode() == 200;
+        add(out, "急诊交班", ok, ok ? "已交班 " + count + " 人 → " + taker.path("empName").asText("")
+                : save.message());
+        return out;
+    }
+
+    private static void add(List<Map<String, Object>> out, String name, boolean ok, String detail) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        m.put("ok", ok);
+        m.put("detail", detail);
+        out.add(m);
+    }
+}

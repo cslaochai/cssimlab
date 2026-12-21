@@ -2,6 +2,7 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.engine.BizSimulationEngine;
+import com.cs.simlab.common.http.FailureLog;
 import com.cs.simlab.common.profile.SimProfile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,13 @@ import java.util.Map;
 public class BizAutoStarter implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(BizAutoStarter.class);
+
+    /** 自动启动失败的退避梯度（秒）：HIS 停机越久，越没必要一分钟试一次。 */
+    private static final int[] BACKOFF_SECONDS = {60, 120, 300, 600};
+
+    /** 本轮已经试过几次：只用于选退避档位和抑制日志。 */
+    private final java.util.concurrent.atomic.AtomicInteger startFailures =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     private final BizSimulationEngine engine;
     private final BizSimProperties props;
@@ -78,8 +86,26 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         SimProfile profile = new SimProfile(props.getAutoMode(), props.getDefaultTps(),
                 props.getAutoConcurrency(), props.getAutoMinutes());
-        // 谁没起来就 60 秒后重试；全部就绪返回 <=0 结束这个节拍
-        ticker.registerAdaptive("auto-start", 0, 60, () -> attempt(profile) ? -1 : 60);
+        // 谁没起来就退避重试：60 → 120 → 300 → 600 秒封顶。
+        // 原来固定 60 秒，HIS 停机半小时就是 30 轮 WARN、每轮四条，日志里真正的问题全被淹了。
+        ticker.registerAdaptive("auto-start", 0, 60, () -> {
+            int round = startFailures.incrementAndGet();
+            boolean verbose = round <= 3;
+            if (attempt(profile, verbose)) {
+                if (round > 1) {
+                    log.info("业务仿真重试 {} 次后启动成功", round - 1);
+                }
+                startFailures.set(0);
+                return -1;
+            }
+            long wait = BACKOFF_SECONDS[Math.min(round - 1, BACKOFF_SECONDS.length - 1)];
+            if (verbose) {
+                log.info("自动启动第 {} 次未成功，{} 秒后再试（HIS 不在线时不必每分钟刷一遍日志）", round, wait);
+            } else {
+                log.debug("自动启动第 {} 次未成功，{} 秒后再试", round, wait);
+            }
+            return wait;
+        });
     }
 
     /**
@@ -90,7 +116,7 @@ public class BizAutoStarter implements ApplicationRunner {
      *
      * @return 全部已就绪（true 则重试节拍收工）
      */
-    private boolean attempt(SimProfile profile) {
+    private boolean attempt(SimProfile profile, boolean verbose) {
         boolean allOk = true;
         if (props.isAutoStart() && !engine.isRunning()) {
             try {
@@ -98,7 +124,7 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.info("业务仿真已自动启动：mode={} tps={} minutes={}", profile.mode(), profile.tps(), profile.minutes());
             } catch (Exception e) {
                 allOk = false;
-                log.warn("业务仿真自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、cs-sim.password 是否配了）", e.getMessage());
+                startupFailed(verbose, "业务仿真自动启动未成功：{}（检查 HIS 是否在线、cs-sim.password 是否配了）", e);
             }
         }
         if (props.getJourney().isAutoStart() && !journey.isRunning()) {
@@ -107,7 +133,7 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.info("门诊链路已自动启动：concurrency={}", props.getJourney().getAutoConcurrency());
             } catch (Exception e) {
                 allOk = false;
-                log.warn("门诊链路自动启动未成功：{}，60 秒后重试", e.getMessage());
+                startupFailed(verbose, "门诊链路自动启动未成功：{}", e);
             }
         }
         if (props.getInfusion().isAutoStart() && !infusion.status().get("running").equals(true)) {
@@ -116,7 +142,7 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.info("门诊输液仿真已自动启动");
             } catch (Exception e) {
                 allOk = false;
-                log.warn("门诊输液自动启动未成功：{}，60 秒后重试", e.getMessage());
+                startupFailed(verbose, "门诊输液自动启动未成功：{}", e);
             }
         }
         if (props.getRobotDispatch().isAutoStart() && !robotDispatch.status().get("running").equals(true)) {
@@ -125,10 +151,19 @@ public class BizAutoStarter implements ApplicationRunner {
                 log.info("机器人需求发生器已自动启动");
             } catch (Exception e) {
                 allOk = false;
-                log.warn("机器人需求发生器自动启动未成功：{}，60 秒后重试（检查 HIS 是否在线、口令是否配置）", e.getMessage());
+                startupFailed(verbose, "机器人需求发生器自动启动未成功：{}（检查 HIS 是否在线、口令是否配置）", e);
             }
         }
         return allOk;
+    }
+
+    /** 前几轮打 WARN（一眼看出为什么没起来），之后降到 DEBUG：重试节拍本身会说明还在等。 */
+    private static void startupFailed(boolean verbose, String pattern, Exception e) {
+        if (verbose) {
+            log.warn(pattern, e.getMessage());
+        } else {
+            log.debug(pattern, e.getMessage());
+        }
     }
 
     private static String onOff(boolean on) {
@@ -309,8 +344,14 @@ public class BizAutoStarter implements ApplicationRunner {
         ticker.registerFixed("operation-theatre", 60, tick, () -> {
             try {
                 operationTheatre.once();
+                FailureLog.clear("op:once");
             } catch (Exception e) {
-                log.warn("手术室巡检未成功：{}", e.getMessage());
+                // 同一原因 5 分钟内只喊一次：手术室巡检每 tick 一轮，HIS 挂着时这行会刷满整个日志
+                if (FailureLog.allow("op:once", 300)) {
+                    log.warn("手术室巡检未成功：{}", e.getMessage());
+                } else {
+                    log.debug("手术室巡检仍未成功：{}", e.getMessage());
+                }
             }
         });
     }

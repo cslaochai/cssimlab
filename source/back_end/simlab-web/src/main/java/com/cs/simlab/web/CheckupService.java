@@ -11,6 +11,10 @@ import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.FailureAction;
+import com.cs.simlab.common.http.FailureGuard;
+import com.cs.simlab.common.http.FailureKind;
+import com.cs.simlab.common.http.FailurePolicy;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -78,6 +82,17 @@ public class CheckupService {
 
     /** 单步失败冷却：键是「动作@单据ID」，同一处报错别每轮都撞。 */
     private final Map<String, LocalDateTime> cooldown = new ConcurrentHashMap<>();
+    /**
+     * 失败账本：按 HIS 返回码分类给冷却。
+     *
+     * <p>原来的 {@link #cooldown} 一刀切 3 分钟，于是「签名 PIN 错误」「适应证不符」这类
+     * 重试一万次也不会变的拒绝，被每 3 分钟原样重发一次，日志刷满 WARN。
+     * 永久性拒绝关 2 小时，网络/5xx 才按分钟级退避。
+     */
+    private final FailureGuard failures = new FailureGuard("checkup");
+    /** 每张单最近一次失败的类型与文案：冷却时长要按类型算，单靠 cooldown 表拿不到。 */
+    private final Map<String, FailureKind> lastFailKind = new ConcurrentHashMap<>();
+    private final Map<String, String> lastFailMessage = new ConcurrentHashMap<>();
     /** 本轮观察：最近动作环形缓冲，给只读观察台用。 */
     private final Deque<Map<String, Object>> recent = new ArrayDeque<>();
     private final Map<String, Integer> todayCount = new LinkedHashMap<>();
@@ -613,8 +628,8 @@ public class CheckupService {
     /** 报告待审核 → 终检医师签发（HIS 强制总检与终检不能同一人）。 */
     private int advanceReports(RolePool pool, RoleSession clerk, List<Map<String, Object>> actions) {
         int done = 0;
-        RoleSession audit = pool.one("checkupaudit");
-        if (audit == null) {
+        List<RoleSession> auditors = pool.all("checkupaudit");
+        if (auditors == null || auditors.isEmpty()) {
             return 0;
         }
         ensureAuditCert(pool);
@@ -625,21 +640,39 @@ public class CheckupService {
             }
             long id = rec.path("id").asLong(0);
             String name = rec.path("patientName").asText("");
+            String recordNo = rec.path("recordNo").asText("");
+            String writer = rec.path("writeBy").asText("");
             if (id <= 0 || cooled("AUDIT@" + id)) {
                 continue;
             }
-            if (audit.realName().equals(rec.path("writeBy").asText(""))) {
-                // 终检医师正好是写总检的人：换一名医师，HIS 会以「同一人」拒绝
-                continue;
+            Act last = null;
+            boolean issued = false;
+            // 换人转向：PIN/证书不可用、权限不足、正好是写总检的人 —— 换下一位终检医师再来，
+            // 而不是同一个人原地重试（签名失败时换人就能过，换不了才关单子等人工）
+            for (RoleSession candidate : auditors) {
+                if (candidate.realName().equals(writer)) {
+                    continue;
+                }
+                Act a = actor.audit(candidate.token(), id, "同意总检意见，签发报告",
+                        props.getJourney().getSignPin());
+                last = a;
+                if (a.ok()) {
+                    issued = true;
+                    done++;
+                    bump("issued");
+                    actions.add(actRow(a, name, id, "报告签发：" + recordNo + " " + name
+                            + "（" + candidate.realName() + "）"));
+                    break;
+                }
+                FailureKind kind = FailurePolicy.classify(a.httpStatus(), a.bizCode(), a.message());
+                FailureAction action = FailurePolicy.actionOf(kind, a.message());
+                actions.add(actRow(a, name, id, "报告签发失败（" + candidate.realName() + "）：" + a.message()));
+                if (action != FailureAction.SWITCH_ACCOUNT) {
+                    break;
+                }
+                log.debug("签发换人：{} 不行（{}），换下一位终检医师", candidate.realName(), kind);
             }
-            Act a = actor.audit(audit.token(), id, "同意总检意见，签发报告", props.getJourney().getSignPin());
-            actions.add(actRow(a, name, id, a.ok()
-                    ? "报告签发：" + rec.path("recordNo").asText("") + " " + name
-                    : "报告签发失败：" + a.message()));
-            if (a.ok()) {
-                done++;
-                bump("issued");
-            } else {
+            if (!issued && last != null) {
                 markCool("AUDIT@" + id);
             }
         }
@@ -795,9 +828,16 @@ public class CheckupService {
     private List<JsonNode> openByStatus(RoleSession clerk, int status) {
         CallResult raw = actor.records(clerk.token(), status, null, null);
         if (raw == null || raw.bizCode() != 200) {
-            // 拉不到单子要留痕：静默返回空列表时，页面上就是「一堆单子永远不动」而日志干净得像没问题
-            log.warn("拉体检单失败（{}，状态 {}）：{}", clerk.realName(), status,
-                    raw == null ? "无响应" : raw.bizCode() + " " + raw.message());
+            // 拉不到单子要留痕：静默返回空列表时，页面上就是「一堆单子永远不动」而日志干净得像没问题。
+            // 但同一个原因连续出现只报一次（HIS 停机时 5 分钟一轮的 WARN 会把日志刷满）。
+            FailureKind kind = FailurePolicy.classify(raw);
+            String msg = raw == null ? "无响应" : raw.bizCode() + " " + raw.message();
+            if (failures.record("CHECKUP_LIST@" + status, kind, msg)) {
+                log.warn("拉体检单失败（{}，状态 {}，{}）：{}", clerk.realName(), status,
+                        FailurePolicy.describe(kind), msg);
+            } else {
+                log.debug("拉体检单仍失败（状态 {}，{}）：{}", status, kind, msg);
+            }
             return List.of();
         }
         return oldestFirst(withinBackfill(CheckupActor.records(raw)));
@@ -882,10 +922,29 @@ public class CheckupService {
         row.put("patient", patient == null ? "" : patient);
         row.put("recordId", recordId);
         if (!a.ok()) {
+            FailureKind kind = FailurePolicy.classify(a.httpStatus(), a.bizCode(), a.message());
             row.put("error", "HTTP " + a.httpStatus() + " / " + a.bizCode() + " " + a.message());
+            row.put("failKind", kind.name());
             bump("fails");
-            // 失败留痕：只进内存看板不写日志的话，重启后谁也说不清单子卡在哪一步
-            log.warn("体检{}失败（{}）：{}", a.step(), recordId, summary);
+            // 冷却时长要按「这张单为什么失败」算：markCool 的键是「步骤@单据ID」，
+            // 这里按单据 ID 与「CHECK@ID」各记一份，后面无论哪个步骤关冷却都能查到原因
+            if (recordId > 0) {
+                lastFailKind.put("CHECK@" + recordId, kind);
+                lastFailMessage.put("CHECK@" + recordId, summary);
+                lastFailKind.put(String.valueOf(recordId), kind);
+                lastFailMessage.put(String.valueOf(recordId), summary);
+            }
+            lastFailKind.put(a.step() + "@" + recordId, kind);
+            lastFailMessage.put(a.step() + "@" + recordId, summary);
+            if (kind == FailureKind.DUPLICATE) {
+                // 对方说的是「已经做过了」：这不是故障，别当失败刷日志
+                log.debug("体检{}已是目标状态（{}）：{}", a.step(), recordId, a.message());
+            } else if (failures.record(a.step() + "@" + recordId, kind, summary)) {
+                log.warn("体检{}失败（{}，{}）：{}", a.step(), recordId, FailurePolicy.describe(kind), summary);
+            } else {
+                // 冷却期内重复撞同一个拒绝：只进看板，不再写 WARN
+                log.debug("体检{}仍在冷却（{}，{}）：{}", a.step(), recordId, kind, summary);
+            }
         }
         push(row);
         return row;
@@ -902,10 +961,28 @@ public class CheckupService {
 
     private boolean cooled(String key) {
         LocalDateTime until = cooldown.get(key);
-        return until != null && until.isAfter(LocalDateTime.now());
+        if (until != null && until.isAfter(LocalDateTime.now())) {
+            return true;
+        }
+        return failures.blocked(key);
     }
 
+    /**
+     * 关掉这张单一段时间，时长由最近一次失败的类型决定：
+     * 业务规则拒绝（PIN 错、适应证不符）2 小时，网络/5xx 走分钟级退避，都过不了配置的兜底冷却。
+     */
     private void markCool(String key) {
-        cooldown.put(key, LocalDateTime.now().plusMinutes(Math.max(1, cfg().getCooldownMinutes())));
+        // 键是「步骤@单据ID」：失败类型按单据 ID 记，哪一步关的冷却都能对上同一张单的原因
+        int at = key.indexOf('@');
+        String idPart = at > 0 ? key.substring(at + 1) : "";
+        FailureKind kind = lastFailKind.getOrDefault(idPart,
+                lastFailKind.getOrDefault(key, FailureKind.SERVER));
+        String msg = lastFailMessage.getOrDefault(idPart, lastFailMessage.getOrDefault(key, ""));
+        long seconds = FailurePolicy.cooldownSeconds(kind);
+        if (seconds <= 0) {
+            seconds = Math.max(60L, cfg().getCooldownMinutes() * 60L);
+        }
+        failures.record(key, kind, msg);
+        cooldown.put(key, LocalDateTime.now().plusSeconds(seconds));
     }
 }

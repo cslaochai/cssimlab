@@ -123,6 +123,15 @@ cs-sim:
       username: xuexiurong     # 普通体检科 医师 薛秀蓉（checkup:record:conclude，写总检结论）
     - role: checkupaudit
       username: weihechang     # 普通体检科 医师 魏和昌（checkup:report:audit，终检签发）
+    # 病案域：归档核验、编码池（分配-提交-审核）、借阅复印审批全归「病案质控员」10026；
+    # 病案编码员 10025 只有 list、没有 add/edit，实际点不动「提交编码」，编码动作也只能落 10026。
+    - role: coder
+      username: shenshaoyuan   # 病案室 病案质控员 沈少远（emr:archive:edit、emr:codeTask:add/edit）
+    - role: codeaudit
+      username: kangfangxin    # 医务部 病案质控员 康芳欣（编码复核要换个真人，不能同一个人自己审自己）
+    # 病案统计上报（生成/报出/作废）只授给统计上报员 10051
+    - role: stat
+      username: zhouxinling    # 病案室 统计上报员 周馨玲（report:statReport:add/submit/void）
     # 一个账号挂多个岗位时：这里为每个岗位各配一行、分别登录。JWT 里带角色与科室，
     # 两次登录得到两个独立 token，切岗不会影响另一个会话——所以「医生切岗后做不了别的场景」
     # 不会发生，只要不在同一条链路中途切岗。缺的岗位宁可空着，也别拿别的岗位顶，

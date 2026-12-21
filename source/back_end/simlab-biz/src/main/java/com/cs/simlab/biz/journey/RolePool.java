@@ -97,7 +97,13 @@ public final class RolePool {
             // 总检提交与终检签发是医生岗 10013（必须同科室、且总检与终检不能同一个人）。
             Map.entry("checkup", "10053"),
             Map.entry("checkupdoc", "10013"),
-            Map.entry("checkupaudit", "10013"));
+            Map.entry("checkupaudit", "10013"),
+            // 病案质控员（10026，病案室）：归档核验/封存、编码池分配-提交-审核、借阅复印审批全在这一个岗位；
+            // 病案编码员(10025) 只有 list 没有 add/edit，实际点不动「提交编码」，所以编码动作也走 10026。
+            Map.entry("coder", "10026"),
+            Map.entry("codeaudit", "10026"),
+            // 统计上报员（10051）：病案统计上报的生成/报出/作废
+            Map.entry("stat", "10051"));
 
     private final Map<String, List<RoleSession>> byRole = new LinkedHashMap<>();
     /** 科室 → 本科室门诊分诊护士会话；分诊护士是本科室数据范围，跨科分诊会被 HIS 拒。 */

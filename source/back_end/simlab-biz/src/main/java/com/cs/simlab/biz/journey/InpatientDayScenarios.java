@@ -89,7 +89,7 @@ public final class InpatientDayScenarios {
         this.http = http;
         this.pool = pool;
         this.certSeeder = certSeeder;
-        this.signPin = signPin == null || signPin.isBlank() ? "246813" : signPin;
+        this.signPin = com.cs.simlab.biz.config.SimSignPin.of(signPin);
         this.insurance = insurance;
         this.qrPayer = new ChaipayPayer(props, http, null);
     }

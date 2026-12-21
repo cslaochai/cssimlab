@@ -2,6 +2,7 @@ package com.cs.simlab.web;
 
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.ArchiveScenarios;
 import com.cs.simlab.biz.journey.JourneyRunner;
 import com.cs.simlab.biz.journey.LoopWalker;
 import com.cs.simlab.biz.journey.MasterDataService;
@@ -140,6 +141,9 @@ public class JourneyService {
     /** 上次装配链路的时间；HIS 未就绪时用它给重建降温，避免每个请求都全量重登。 */
     private volatile long lastInitAt;
 
+    /** init(true) 的最小间隔：一次建池要登两百多个账号（3~4 分钟），比它短的强制重建只会互相打断。 */
+    private static final long FORCE_REBUILD_MIN_MS = 300_000L;
+
     public JourneyService(BizSimProperties props, DevicePlatformEngine devices) {
         this.props = props;
         this.devices = devices;
@@ -172,6 +176,13 @@ public class JourneyService {
                 return;
             }
         }
+        // force 也要节流：急诊/病区每轮 tick 一见缺岗位就 init(true)，建一次池要登两百多个账号（3~4 分钟），
+        // 上一个还没建完下一轮又来，池子每轮从零开始，coder/stat 这类排在花名册末尾的岗位永远等不到。
+        // 只在池子已经能用时节流；池子是空的就必须让它重建（否则 HIS 一恢复也没人去补）。
+        if (force && runner != null && !poolEmpty
+                && System.currentTimeMillis() - lastInitAt < FORCE_REBUILD_MIN_MS) {
+            return;
+        }
         lastInitAt = System.currentTimeMillis();
         String adminToken = null;
         try {
@@ -180,7 +191,15 @@ public class JourneyService {
             log.warn("管理员登录失败，出诊矩阵退回 yml 兜底：{}", e.getMessage());
         }
         rosterDepts = new com.cs.simlab.biz.journey.ClinicRosterService(props, http).resolve(adminToken);
-        pool = RolePool.build(props, http, auth, rosterDepts);
+        RolePool rebuilt = RolePool.build(props, http, auth, rosterDepts);
+        // 建池失败（HIS 在重启、全账号登录被熔断）时不要拿空池盖掉现有能用的岗位池：
+        // 一旦盖掉，号源、急诊、病案所有链路一起变「没有岗位」，而 HIS 只是短暂重启。
+        if (rebuilt.snapshot().isEmpty() && pool != null && !pool.snapshot().isEmpty()) {
+            log.warn("重建岗位池为空（HIS 不可达或账号全部登录失败），保留现有岗位池 {} 个岗位", pool.snapshot().size());
+            lastInitAt = System.currentTimeMillis();
+            return;
+        }
+        pool = rebuilt;
         master = new MasterDataService(props, http);
         master.setRosterDepts(rosterDepts);
         // 开班按科室用自己的排班员：科室排班员是 data_scope=3，跨科开班会被 HIS 判越权。
@@ -448,6 +467,36 @@ public class JourneyService {
         m.put("total", results.size());
         m.put("failed", failed);
         m.put("cases", results);
+        return m;
+    }
+
+    /**
+     * 病案域造数：归档核验 → 编码任务池 → 统计上报 → 急诊交班，按病案室/统计员/急诊医生岗位走真实接口。
+     */
+    public synchronized Map<String, Object> archive() {
+        init();
+        com.cs.simlab.biz.config.BizSimProperties.Archive cfg = props.getArchive();
+        ArchiveScenarios scenarios = new ArchiveScenarios(http, pool,
+                cfg.getArchivePerRound(), cfg.getCodeTaskPerRound());
+        Map<String, Object> rounds = scenarios.runAll();
+        int ok = 0;
+        int total = 0;
+        for (Object v : rounds.values()) {
+            if (v instanceof java.util.List<?> list) {
+                for (Object o : list) {
+                    if (o instanceof Map<?, ?> m) {
+                        total++;
+                        if (Boolean.TRUE.equals(m.get("ok"))) {
+                            ok++;
+                        }
+                    }
+                }
+            }
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("total", total);
+        m.put("ok", ok);
+        m.put("sections", rounds);
         return m;
     }
 

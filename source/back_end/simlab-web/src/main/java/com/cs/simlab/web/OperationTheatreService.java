@@ -6,6 +6,11 @@ import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.FailureAction;
+import com.cs.simlab.common.http.FailureLog;
+import com.cs.simlab.common.http.FailureGuard;
+import com.cs.simlab.common.http.FailureKind;
+import com.cs.simlab.common.http.FailurePolicy;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -20,11 +25,14 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 手术室（OR）仿真：把「今天的排台」铺出来，再按计划时段把它推进到术中、完成。
@@ -165,10 +173,55 @@ public class OperationTheatreService {
     private volatile boolean gateFallback;
     /** 单台失败后的冷却：HIS 拒了就别每 30 秒撞一次同一个错。 */
     private final Map<Long, Long> failUntil = new HashMap<>();
+    /**
+     * 术式关键词 → 必备住院诊断。
+     *
+     * <p>这份表不是编的，是 HIS「手术适应证」规则库 {@code biz_qc_rule_term}（rule_code=QC-OP-INDICATION-001）
+     * 2026-12-21 的导出：HIS 判的是「术式名 contains 关键词」且「住院诊断 contains 必备诊断」，
+     * 仿真侧提前用同一套口径挑术式，就不会先把一台必然被拒的单开出去再等它报错。
+     *
+     * <p>规则未覆盖的术式不判（与 HIS 同口径：规则没配 = 不拦），所以这里只列真配了的那些。
+     */
+    private static final Map<String, Set<String>> INDICATIONS = Map.ofEntries(
+            Map.entry("胆囊切除", Set.of("胆囊结石", "胆囊炎", "胆囊息肉")),
+            Map.entry("取石", Set.of("结石")),
+            Map.entry("碎石", Set.of("结石")),
+            Map.entry("阑尾切除", Set.of("阑尾炎")),
+            Map.entry("剖宫产", Set.of("妊娠")),
+            Map.entry("子宫切除", Set.of("子宫肌瘤", "子宫腺肌")),
+            Map.entry("卵巢囊肿", Set.of("卵巢")),
+            Map.entry("前列腺", Set.of("前列腺")),
+            Map.entry("白内障", Set.of("白内障")),
+            Map.entry("疝修补", Set.of("疝")),
+            Map.entry("疝囊高位结扎", Set.of("疝")),
+            Map.entry("骨折切开复位", Set.of("骨折")),
+            Map.entry("骨折闭合复位", Set.of("骨折")),
+            Map.entry("甲状腺", Set.of("甲状腺")),
+            Map.entry("扁桃体", Set.of("扁桃体"))
+    );
+
+    /**
+     * 运行时从报错文案里学到的适应证：术式名 → 必备诊断。
+     *
+     * <p>这是「拿日志做判断」的落点：报错原文是「拟施手术「X」的适应证为「A」或「B」……」，
+     * 把 A/B 抽出来记住，下一台就知道这个术式要先看诊断，而不是原地再撞一次。
+     */
+    private final Map<String, Set<String>> learnedIndications = new ConcurrentHashMap<>();
+    /** 报错里「适应证为「A」或「B」」的抽取：只认中文引号，抽不到就不学，不猜。 */
+    private static final Pattern QUOTED = Pattern.compile("「([^」]+)」");
     /** 已签过术前清点的台次：术中每个节拍都要补签一次的话，光查清点单就把 HIS 打满了。 */
     private final Set<Long> preopCounted = ConcurrentHashMap.newKeySet();
     /** 已补过麻醉文书（术前访视 + 麻醉记录）的台次，避免巡检反复打接口。 */
     private final Set<Long> anesthesiaFiled = ConcurrentHashMap.newKeySet();
+    /**
+     * 被 HIS 判过「术式与诊断不匹配（适应证不符）」的「科室ID|术式」。
+     *
+     * <p>这条拒绝与患者无关、与时间无关：只要诊断里没有对应诊断，换谁开、什么时候开都是同一句。
+     * 记下来让模板轮转跳过它，别每台都先失败一次；一个科的术式全进了黑名单，这个科本轮就不排。
+     */
+    private final Set<String> blockedOps = ConcurrentHashMap.newKeySet();
+    /** 失败账本：同类拒绝只报一次，冷却期内不再重复打 HIS 前先短路。 */
+    private final FailureGuard failures = new FailureGuard("operation");
 
     /** 患者已出院/已结算的台：HIS 侧收不了口，记下来不再推进。 */
     private final Set<Long> closedCases = ConcurrentHashMap.newKeySet();
@@ -212,10 +265,16 @@ public class OperationTheatreService {
             out.put("tick", tick());
             out.put("ok", true);
             lastError = "";
+            FailureLog.clear("op:once");
         } catch (Exception e) {
             lastError = e.getMessage();
             failed.increment();
-            log.warn("手术室巡检未成功：{}", e.getMessage());
+            // 同一原因 5 分钟喊一次：巡检是死循环，HIS 挂着时这里每 tick 一条会淹没真实业务错
+            if (FailureLog.allow("op:once", 300)) {
+                log.warn("手术室巡检未成功：{}", e.getMessage());
+            } else {
+                log.debug("手术室巡检仍未成功：{}", e.getMessage());
+            }
             out.put("ok", false);
             out.put("message", e.getMessage());
         }
@@ -268,6 +327,9 @@ public class OperationTheatreService {
             out.put("finished", finished.sum());
             out.put("failed", failed.sum());
             out.put("lastError", lastError);
+            // 被 HIS 按适应证拒掉的术式：看板能直接看出「这个科为什么今天不排台」
+            out.put("blockedOps", blockedOps.stream().sorted().toList());
+            out.put("cooling", failures.snapshot(10));
         } catch (Exception e) {
             out.put("ok", false);
             out.put("message", e.getMessage());
@@ -380,7 +442,17 @@ public class OperationTheatreService {
                 notes.add("外科各科在院名单里没有可排台的患者");
                 break;
             }
-            Template t = templateFor(cand.team(), today.size(), genderOf(cand.admission()));
+            Template t = templateFor(cand.team(), today.size(), cand.admission());
+            if (t == null) {
+                // 这个患者本轮不该开台：记 used 让 nextCase 换人，不能 break——
+                // 一个科诊断不支持就把别的科能排的台一起堵死。
+                usedAdmission.put(cand.admission().path("admissionId").asLong(), true);
+                String msg = cand.team().getDeptName() + " 的在院诊断不支持本科任何术式，本轮跳过";
+                if (!notes.contains(msg)) {
+                    notes.add(msg);
+                }
+                continue;
+            }
             boolean emergency = night
                     || SimRand.r().nextDouble() < c.getEmergencyRate();
             Slot slot = pickSlot(occ, cand, t, now, night, emergency, anesLoad);
@@ -407,8 +479,7 @@ public class OperationTheatreService {
             } catch (Exception e) {
                 // 单个患者排不进去（多为主刀/麻醉在同一时段被占、或该科数据范围不批）不该拖垮整轮：
                 // 患者已记为已用，直接换下一个，否则一轮巡检只排成一两台的科室会把后面全堵住。
-                notes.add("补台没成功：" + e.getMessage());
-                log.warn("手术台次没排成（admissionId={}）：{}", admissionId, e.getMessage());
+                noteCaseFailure(cand.admission(), cand.team(), t, e, notes);
                 continue;
             }
         }
@@ -439,7 +510,11 @@ public class OperationTheatreService {
                 break;
             }
             used.put(cand.admission().path("admissionId").asLong(), true);
-            Template t = templateFor(cand.team(), i, genderOf(cand.admission()));
+            Template t = templateFor(cand.team(), i, cand.admission());
+            if (t == null) {
+                notes.add(cand.team().getDeptName() + " 的在院诊断不支持本科任何术式，历史台没补");
+                continue;
+            }
             LocalDateTime s = now.plusMinutes(offsets[i][0]);
             LocalDateTime e = now.plusMinutes(offsets[i][1]);
             Slot slot = new Slot(rooms.get(i), s, e, false, anesthes.get(i % anesthes.size()));
@@ -454,7 +529,7 @@ public class OperationTheatreService {
                     notes.add("历史台跳过：" + cand.admission().path("patientName").asText("") + " 已有在途台");
                 }
             } catch (Exception ex) {
-                notes.add("历史台没补成：" + ex.getMessage());
+                noteCaseFailure(cand.admission(), cand.team(), t, ex, notes);
             }
         }
         return created;
@@ -495,7 +570,16 @@ public class OperationTheatreService {
                 notes.add("在院名单不够，历史台补到 " + today.size() + " 台为止");
                 break;
             }
-            Template t = templateFor(cand.team(), today.size(), genderOf(cand.admission()));
+            Template t = templateFor(cand.team(), today.size(), cand.admission());
+            if (t == null) {
+                // 同上：跳过这个人，别让一个诊断不支持的科室终止整段补台
+                used.put(cand.admission().path("admissionId").asLong(), true);
+                String msg = cand.team().getDeptName() + " 的在院诊断不支持本科任何术式，历史台跳过";
+                if (!notes.contains(msg)) {
+                    notes.add(msg);
+                }
+                continue;
+            }
             Slot slot = pickSlotBetween(occ, cand, t, dayStart, cut, rooms, gap, anesLoad);
             if (slot == null) {
                 break;     // 今天的间位已经排满
@@ -512,13 +596,11 @@ public class OperationTheatreService {
                     anesLoad.merge(slot.anesthetistId(), 1, Integer::sum);
                 }
             } catch (Exception e) {
-                notes.add("历史台没补成：" + e.getMessage());
                 String msg = e.getMessage() == null ? "" : e.getMessage();
+                noteCaseFailure(cand.admission(), cand.team(), t, e, notes);
                 if (msg.contains("没有权限访问") || msg.contains("无权")) {
                     // 这个人的住院数据不在当前账号的数据范围内：换谁排都会被拒，别刷 WARN
                     log.debug("历史台跳过（数据范围外）admissionId={}：{}", admissionId, msg);
-                } else {
-                    log.warn("历史台没补成（admissionId={}）：{}", admissionId, msg);
                 }
                 break;
             }
@@ -1573,6 +1655,10 @@ public class OperationTheatreService {
         }
         for (int i = 0; i < teams.size(); i++) {
             BizSimProperties.Operation.Team team = teams.get((int) (teamCursor + i) % teams.size());
+            if (teamFullyBlocked(team)) {
+                // 这个科的术式全被 HIS 判了适应证不符：不挑它家患者，免得每轮都白挑一次
+                continue;
+            }
             for (JsonNode n : wardByDept.getOrDefault(team.getDeptId(), List.of())) {
                 long id = n.path("admissionId").asLong();
                 if (id <= 0 || used.containsKey(id)) {
@@ -1632,22 +1718,185 @@ public class OperationTheatreService {
      *
      * @param gender 患者性别（1-男 2-女，其余按不限处理）
      */
-    private Template templateFor(BizSimProperties.Operation.Team team, int index, int gender) {
+    /**
+     * 挑术式：科室目录 → 性别 → 适应证（诊断）→ 未被拒过的。
+     *
+     * <p>适应证这一步是本次转向的核心：以前是先开单、被 HIS 拒、再换人换患者，一台台撞；
+     * 现在开单前先用同一套规则（{@link #INDICATIONS} + 运行中学到的 {@link #learnedIndications}）
+     * 看患者的住院诊断支不支持这个术式，不支持就不开——不是术式不能做，是这个患者不能这么做。
+     *
+     * @return 可用术式；null = 这个患者在本轮没有能过的术式（跳过，不浪费一次请求）
+     */
+    private Template templateFor(BizSimProperties.Operation.Team team, int index, JsonNode admission) {
+        int gender = genderOf(admission);
+        String diagnosis = admission.path("diagnosis").asText("");
         List<String> ops = team.opList();
         List<Template> matched = TEMPLATES.stream()
                 .filter(t -> ops.isEmpty() || ops.contains(t.name()))
                 .filter(t -> t.gender() == 0 || t.gender() == gender)
+                .filter(t -> !opBlocked(team, t))
+                .filter(t -> diagnosisFits(t.name(), diagnosis))
                 .toList();
         if (!matched.isEmpty()) {
             return matched.get(index % matched.size());
         }
         // 团队术式全是与患者性别相悖的专属术式（如女性患者分到全男专属的团队）：退回不限性别术式
-        List<Template> neutral = TEMPLATES.stream().filter(t -> t.gender() == 0).toList();
+        List<Template> neutral = TEMPLATES.stream()
+                .filter(t -> t.gender() == 0)
+                .filter(t -> !opBlocked(team, t))
+                .filter(t -> diagnosisFits(t.name(), diagnosis))
+                .toList();
         if (!neutral.isEmpty()) {
             return neutral.get(index % neutral.size());
         }
-        log.warn("团队术式与性别都不匹配，按全局目录轮转（{}）", team.getDeptName());
-        return TEMPLATES.get(index % TEMPLATES.size());
+        // 这个科的术式全被 HIS 按「适应证不符」拒过，或患者诊断一个都不支持：本轮不排
+        return null;
+    }
+
+    /**
+     * 患者诊断是否支撑这个术式。
+     *
+     * <p>口径对齐 HIS：规则未覆盖该术式 → 不判（放行）；诊断为空 → 不判（数据不足不拦）；
+     * 有规则且诊断不含任一必备诊断 → 不匹配。
+     */
+    private boolean diagnosisFits(String opName, String diagnosis) {
+        Set<String> need = requiredDiagnoses(opName);
+        if (need.isEmpty() || diagnosis == null || diagnosis.isBlank()) {
+            return true;
+        }
+        for (String d : need) {
+            if (diagnosis.contains(d)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 术式的必备诊断：HIS 规则导出 + 运行中学到的，按「术式名 contains 关键词」合并（同 HIS 判定方式）。 */
+    private Set<String> requiredDiagnoses(String opName) {
+        if (opName == null || opName.isBlank()) {
+            return Set.of();
+        }
+        Set<String> need = new LinkedHashSet<>();
+        INDICATIONS.forEach((term, diagnoses) -> {
+            if (opName.contains(term)) {
+                need.addAll(diagnoses);
+            }
+        });
+        learnedIndications.forEach((term, diagnoses) -> {
+            if (opName.contains(term)) {
+                need.addAll(diagnoses);
+            }
+        });
+        return need;
+    }
+
+    /**
+     * 从适应证报错里把「必备诊断」学下来。
+     *
+     * <p>报错原文形如：拟施手术「小儿阑尾切除术」的适应证为「阑尾炎」，本次住院诊断中未见该诊断……
+     * 只取第一个「」之后的引号内容（前面那个是术式名），抽不到就放弃，不猜。
+     */
+    private void learnIndication(String opName, String message) {
+        if (opName == null || message == null) {
+            return;
+        }
+        int at = message.indexOf("适应证为");
+        if (at < 0) {
+            return;
+        }
+        Matcher m = QUOTED.matcher(message.substring(at));
+        Set<String> need = new LinkedHashSet<>();
+        while (m.find()) {
+            need.add(m.group(1).trim());
+        }
+        if (need.isEmpty()) {
+            return;
+        }
+        Set<String> merged = new LinkedHashSet<>(need);
+        Set<String> known = learnedIndications.get(opName);
+        if (known != null) {
+            merged.addAll(known);
+        }
+        learnedIndications.put(opName, merged);
+        log.info("学到适应证规则：术式「{}」需要诊断 {}（来自 HIS 报错）", opName, merged);
+    }
+
+    /** 该科室的这个术式是否已被 HIS 判过「术式与诊断不匹配」（重试不会变）。 */
+    private boolean opBlocked(BizSimProperties.Operation.Team team, Template t) {
+        return blockedOps.contains(team.getDeptId() + "|" + t.name());
+    }
+
+    /** 这个科的术式是不是全进了黑名单：全是就不再挑它家患者，免得每轮白挑一次。 */
+    private boolean teamFullyBlocked(BizSimProperties.Operation.Team team) {
+        List<String> ops = team.opList();
+        if (ops.isEmpty()) {
+            return false;
+        }
+        for (String op : ops) {
+            if (!blockedOps.contains(team.getDeptId() + "|" + op)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 单台失败后的处置：先分类，再判断往哪儿转，最后只记一条该记的日志。
+     *
+     * <p>转向规则来自 {@link FailurePolicy#actionOf}：
+     * <ul>
+     *   <li>适应证不符 → 先看本地规则是否已经覆盖：没覆盖就把报错里的必备诊断学下来（下一台开单前就能按诊断挑）；
+     *       已经覆盖却仍被拒，说明本地理解与 HIS 不一致，停用这个术式，不再猜。</li>
+     *   <li>权限/证书类 → 换申请人续试（{@code tryCreate} 已经会换岗位，这里只留痕）。</li>
+     *   <li>其余无解 → 停手交人工，WARN 只报一次。</li>
+     * </ul>
+     */
+    private void noteCaseFailure(JsonNode admission, BizSimProperties.Operation.Team team, Template t,
+                                 Exception e, List<String> notes) {
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        FailureKind kind = FailurePolicy.classifyMessage(msg);
+        FailureAction action = FailurePolicy.actionOf(kind, msg);
+        String key = team.getDeptId() + "|" + t.name();
+        String diagnosis = admission == null ? "" : admission.path("diagnosis").asText("");
+        String patient = admission == null ? "" : admission.path("patientName").asText("");
+        switch (action) {
+            case SWITCH_ITEM -> {
+                boolean alreadyKnown = !requiredDiagnoses(t.name()).isEmpty()
+                        && diagnosisFits(t.name(), diagnosis);
+                if (alreadyKnown) {
+                    // 诊断明明匹配还被拒：本地规则与 HIS 不一致，再试也是白试，停用这个术式
+                    boolean first = blockedOps.add(key);
+                    failures.record("op@" + key, kind, msg);
+                    notes.add("术式停用（" + t.name() + "）：" + msg);
+                    if (first) {
+                        log.warn("术式「{}」诊断已匹配仍被拒，本进程停用（{}）：{}", t.name(), team.getDeptName(), msg);
+                    }
+                } else {
+                    learnIndication(t.name(), msg);
+                    notes.add("术式「" + t.name() + "」需诊断 " + requiredDiagnoses(t.name()) + "，" + patient
+                            + " 的住院诊断是「" + diagnosis + "」→ 换患者或换术式，不再重撞");
+                    log.debug("适应证不符，已学习规则并转向（{} / {}）：{}", team.getDeptName(), t.name(), msg);
+                }
+            }
+            case SWITCH_ACCOUNT -> {
+                failures.record("op@" + key, kind, msg);
+                notes.add("换人续做（" + t.name() + "）：" + msg);
+                log.debug("权限/证书类拒绝，换申请人续试（{} / {}）：{}", team.getDeptName(), t.name(), msg);
+            }
+            case ESCALATE -> {
+                boolean first = failures.record("op@" + key, kind, msg);
+                notes.add("停手交人工（" + t.name() + "）：" + msg);
+                if (first) {
+                    log.warn("台次无法自动续做，转人工（{} / {}）：{}", team.getDeptName(), t.name(), msg);
+                }
+            }
+            default -> {
+                failures.record("op@" + key, kind, msg);
+                notes.add(FailurePolicy.describe(action) + "（" + t.name() + "）：" + msg);
+                log.debug("台次未成（{} / {}，{}）：{}", team.getDeptName(), t.name(), kind, msg);
+            }
+        }
     }
 
     /** 患者性别码值（1-男 2-女）；节点缺失或未知（0/9）时按 0 不限处理，不把专属术式硬筛掉。 */

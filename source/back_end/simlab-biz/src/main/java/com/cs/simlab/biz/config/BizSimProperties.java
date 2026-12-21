@@ -144,6 +144,9 @@ public class BizSimProperties {
     /** 出院随访 → 满意度评价闭环：消化真实出院生成的随访任务，自动发放问卷并回收/推送/拒答。 */
     private FollowupSurvey followupSurvey = new FollowupSurvey();
 
+    /** 病案域：归档核验 → 编码任务池 → 统计上报 → 急诊交班，病案室/统计员/急诊医生的岗位动作。 */
+    private Archive archive = new Archive();
+
     /** 急诊动线：登记 → 候诊（可复评）→ 接诊 → 留观/转住院/离院/死亡，跨轮次推进。 */
     private Emergency emergency = new Emergency();
 
@@ -274,6 +277,14 @@ public class BizSimProperties {
 
     public void setFollowupSurvey(FollowupSurvey followupSurvey) {
         this.followupSurvey = followupSurvey;
+    }
+
+    public Archive getArchive() {
+        return archive;
+    }
+
+    public void setArchive(Archive archive) {
+        this.archive = archive;
     }
 
     /** 转科闭环：转出科室医师发起申请，转入科室医师用本科室账号接收（或转出科室撤销）。 */
@@ -792,8 +803,8 @@ public class BizSimProperties {
         /** 开检验/检查的默认项目，-1 表示不开。 */
         private Long laboratoryItemId = -1L;
         private Long inspectionItemId = -1L;
-        /** 医生签名 PIN：仿真器建证书时自己设定，审方/结诊签名用。 */
-        private String signPin = "246813";
+        /** 医生签名 PIN：全库统一值，唯一出处 {@link SimSignPin#VALUE}（不要再写别的值）。 */
+        private String signPin = SimSignPin.VALUE;
         /**
          * CA 认证中心地址（必须带 context-path）。HIS 提交的签名证书申请只在 CA 管理端审批签发，
          * CA 对外 API 不开放 approve/issue，所以仿真器要按真实账号登录 CA 把这一环走完。
@@ -1397,7 +1408,7 @@ public class BizSimProperties {
 
         public List<Dept> getDepts() { return depts; }
         public void setDepts(List<Dept> depts) { this.depts = depts; }
-    public void setSignPin(String signPin) { this.signPin = signPin; }
+    public void setSignPin(String signPin) { this.signPin = SimSignPin.of(signPin); }
 
         /** 轮换 PIN 时填上一版，用于把已改过的证书再改到新值；默认空。 */
         private String previousSignPin = "";
@@ -3509,5 +3520,47 @@ public class BizSimProperties {
         public void setFailureThreshold(int failureThreshold) { this.failureThreshold = failureThreshold; }
         public int getCircuitSeconds() { return circuitSeconds; }
         public void setCircuitSeconds(int circuitSeconds) { this.circuitSeconds = circuitSeconds; }
+    }
+
+    /**
+     * 病案域造数：归档核验 → 编码任务池 → 病案统计上报 → 急诊交班。
+     *
+     * <p>这四件事不在门诊/住院动线里：结诊只把病历变成「待归档」，编码任务要人点同步、
+     * 上报台账要人生成报文、交班要当班医生签字。用病案质控员(10026)、统计上报员(10051)、
+     * 急诊医生(10019) 三个岗位的会话走真实接口，每轮少做几笔，让页面一直有在办的单子。
+     *
+     * <p>统计上报只在本系统冻结报文，<b>不调用卫健委直报接口</b>；报出时打一行日志写明
+     * 「此处应调用哪个接口、参数是什么」，联调照着接即可。
+     */
+    public static class Archive {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：半小时一轮，一天约 16 轮，慢节奏补历史积压。 */
+        private int tickMinutes = 30;
+        /** 启动后首轮延迟（秒）。 */
+        private int firstDelaySeconds = 90;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 单轮最多核验并归档几份（待归档积压六千多，按这个速度慢慢消化）。 */
+        private int archivePerRound = 8;
+        /** 单轮最多推进几条编码任务（分配→提交→审核）。 */
+        private int codeTaskPerRound = 4;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getArchivePerRound() { return archivePerRound; }
+        public void setArchivePerRound(int archivePerRound) { this.archivePerRound = archivePerRound; }
+        public int getCodeTaskPerRound() { return codeTaskPerRound; }
+        public void setCodeTaskPerRound(int codeTaskPerRound) { this.codeTaskPerRound = codeTaskPerRound; }
     }
 }

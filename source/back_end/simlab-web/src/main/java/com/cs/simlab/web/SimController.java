@@ -351,6 +351,20 @@ public class SimController {
         return out;
     }
 
+    /** 病案域造数：归档核验 → 编码任务池 → 统计上报 → 急诊交班；上报只打印外发接口、不调用。 */
+    @PostMapping("/archive/run")
+    public Map<String, Object> archiveRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.archive());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 死亡登记（住院死亡登记簿）：正链 + 尸体处理/报公安/单住院单登记等闸门。 */
     @PostMapping("/death/run")
     public Map<String, Object> deathRun() {

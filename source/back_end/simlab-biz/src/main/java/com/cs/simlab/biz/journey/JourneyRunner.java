@@ -8,6 +8,9 @@ import com.cs.simlab.biz.persona.Persona;
 import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.biz.persona.Vitals;
 import com.cs.simlab.common.http.CallResult;
+import com.cs.simlab.common.http.FailureKind;
+import com.cs.simlab.common.http.FailureLog;
+import com.cs.simlab.common.http.FailurePolicy;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.metric.MetricsRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -1699,7 +1702,14 @@ public final class JourneyRunner {
         s.abortedReason = reason;
         // 中断原因必须落 warn：debug 级别下门诊链路全军覆没时日志里一个字都看不到，
         // 只能靠翻库反推是哪一步挂了。
-        log.warn("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
+        // 「连不上 HIS」会每 3 秒新开一个会话重复同一条：同一 step 5 分钟只留一条 warn，其余降 debug，
+        // 业务类中断（审核被拒、单据状态不对）仍逐条保留，那是要看的。
+        boolean transport = FailurePolicy.classifyMessage(reason) == FailureKind.TRANSPORT;
+        if (!transport || FailureLog.allow("journey:" + step, 300)) {
+            log.warn("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
+        } else {
+            log.debug("会话中断于 {}：{}（患者 {} 挂号 {}）", step, reason, s.patientId, s.registId);
+        }
         return new Trace(false, step, reason, s, List.copyOf(steps));
     }
 

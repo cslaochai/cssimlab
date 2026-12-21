@@ -27,6 +27,20 @@ public record CallResult(int httpStatus, String raw, JsonNode body, long elapsed
         return body.path("message").asText(raw);
     }
 
+    /**
+     * 失败分类（{@link FailurePolicy}）：调用方据此决定「退避重试 / 换人 / 放下」，
+     * 而不是看见不是 200 就原样再发一遍。成功返回 {@link FailureKind#OK}。
+     */
+    public FailureKind kind() {
+        return FailurePolicy.classify(this);
+    }
+
+    /** 这次调用是否算「成功」（业务 200，或对方明确说已经做过了）。 */
+    public boolean succeeded() {
+        FailureKind k = kind();
+        return k == FailureKind.OK || k == FailureKind.DUPLICATE;
+    }
+
     public JsonNode data() {
         return body == null ? com.fasterxml.jackson.databind.node.MissingNode.getInstance() : body.path("data");
     }

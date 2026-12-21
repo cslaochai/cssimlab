@@ -37,7 +37,7 @@ public final class CertSeeder {
     public CertSeeder(JsonHttp http, String pin, CaApprover caApprover) {
         this.http = http;
         // 兜底也用统一 PIN（246813）：123456 是 HIS 的系统初始口令，建出来的证书签不了
-        this.pin = pin == null || pin.isBlank() ? "246813" : pin;
+        this.pin = com.cs.simlab.biz.config.SimSignPin.of(pin);
         this.caApprover = caApprover;
     }
 

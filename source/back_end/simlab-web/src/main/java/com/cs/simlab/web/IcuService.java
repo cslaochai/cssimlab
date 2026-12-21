@@ -3,10 +3,15 @@ package com.cs.simlab.web;
 import com.cs.simlab.biz.auth.AuthClient;
 import com.cs.simlab.biz.auth.Session;
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.journey.AllergyWriter;
 import com.cs.simlab.biz.journey.ChaipayPayer;
+import com.cs.simlab.biz.journey.DischargeDrugWriter;
 import com.cs.simlab.biz.journey.IcuDayCharge;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.journey.WardDayCharge;
+import com.cs.simlab.biz.persona.AllergyFactory;
+import com.cs.simlab.biz.persona.PersonaFactory;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.common.util.SimRand;
@@ -51,6 +56,21 @@ public class IcuService {
             "重症肺炎", "急性呼吸衰竭", "脓毒症休克", "急性心力衰竭",
             "脑出血术后", "多发伤", "重症急性胰腺炎", "慢性阻塞性肺疾病急性加重"
     };
+
+    /** 常驻患者建档用的「诊断 + ICD-10」，与 IN_DIAGS 同序，供入院登记写入主诊断。 */
+    private static final String[][] ICU_ADMIT_DX = {
+            {"重症肺炎", "J18.900"},
+            {"急性呼吸衰竭", "J96.900"},
+            {"脓毒症休克", "A41.900"},
+            {"急性心力衰竭", "I50.900"},
+            {"脑出血术后", "I61.900"},
+            {"多发伤", "S09.900"},
+            {"重症急性胰腺炎", "K85.900"},
+            {"慢性阻塞性肺疾病急性加重", "J44.101"}
+    };
+
+    /** 常驻床标记：写入 biz_icu_stay.remark，HIS 回读后据此区分「不按周转时长出科」的长住患者。 */
+    private static final String LONG_STAY_MARK = "仿真常驻";
 
     private final BizSimProperties props;
     private final JourneyService journey;
@@ -145,9 +165,20 @@ public class IcuService {
         // 启动首轮：把最近刚出科、仍在普通病区在院的患者纳入「恢复期后出院」队列，进程重启不丢
         seedPostIcu(nurse, now, actions);
 
-        // 2. 到点出科：在科满设定分钟数，按转归出科
+        // 2. 到点出科：周转床住满设定分钟转普通病区；常驻床按轮换周期每次只转一位，避免整片同时腾空
         List<JsonNode> remaining = new ArrayList<>();
+        boolean rotatedLongStay = false;
         for (JsonNode stay : active) {
+            if (isLongStay(stay)) {
+                if (!rotatedLongStay && dueLongStay(stay, now, c.getLongStayRotateMinutes())) {
+                    if (discharge(pool, nurse, stay, now, actions)) {
+                        rotatedLongStay = true;
+                        continue;
+                    }
+                }
+                remaining.add(stay);
+                continue;
+            }
             if (dueForDischarge(stay, now, c.getDischargeAfterMinutes())) {
                 if (discharge(pool, nurse, stay, now, actions)) {
                     continue;
@@ -166,11 +197,31 @@ public class IcuService {
             }
         }
 
-        // 4. 入科：在科不足上限时，从可入科候选里收人，占空闲 ICU 床
+        // 4. 入科：先把常驻基线补齐，再从 HIS 待分床队列收周转患者。
+        // 占用控制用「上限 - 机动床」：12 张床最多用到 10 张，留 2 张给急诊 I 级随到随收。
         int admitted = 0;
+        int longStaySeeded = 0;
         int budget = Math.max(1, c.getAdmitPerRound());
-        while (remaining.size() < Math.max(1, c.getMaxInIcu()) && admitted < budget) {
-            if (!admitOne(nurse, remaining, now, actions)) {
+        int capacity = Math.max(1, Math.min(c.getMaxInIcu(), 12));
+        int target = Math.max(1, capacity - Math.max(0, c.getReserveBeds()));
+        int longStayCount = countLongStay(remaining);
+        int seedBudget = Math.max(1, c.getLongStaySeedPerRound());
+        while (longStayCount < Math.max(0, c.getLongStayTarget())
+                && longStaySeeded < seedBudget
+                && remaining.size() < target) {
+            long admissionId = seedLongStayAdmission(pool, nurse, now, actions);
+            if (admissionId <= 0) {
+                break;
+            }
+            if (!admitOne(nurse, remaining, now, actions, admissionId, true)) {
+                break;
+            }
+            longStaySeeded++;
+            longStayCount++;
+            admitted++;
+        }
+        while (remaining.size() < target && admitted < budget) {
+            if (!admitOne(nurse, remaining, now, actions, -1, false)) {
                 break;
             }
             admitted++;
@@ -182,6 +233,9 @@ public class IcuService {
         out.put("round", roundNo);
         out.put("at", lastRoundAt.format(TS));
         out.put("inIcu", remaining.size());
+        out.put("longStay", countLongStay(remaining));
+        out.put("longStaySeeded", longStaySeeded);
+        out.put("capacityTarget", capacity - Math.max(0, c.getReserveBeds()));
         out.put("recorded", recorded);
         out.put("admitted", admitted);
         out.put("postIcuPending", postIcu.size());
@@ -232,8 +286,139 @@ public class IcuService {
         return t == null || Duration.between(t, now).getSeconds() >= intervalSeconds;
     }
 
+    /** 常驻长住患者：remark 带「仿真常驻」标记，按轮换周期出科，不参与 20 分钟周转。 */
+    private boolean isLongStay(JsonNode stay) {
+        return stay.path("remark").asText("").contains(LONG_STAY_MARK);
+    }
+
+    private int countLongStay(List<JsonNode> stays) {
+        int n = 0;
+        for (JsonNode stay : stays) {
+            if (isLongStay(stay)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private boolean dueLongStay(JsonNode stay, LocalDateTime now, int rotateMinutes) {
+        if (rotateMinutes <= 0) {
+            return false;
+        }
+        return dueForDischarge(stay, now, rotateMinutes);
+    }
+
+    /**
+     * 常驻基线补种：建档 → 入院登记（不占床，落到 ICU 待分床队列）→ 由 admitOne 分床入科。
+     *
+     * <p>常驻患者不是「随机从全院拉人」：真实 ICU 的长住患者来自急诊危重直接收入或外院转入，
+     * 所以这里走完整的入院登记（admitWay=2 急诊），入科后只按轮换周期转出一位，
+     * 让 12 张床维持「多数床有人、个别床周转」的真实占用形态。
+     */
+    private long seedLongStayAdmission(RolePool pool, RoleSession nurse, LocalDateTime now,
+                                       List<Map<String, Object>> actions) {
+        RoleSession cashier = pool.one("cashier");
+        RoleSession icuDoctor = pool.loginDoctorForDept(cfg().getDeptId());
+        if (cashier == null || icuDoctor == null) {
+            fail(actions, "SEED", null, "常驻补种缺岗位会话（建档收费员/ICU 医生）", null);
+            return 0;
+        }
+        long patientId = createIcuPatient(cashier, nurse);
+        if (patientId <= 0) {
+            return 0;
+        }
+        JsonNode ward = icuWard(nurse);
+        if (ward == null) {
+            fail(actions, "SEED", patientId, "ICU 病区列表里找不到本科室病区", null);
+            return 0;
+        }
+        String[] dx = ICU_ADMIT_DX[SimRand.r().nextInt(ICU_ADMIT_DX.length)];
+        ObjectNode body = mapper.createObjectNode();
+        body.put("patientId", patientId);
+        body.put("wardId", ward.path("wardId").asLong());
+        // bedId 不传：先落「已入 ICU 病区、待分床」，由分床逻辑按空床分配
+        body.put("deptId", cfg().getDeptId());
+        body.put("admitDoctorId", icuDoctor.employeeId());
+        body.put("admitTime", now.minusMinutes(2 + SimRand.r().nextInt(4)).format(TS));
+        body.put("admitWay", 2);
+        body.put("admitDiagnosisName", dx[0]);
+        body.put("admitDiagnosisCode", dx[1]);
+        body.put("diagnosis", dx[0]);
+        body.put("remark", "仿真常驻：急诊危重直接收入 ICU");
+        CallResult r = http.post("/patient/inpatient/admit", nurse.token(), body.toString());
+        if (r.bizCode() != 200 || r.data() == null) {
+            fail(actions, "SEED", patientId, "常驻患者入院登记失败：" + r.message(), null);
+            return 0;
+        }
+        long admissionId = parseLong(r.data().asText("0"));
+        if (admissionId <= 0) {
+            fail(actions, "SEED", patientId, "入院登记未返回住院单号", null);
+            return 0;
+        }
+        actions.add(action("SEED", admissionId, "入院登记", dx[0] + " 收入 ICU 待分床", null));
+        log.info("ICU 仿真：常驻患者入院登记 {}（{}），住院单 {}", patientId, dx[0], admissionId);
+        return admissionId;
+    }
+
+    /** ICU 常驻患者建档，附过敏史；建档走收费员（全院建档窗口），与门诊/住院口径一致。 */
+    private long createIcuPatient(RoleSession cashier, RoleSession nurse) {
+        var persona = PersonaFactory.forDept("重症医学科");
+        AllergyFactory.Profile allergy = AllergyFactory.of(persona);
+        ObjectNode p = mapper.createObjectNode();
+        p.put("patientName", persona.name());
+        p.put("gender", persona.gender());
+        p.put("birthDate", persona.birthDate() == null ? null : persona.birthDate().toString());
+        p.put("idCard", persona.idCard());
+        p.put("phone", persona.phone());
+        p.put("address", persona.address());
+        p.put("nation", persona.nation());
+        p.put("maritalStatus", persona.maritalStatus());
+        p.put("bloodType", persona.bloodType());
+        p.put("occupation", persona.occupation());
+        p.put("cardType", 1);
+        CallResult r = http.post("/patient/patientUpsert", cashier.token(), p.toString());
+        if (r.bizCode() != 200 || r.data() == null) {
+            log.warn("ICU 常驻患者建档被拒：{}", r.message());
+            return 0;
+        }
+        long patientId = r.data().path("id").asLong();
+        AllergyWriter.write(http, nurse, patientId, allergy);
+        return patientId;
+    }
+
+    /** 本科室病区（ICU 病区列表里 deptId 匹配的那一个）。 */
+    private JsonNode icuWard(RoleSession nurse) {
+        CallResult r = http.get("/patient/inpatient/ward/list", nurse.token());
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return null;
+        }
+        for (JsonNode w : r.data()) {
+            if (w.path("deptId").asLong(0) == cfg().getDeptId()) {
+                return w;
+            }
+        }
+        for (JsonNode w : r.data()) {
+            String name = w.path("wardName").asText("");
+            if (name.contains("重症") || name.contains("ICU")) {
+                return w;
+            }
+        }
+        return null;
+    }
+
     private boolean admitOne(RoleSession nurse, List<JsonNode> active, LocalDateTime now,
                              List<Map<String, Object>> actions) {
+        return admitOne(nurse, active, now, actions, -1, false);
+    }
+
+    /**
+     * 收一位患者入 ICU。
+     *
+     * @param preferAdmissionId >0 时只收这一张住院单（常驻基线补种刚建的入院登记）；-1 走正常候选队列
+     * @param longStay          常驻长住患者：remark 打标，后续不按周转时长出科，只按轮换周期转一位
+     */
+    private boolean admitOne(RoleSession nurse, List<JsonNode> active, LocalDateTime now,
+                             List<Map<String, Object>> actions, long preferAdmissionId, boolean longStay) {
         try {
             // 空闲 ICU 床
             CallResult bedRes = http.get("/patient/icu/bedBoard", nurse.token());
@@ -293,15 +478,31 @@ public class IcuService {
             if (candidates.isEmpty()) {
                 return false;
             }
+            JsonNode cand = null;
+            if (preferAdmissionId > 0) {
+                for (JsonNode a : candidates) {
+                    if (a.path("admissionId").asLong(0) == preferAdmissionId) {
+                        cand = a;
+                        break;
+                    }
+                }
+                if (cand == null) {
+                    // 刚建的入院登记没进候选（病区/科室没落对）：本轮先不占床，下一轮重试
+                    fail(actions, "ADMIT", preferAdmissionId, "常驻患者入科候选未就绪", null);
+                    return false;
+                }
+            }
             // 排床两维：①刚到（30 分钟内）的急诊危重患者优先抢床——真实 ICU 空床先给新到的 I/II 级，
             // 老队列再长也不能把刚推上来的危重挡在门外；②其余按等床时长先进先出。
-            candidates.sort(Comparator
-                    .comparing((JsonNode a) -> isFreshArrival(a, now) ? 0 : 1)
-                    .thenComparing(a -> a.path("admitTime").asText("")));
+            if (cand == null) {
+                candidates.sort(Comparator
+                        .comparing((JsonNode a) -> isFreshArrival(a, now) ? 0 : 1)
+                        .thenComparing(a -> a.path("admitTime").asText("")));
+                cand = candidates.get(0);
+            }
 
             Random rnd = SimRand.r();
             JsonNode bed = freeBeds.get(rnd.nextInt(freeBeds.size()));
-            JsonNode cand = candidates.get(0);
             long admissionId = cand.path("admissionId").asLong();
             String bedNo = bed.path("bedNo").asText("");
             String candDiag = cand.path("diagnosis").asText("");
@@ -313,7 +514,7 @@ public class IcuService {
             body.put("inTime", now.format(TS));
             body.put("inDiag", candDiag.isBlank() ? IN_DIAGS[rnd.nextInt(IN_DIAGS.length)] : candDiag);
             body.put("inGcs", rnd.nextInt(11, 16));
-            body.put("remark", "仿真自动入科");
+            body.put("remark", longStay ? LONG_STAY_MARK + "入科（长期带机）" : "仿真自动入科");
             CallResult r = http.post("/patient/icu/stay/upsert", nurse.token(), mapper.writeValueAsString(body));
             if (r.bizCode() != 200) {
                 markFail("ADMIT@" + admissionId, now);
@@ -324,8 +525,10 @@ public class IcuService {
             if (r.data() != null) {
                 active.add(r.data());
             }
-            actions.add(action("ADMIT", admissionId, "入科", cand.path("patientName").asText("") + " 入 ICU " + bedNo + " 床", stayId));
-            log.info("ICU 仿真：{} 入 ICU {} 床（careLevel={}）", cand.path("patientName").asText(""), bedNo, body.get("careLevel"));
+            actions.add(action("ADMIT", admissionId, longStay ? "常驻入科" : "入科",
+                    cand.path("patientName").asText("") + " 入 ICU " + bedNo + " 床", stayId));
+            log.info("ICU 仿真：{} 入 ICU {} 床（careLevel={}{}）", cand.path("patientName").asText(""), bedNo,
+                    body.get("careLevel"), longStay ? "，常驻" : "");
             return true;
         } catch (Exception e) {
             fail(actions, "ADMIT", null, "入科异常：" + e.getMessage(), null);
@@ -466,7 +669,9 @@ public class IcuService {
             body.put("outGcs", outGcs);
             if (dest == 1 || dest == 2) {
                 // 转普通/专科病房＝真正转回病区：HIS 出科会写 ICU转出单并占目标床，必须带 toBedId
-                JsonNode toBed = pickFreeWardBed(nurse, actions);
+                // 转出按诊断挑病区：ICU 转出不是随便塞一张空床，肺炎/呼衰回呼吸科，心衰/心梗回心内科，
+                // 脑出血去神经外科，胰腺炎去消化科，多发伤去骨科/创伤；匹配不上再退回全院非 ICU 空床。
+                JsonNode toBed = pickFreeWardBed(nurse, actions, stay.path("inDiag").asText(""));
                 if (toBed == null) {
                     return false;
                 }
@@ -539,8 +744,12 @@ public class IcuService {
                 name + " 补记 " + days + " 天床日费用（" + ok + " 项）", stayId));
     }
 
-    /** 任选一张非 ICU 的空闲普通病床（出科转回病区用）；没有空闲床返回 null。 */
+    /** 任选一张非 ICU 的空闲普通病床（出科转回病区用）；优先诊断对应专科，没有空闲床返回 null。 */
     private JsonNode pickFreeWardBed(RoleSession nurse, List<Map<String, Object>> actions) {
+        return pickFreeWardBed(nurse, actions, "");
+    }
+
+    private JsonNode pickFreeWardBed(RoleSession nurse, List<Map<String, Object>> actions, String diagnosis) {
         try {
             CallResult res = http.get("/patient/inpatient/bed/list?bedStatus=1", nurse.token());
             if (res.bizCode() == 401 || res.bizCode() == 403) {
@@ -577,11 +786,49 @@ public class IcuService {
             if (free.isEmpty()) {
                 return null;
             }
-            return free.get(SimRand.r().nextInt(free.size()));
+            String[] keys = wardKeysFor(diagnosis);
+            List<JsonNode> preferred = new ArrayList<>();
+            for (JsonNode b : free) {
+                String wardText = b.path("wardName").asText("") + b.path("deptName").asText("");
+                for (String k : keys) {
+                    if (wardText.contains(k)) {
+                        preferred.add(b);
+                        break;
+                    }
+                }
+            }
+            List<JsonNode> pool = preferred.isEmpty() ? free : preferred;
+            return pool.get(SimRand.r().nextInt(pool.size()));
         } catch (Exception e) {
             fail(actions, "OUT", null, "可转入普通病床读取异常：" + e.getMessage(), null);
             return null;
         }
+    }
+
+    /** 诊断 → 转出病区关键词。ICU 转出按病种回对应专科，不把呼吸衰竭患者塞进骨科。 */
+    private static String[] wardKeysFor(String diagnosis) {
+        String d = diagnosis == null ? "" : diagnosis;
+        if (d.contains("呼吸衰竭") || d.contains("肺炎") || d.contains("COPD") || d.contains("慢阻肺")
+                || d.contains("哮喘") || d.contains("呼吸")) {
+            return new String[]{"呼吸"};
+        }
+        if (d.contains("心力衰竭") || d.contains("心衰") || d.contains("心肌梗死") || d.contains("冠脉")
+                || d.contains("心律失常")) {
+            return new String[]{"心血管", "心内", "心脏"};
+        }
+        if (d.contains("脑出血") || d.contains("脑梗") || d.contains("脑血管") || d.contains("意识障碍")) {
+            return new String[]{"神经"};
+        }
+        if (d.contains("胰腺炎") || d.contains("消化道") || d.contains("肝")) {
+            return new String[]{"消化", "普外", "肝胆"};
+        }
+        if (d.contains("多发伤") || d.contains("骨折") || d.contains("创伤")) {
+            return new String[]{"骨科", "创伤", "普外"};
+        }
+        if (d.contains("脓毒") || d.contains("感染")) {
+            return new String[]{"感染", "呼吸"};
+        }
+        return new String[0];
     }
 
     // ── ICU 出科后：普通病区恢复期结束 → 出院结算 ──────────────────────
@@ -726,6 +973,9 @@ public class IcuService {
             if (nurse == null) {
                 nurse = pool.one("nurse");
             }
+            if (nurse == null) {
+                nurse = icuNurse;
+            }
             if (doctor == null || signer == null || cashier == null || nurse == null) {
                 fail(actions, "POSTICU", p.admissionId, "缺出院环节岗位会话（医生/收费员/护士）", null);
                 return false;
@@ -774,9 +1024,11 @@ public class IcuService {
             boolean insured = hasInsurance(rec.path("insuranceType").asText(""));
             long billId = 0;
             boolean freshlySettled = false;
-            // 幂等：上次已出账/已收款的（如出院环节中途失败重试）直接复用账单，不重复结算
+            // 幂等：上次已出账/已收款的（如出院环节中途失败重试）直接复用账单，不重复结算。
+            // 账单详情按患者所属病区校验数据范围，收费员会话只看收费处，读 ICU/病区账单会 403，
+            // 于是被当成「还没出账」再结一次（回「没有待结算的费用」），患者就卡在未结算——这里用全院账号读。
             CallResult ex = http.get("/charge/inpatient/account/settlement/detail?admissionId=" + p.admissionId,
-                    cashier.token());
+                    adminTokenOr(cashier.token()));
             if (ex.bizCode() == 200 && ex.data() != null && ex.data().path("id").asLong(0) > 0) {
                 billId = ex.data().path("id").asLong(0);
                 collectRemainder(cashier, billId, "ICU 后出院补收尾款", actions);
@@ -786,14 +1038,26 @@ public class IcuService {
                 settle.put("settleMode", insured ? 2 : 1);
                 settle.put("remark", "仿真：ICU 转出普通病区恢复期结束，办理出院结算");
                 CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
+                String msg = s.message() == null ? "" : s.message();
+                boolean noFee = s.bizCode() != 200
+                        && (msg.contains("没有待结算的费用") || msg.contains("无待结算"));
+                if (noFee) {
+                    // 历史/急诊直入 ICU 的患者可能一天费用都没记（旧数据没走病区日清单）。
+                    // 补一天床位费后再结一次：真实流程里「住了院就有床日费」，不能因为缺一条费用让人出不了院。
+                    if (bookMinimalWardFee(cashier, p.admissionId, rec, actions)) {
+                        s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
+                        msg = s.message() == null ? "" : s.message();
+                        noFee = s.bizCode() != 200
+                                && (msg.contains("没有待结算的费用") || msg.contains("无待结算"));
+                    }
+                }
                 if (s.bizCode() != 200) {
-                    String msg = s.message() == null ? "" : s.message();
-                    if (!msg.contains("没有待结算的费用") && !msg.contains("无待结算")) {
+                    if (!noFee) {
                         fail(actions, "POSTICU", p.admissionId, "住院结算失败：" + msg, null);
                         return false;
                     }
-                    // 无应收＝这次住院确实没有待结算费用（如急诊直入 ICU 且费用已由他处结清）：
-                    // 没有账单就没有收款动作，照常办出院，别把患者卡在「已出院评估、永远不落出院」。
+                    // 确实一分钱费用都没有（连补记都被拒）：没有账单就没有收款动作，照常办出院，
+                    // 别把患者卡在「已出院评估、永远不落出院」。
                     billId = 0;
                 } else {
                     billId = s.data() == null ? 0 : s.data().path("id").asLong(0);
@@ -813,7 +1077,10 @@ public class IcuService {
                 }
             }
 
-            // 3. 办理出院（走 HIS 校验并释放普通病床）
+            // 3. 出院带药：药剂师开单并窗口发药（HIS 把出院带药的开单/发药都授给药房岗）
+            writeDischargeDrugs(pool, p.admissionId, actions);
+
+            // 4. 办理出院（走 HIS 校验并释放普通病床）
             ObjectNode dis = mapper.createObjectNode();
             dis.put("admissionId", p.admissionId);
             dis.put("dischargeTime", now.format(TS));
@@ -821,6 +1088,8 @@ public class IcuService {
             dis.put("dischargeWay", 1);
             dis.put("deathFlag", 0);
             dis.put("dischargeDiagnosis", diagnosis + "（好转）");
+            dis.put("medicationGuide", "出院带药：雷贝拉唑钠肠溶片 10mg 每日一次早餐前；"
+                    + "乙酰半胱氨酸泡腾片 0.6g 每日两次温水冲服；一周后门诊复查");
             dis.put("dischargeSummary", "患者自 ICU 转出后继续专科治疗及对症支持，病情恢复良好，复查指标改善，"
                     + "符合出院标准，嘱规律用药、门诊随访。");
             CallResult d = http.post("/patient/inpatient/discharge", signer.token(), dis.toString());
@@ -834,6 +1103,64 @@ public class IcuService {
             return true;
         } catch (Exception e) {
             fail(actions, "POSTICU", p.admissionId, "出院环节异常：" + e.getMessage(), null);
+            return false;
+        }
+    }
+
+    /**
+     * 出院带药：药剂师开单 → 药房窗口发药。
+     *
+     * <p>开单/发药/幂等逻辑收口在 {@link DischargeDrugWriter}（普通病区出院也走同一份），
+     * 这里只把结果折成 ICU 链路的动作留痕。
+     */
+    private void writeDischargeDrugs(RolePool pool, long admissionId, List<Map<String, Object>> actions) {
+        DischargeDrugWriter.Result r = DischargeDrugWriter.write(http, pool, admissionId, "仿真：ICU 转出后出院带药");
+        if (!r.ok()) {
+            fail(actions, "DRUG", admissionId, r.message(), null);
+            return;
+        }
+        actions.add(action("DRUG", admissionId, "出院带药", r.message(), null));
+    }
+
+    /** 给「一分钱费用都没有」的存量住院单补一天床位费（按 sourceType+sourceId+itemCode 幂等）。 */
+    private boolean bookMinimalWardFee(RoleSession cashier, long admissionId, JsonNode rec,
+                                       List<Map<String, Object>> actions) {
+        try {
+            ObjectNode b = mapper.createObjectNode();
+            b.put("patientId", rec.path("patientId").asLong(0));
+            b.put("patientNo", rec.path("patientNo").asText(""));
+            b.put("patientName", rec.path("patientName").asText(""));
+            b.put("encounterType", 2);
+            b.put("encounterId", admissionId);
+            long deptId = rec.path("deptId").asLong(0);
+            if (deptId > 0) {
+                b.put("deptId", deptId);
+            }
+            b.put("deptName", rec.path("deptName").asText(""));
+            long doctorId = rec.path("doctorId").asLong(0);
+            if (doctorId > 0) {
+                b.put("doctorId", doctorId);
+            }
+            b.put("doctorName", rec.path("doctorName").asText(""));
+            b.put("itemType", 7);
+            b.put("itemCode", "BED-3");
+            b.put("itemName", "床位费（三人间）");
+            b.put("unit", "日");
+            b.put("price", new java.math.BigDecimal("45.00"));
+            b.put("quantity", java.math.BigDecimal.ONE);
+            b.put("sourceType", 8);
+            b.put("sourceId", WardDayCharge.sourceId(admissionId, 999));
+            b.put("catalogType", 1);
+            b.put("remark", "仿真：存量住院单补记床日费");
+            CallResult r = http.post("/charge/feeRecord/book", cashier.token(), b.toString());
+            if (r.bizCode() != 200) {
+                fail(actions, "POSTICU", admissionId, "补记床日费失败：" + r.message(), null);
+                return false;
+            }
+            actions.add(action("POSTICU", admissionId, "补记床日费", "存量住院单补记 1 天床位费", null));
+            return true;
+        } catch (Exception e) {
+            fail(actions, "POSTICU", admissionId, "补记床日费异常：" + e.getMessage(), null);
             return false;
         }
     }
@@ -860,7 +1187,9 @@ public class IcuService {
             for (JsonNode n : d.data().path("diagnoses")) {
                 String code = n.path("icdCode").asText("");
                 if (n.path("diagType").asInt(0) == 1 && (code.startsWith("J18") || code.startsWith("I50")
-                        || code.startsWith("S72"))) {
+                        || code.startsWith("S72") || code.startsWith("J96") || code.startsWith("I61")
+                        || code.startsWith("K85") || code.startsWith("A41") || code.startsWith("J44")
+                        || code.startsWith("I63") || code.startsWith("S09"))) {
                     return null;
                 }
                 if (n.path("diagType").asInt(0) == 1 && !n.path("icdName").asText("").isBlank()) {
@@ -892,7 +1221,19 @@ public class IcuService {
             icd = "I63.9";
         } else if (diagName.contains("呼吸衰竭")) {
             icd = "J96.9";
+        } else if (diagName.contains("脓毒")) {
+            icd = "A41.9";
+        } else if (diagName.contains("脑出血")) {
+            icd = "I61.9";
+        } else if (diagName.contains("胰腺炎")) {
+            icd = "K85.9";
+        } else if (diagName.contains("慢阻肺") || diagName.contains("COPD")
+                || diagName.contains("慢性阻塞性肺疾病")) {
+            icd = "J44.1";
+        } else if (diagName.contains("多发伤") || diagName.contains("创伤")) {
+            icd = "S09.9";
         } else {
+            // 真兜不住才按心衰标准；名字加后缀是为了在病程/首页上能一眼看出是仿真按兜底口径评估的
             icd = "I50.9";
             diagName = diagName + "（按心力衰竭标准评估）";
         }

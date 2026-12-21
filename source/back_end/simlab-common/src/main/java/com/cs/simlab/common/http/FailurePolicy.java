@@ -32,6 +32,7 @@ public final class FailurePolicy {
             "签名 pin", "pin 错误", "初始口令", "当前签名 pin", "证书", "ca 签发", "已吊销", "已过期",
             "没有权限", "无权限", "无权", "数据范围",
             "适应证", "诊断不符", "术式与诊断", "不匹配", "不符合",
+            "授权上限", "不能开展", "技术授权", "没有「",
             "不存在", "已取消", "已终止", "状态不允许", "不允许", "缺少", "未配置", "不满足",
             "自己审自己", "不能审自己", "不能由本人");
 
@@ -155,6 +156,11 @@ public final class FailurePolicy {
             case TRANSIENT, SERVER -> FailureAction.RETRY_LATER;
             case PERMANENT -> {
                 if (msg.contains("pin") || msg.contains("证书") || msg.contains("ca ")) {
+                    yield FailureAction.SWITCH_ACCOUNT;
+                }
+                // 技术授权不够级 / 本人没有这类授权：换人就能做（换够级的术者、换够级的麻醉），不是死局
+                if (msg.contains("授权上限") || msg.contains("不能开展") || msg.contains("技术授权")
+                        || msg.contains("没有「")) {
                     yield FailureAction.SWITCH_ACCOUNT;
                 }
                 if (msg.contains("适应证") || msg.contains("术式与诊断") || msg.contains("术式与年龄")) {

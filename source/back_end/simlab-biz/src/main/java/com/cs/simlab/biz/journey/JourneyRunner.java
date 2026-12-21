@@ -278,7 +278,8 @@ public final class JourneyRunner {
                 a.put("revisitSource", 3);
                 a.put("revisitRecordId", originRecordId);
             }
-            a.put("registSource", 1);
+            // 来源按真实门诊的构成摊：窗口 / 自助机 / 网上 / 预约（已经收班的班次按预约取号记）
+            a.put("registSource", master.registSource(use));
             regist = call("挂号", "/appoint/appointUpsert", registrar, a);
             if (ok(regist)) {
                 break;
@@ -289,7 +290,7 @@ public final class JourneyRunner {
                 break;
             }
             // 这个号段真被约满了：从本地池摘掉，别让下一个患者再撞它
-            master.markSlotFull(use.slotId());
+            master.markSlotFull(use);
         }
         if (regist == null || !ok(regist)) {
             return fail(s, "挂号", regist == null ? "没有可用号源" : regist.message());
@@ -302,6 +303,8 @@ public final class JourneyRunner {
         s.billId = regist.data().path("billId").asLong(0);
         s.queueId = regist.data().path("queueId").asLong(0);
         s.stage = "挂号";
+        // 号挂出去了才算占号：看板据此知道这个班次已经看了多少人（HIS 侧的 used_source 由它自己扣）
+        master.commitSlot(slot);
 
         // 号源可能在本科室内换了医生（约满换号段，不跨科），分诊护士与医生要按最终号源重取，
         // 否则签到会拿另一个医生的队列去打接口，被科室数据范围拒成 403（不是权限缺失，是自己拿错了人）。

@@ -780,6 +780,12 @@ public final class InpatientWardActor {
             }
         }
 
+        // 出院带药：医师在出院小结写带药医嘱 → 药剂师开带药单 → 药房窗口发药。
+        // 放在出院前，和真实窗口一致（先取药再办出院）；药剂师缺会话/药房异常只留痕，不阻断出院。
+        DischargeDrugWriter.Result drug = DischargeDrugWriter.write(http, pool, ctx.admissionId, "仿真：普通病区出院带药");
+        if (!drug.ok()) {
+            log.warn("[ward] 出院带药未完成 admissionId={}: {}", ctx.admissionId, drug.message());
+        }
         ObjectNode dis = http.mapper().createObjectNode();
         dis.put("admissionId", ctx.admissionId);
         dis.put("dischargeTime", LocalDateTime.now().minusMinutes(5).format(TS));

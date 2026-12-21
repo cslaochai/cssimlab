@@ -1,0 +1,11 @@
+import { createRequire } from "module"
+const require = createRequire("C:/Users/10431/.workbuddy/binaries/node/workspace/package.json")
+const mysql = require("E:/work_source/his_cslk/cslk/workspace/node_modules/mysql2/promise")
+const db = await mysql.createConnection({ host: "192.168.88.132", port: 3306, user: "xz_feng", password: "Feng123456!", database: "hn_biz_his", supportBigNumbers: true, bigNumberStrings: true })
+const [m] = await db.query("SELECT m.id, m.menu_name, m.menu_type, m.permission, m.status, m.del_flag, rm.role_id FROM sys_role_menu rm JOIN sys_menu m ON m.id=rm.menu_id JOIN sys_role r ON r.id=rm.role_id WHERE r.role_code='10055' AND m.menu_type=2 AND m.permission IS NOT NULL AND m.permission<>'' ORDER BY m.permission")
+for (const x of m) console.log(x.permission.padEnd(30), "status=" + x.status, "del=" + x.del_flag, "|", x.menu_name)
+const [r] = await db.query("SELECT id, role_code, role_name, status, del_flag, sign_required FROM sys_role WHERE role_code='10055'")
+console.log("role:", JSON.stringify(r))
+const [p] = await db.query("SELECT id, employee_id, role_id, dept_id, is_primary, effective_date, expire_date, grant_source FROM sys_employee_post WHERE role_id=(SELECT id FROM sys_role WHERE role_code='10055')")
+console.log("posts:", JSON.stringify(p))
+await db.end()

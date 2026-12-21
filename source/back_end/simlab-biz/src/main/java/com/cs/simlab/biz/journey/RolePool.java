@@ -74,6 +74,9 @@ public final class RolePool {
             // 麻醉医师：ipd:surgery:add/edit/delete 与 ipd:anesthesia:* 都在这个岗位，手术室链路靠它
             Map.entry("anesthesia", "10041"),
             Map.entry("surgerynurse", "10042"),
+            // 手术室调度（10055）：ipd:surgery:schedule/confirm 的唯一持有岗位，排台与定版走它。
+            // 2026-12-17 起这两枚码从手术室护士(10042)收回，护士仍保留术前核对/开台/收台。
+            Map.entry("ordispatch", "10055"),
             // 医务科管理员（10036，全院数据范围）：手术审批（ipd:surgery:approve）只授给医务科与科主任
             Map.entry("approver", "10036"),
             // 普通外科主诊医师：主刀与申请同一个人时用（手术分级授权在医务科台账）
@@ -407,6 +410,26 @@ public final class RolePool {
     }
 
     /**
+     * 按角色码找已登录的会话（不差别名）。
+     *
+     * <p>用途：排台这类「权限只授给某一个具体岗位」的动作按码取人，配置别名写错/没绑上时
+     * 也不会静默退化成用申请人的会话去撞 403。
+     */
+    public synchronized RoleSession byRoleCode(String roleCode) {
+        if (roleCode == null || roleCode.isBlank()) {
+            return null;
+        }
+        for (List<RoleSession> list : byRole.values()) {
+            for (RoleSession s : list) {
+                if (roleCode.equals(s.roleCode())) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * 取一个该岗位的会话（多账号时随机挑）；没有该岗位返回 null，由调用方记一次「缺岗位」。
      *
      * <p>早先按 cursor 递增轮转，问题是 cursor 随进程重建归零，每次重启后第一单永远落在
@@ -642,6 +665,69 @@ public final class RolePool {
         for (RoleSession r : all("triage")) {
             if (r.deptId() == deptId) {
                 return r;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按今天的护理排班把「当班分诊护士」换成会话。
+     *
+     * <p>原来每个科室的分诊护士是配置里写死的一个账号，签到/分诊永远记在那个人头上——
+     * 看板上一个护士一天分诊几百个患者，别的人一个都没有。真实门诊是谁排班谁分诊。
+     * 当班护士没有系统账号、或者登录/切岗失败时，保留原配置的人，不让链路断在「缺岗位」上。
+     *
+     * @param duties 科室 → 当班护士（来自 {@link TriageRoster}）
+     */
+    public synchronized void attachOnDutyTriage(Map<Long, TriageRoster.Duty> duties) {
+        if (duties == null || duties.isEmpty()) {
+            return;
+        }
+        int switched = 0;
+        int keep = 0;
+        for (Map.Entry<Long, TriageRoster.Duty> e : duties.entrySet()) {
+            long deptId = e.getKey();
+            TriageRoster.Duty duty = e.getValue();
+            if (duty == null || duty.employeeId() <= 0) {
+                continue;
+            }
+            RoleSession hit = null;
+            for (RoleSession r : all("triage")) {
+                if (r.employeeId() == duty.employeeId()) {
+                    hit = r;
+                    break;
+                }
+            }
+            if (hit == null) {
+                String user = usernameOfEmployee(duty.employeeId());
+                if (user == null || user.isBlank()) {
+                    keep++;
+                    continue;
+                }
+                try {
+                    hit = loginWithFallback(user, props.getPassword(), "triage", "10020", deptId);
+                    byRole.computeIfAbsent("triage", k -> new ArrayList<>()).add(hit);
+                } catch (Exception ex) {
+                    keep++;
+                    log.debug("科室 {} 的当班分诊护士 {} 登录失败：{}", deptId, user, ex.getMessage());
+                    continue;
+                }
+            }
+            triageByDept.put(deptId, hit);
+            switched++;
+        }
+        log.info("门诊分诊按当班表就位：{} 个科室改用今日在岗护士，{} 个科室查不到账号/登不上（沿用配置）",
+                switched, keep);
+    }
+
+    /** 工号 → 登录账号：UserDirectory 的账号快照里带工号，护理排班只给工号。 */
+    private String usernameOfEmployee(long empId) {
+        if (userDirectory == null || empId <= 0) {
+            return null;
+        }
+        for (UserDirectory.Account a : userDirectory.accounts()) {
+            if (a.empId() == empId) {
+                return a.userName();
             }
         }
         return null;

@@ -1,0 +1,10 @@
+import { createRequire } from "module"
+const require = createRequire("C:/Users/10431/.workbuddy/binaries/node/workspace/package.json")
+const mysql = require("E:/work_source/his_cslk/cslk/workspace/node_modules/mysql2/promise")
+const db = await mysql.createConnection({ host: "192.168.88.132", port: 3306, user: "xz_feng", password: "Feng123456!", database: "hn_biz_his", supportBigNumbers: true, bigNumberStrings: true })
+const [m] = await db.query("SELECT id, menu_name, menu_type, permission, status, is_visible, parent_id, path FROM sys_menu WHERE id IN (8930000000000000111, 8930000000000000102, 2024, 8930000000000000112, 8930000000000000113, 8930000000000000114)")
+for (const x of m) console.log(String(x.id), "type=" + x.menu_type, "status=" + x.status, "visible=" + x.is_visible, "parent=" + x.parent_id, "|", x.permission, "|", x.menu_name)
+console.log("\n10055 全部菜单：")
+const [a] = await db.query("SELECT m.id, m.menu_name, m.menu_type, m.permission, m.status FROM sys_role_menu rm JOIN sys_menu m ON m.id=rm.menu_id WHERE rm.role_id=45 ORDER BY m.menu_type, m.id")
+for (const x of a) console.log("  type=" + x.menu_type, "status=" + x.status, x.permission || "-", "|", x.menu_name)
+await db.end()

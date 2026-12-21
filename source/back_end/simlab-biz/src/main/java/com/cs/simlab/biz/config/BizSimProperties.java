@@ -844,6 +844,77 @@ public class BizSimProperties {
          * 但绝不能回到「每秒建一个、建完就扔」——那样的档案永远没有就诊脉络。
          */
         private int newPatientDailyCap = 200;
+        /**
+         * 门诊当班看板：每个出诊单元（医生 × 班次）当天把号源用到几成。
+         *
+         * <p>门诊号的分配不再「谁近谁得」，而是先看今天谁出诊、每个班次该看多少人。
+         * 80 表示 20 个号挂 16 个；配合 quota-floor，任何一个出诊的医生都不会整天挂零。
+         */
+        private int opdFillPercent = 80;
+        /** 每个出诊单元当天至少挂出去多少号：10 个号是「这个医生真的在出诊」的下限。 */
+        private int opdQuotaFloor = 10;
+        /** 每个出诊单元当天最多按多少号做目标（不会超过 HIS 给这个班次的号源）。 */
+        private int opdQuotaCeil = 20;
+        /**
+         * 按当天排班的目标号量自动配并发。
+         *
+         * <p>原来写死 42 个循环，一天只跑出 500-1000 人次，而全院当天 200 个出诊单元的号源是 4000+，
+         * 于是「很多医生有班但一个号都没有」——不是分配不均，是人次根本不够摊。
+         * 打开后按 目标号量 / 每人每天能跑几条 反推并发，保证一天能把排班铺满。
+         */
+        private boolean autoMatchLoad = true;
+        /** 单个循环一天能走完几位患者（真实节奏下约 24 条/天，按实际耗时估）。 */
+        private int perWorkerDaily = 18;
+        /** 自动配并发的上限：HIS 单机能扛的量，超了会把它压出 5xx。 */
+        private int maxAutoConcurrency = 180;
+        /**
+         * 启动时从 HIS 预载多少既有患者进复诊池。
+         *
+         * <p>原来池子只装本进程新建的 500 个患者，一天最多 700 人次就取空了——
+         * 这就是「门诊量上不去」的真正闸口。真实门诊是靠存量患者反复就诊，不是每天新造几千份档案。
+         */
+        private int warmPatientCount = 2500;
+        /** 同一患者一天最多看几次（上午看内科、下午看皮肤科是真实存在的，但不能无限次）。 */
+        private int maxVisitsPerPatientPerDay = 2;
+        /**
+         * 门诊分诊护士按当天护理排班（unitType=2 门诊单元）的在岗表登录。
+         *
+         * <p>真实门诊「今天谁分诊」是排班排出来的，不是配置里写死一个人。
+         * 查不到在岗表时退回配置的分诊护士，不影响链路。
+         */
+        private boolean triageRoster = true;
+        /**
+         * 门诊预约簿：给未来几天的出诊单元提前约号（regist_source=4-预约）。
+         *
+         * <p>真实的号七成是提前约走的；只在当天现场挂号，HIS 的预约看板永远是空的，
+         * 排班也永远是「开了没人约」。开启后每天在后台铺一次，不占当天挂号链路。
+         */
+        private boolean appointBook = true;
+        /** 预约提前几天（1=只约明天）。受 HIS 排班窗口约束，没开班的日期自然约不到。 */
+        private int appointDaysAhead = 3;
+        /** 每个出诊单元预置几个预约号：6 × 200 个单元 ≈ 1200 个/天，与三甲预约占比同量级。 */
+        private int appointPerUnit = 6;
+        /**
+         * 开诊前给缺分诊的科室补一班（用本科室护士长补今天的门诊白班，并提交+审核发布）。
+         *
+         * <p>门诊护理排班漏排时，那个科当天没有分诊护士：挂号能挂、签到没人接。
+         * 补班是写操作，只补确实缺的科室，最多 readiness-seed-max-depts 个。
+         */
+        private boolean readinessSeedClinic = true;
+        /** 单次开诊最多补几个科室。 */
+        private int readinessSeedMaxDepts = 12;
+        /**
+         * 启动时先核对门诊护理排班，缺的按科室把本周铺满（用户口径：每天开机第一件事就是看谁今天有班）。
+         *
+         * <p>顺序是硬的：读今日出诊科室 → 读该科室门诊护理周表 → 今天一整天空着的科室，
+         * 用本科室护士长把本周缺的天一次补齐（提交 + 科护士长/护理部主任审核发布）→ 再读当班表登分诊岗。
+         * 只碰门诊单元，不动病区夜班。
+         */
+        private boolean opdNurseRoster = true;
+        /** 启动这一轮最多铺几个科室的门诊周表（写操作，别把护理部接口打满）。 */
+        private int opdNurseRosterMaxDepts = 60;
+        /** 门诊周表「本周哪几天没人」后台补齐：今天先修好，其余日子异步补，不拖慢启动。 */
+        private boolean opdNurseWeekFill = true;
         /** 门诊营业时段：这个区间之外不接诊，免得半夜还在造挂号。 */
         private String businessStart = "08:00";
         private String businessEnd = "17:00";
@@ -1110,6 +1181,142 @@ public class BizSimProperties {
 
         public void setNewPatientDailyCap(int newPatientDailyCap) {
             this.newPatientDailyCap = newPatientDailyCap;
+        }
+
+        public int getOpdFillPercent() {
+            return opdFillPercent;
+        }
+
+        public void setOpdFillPercent(int opdFillPercent) {
+            this.opdFillPercent = opdFillPercent;
+        }
+
+        public int getOpdQuotaFloor() {
+            return opdQuotaFloor;
+        }
+
+        public void setOpdQuotaFloor(int opdQuotaFloor) {
+            this.opdQuotaFloor = opdQuotaFloor;
+        }
+
+        public int getOpdQuotaCeil() {
+            return opdQuotaCeil;
+        }
+
+        public void setOpdQuotaCeil(int opdQuotaCeil) {
+            this.opdQuotaCeil = opdQuotaCeil;
+        }
+
+        public boolean isAutoMatchLoad() {
+            return autoMatchLoad;
+        }
+
+        public void setAutoMatchLoad(boolean autoMatchLoad) {
+            this.autoMatchLoad = autoMatchLoad;
+        }
+
+        public int getPerWorkerDaily() {
+            return perWorkerDaily;
+        }
+
+        public void setPerWorkerDaily(int perWorkerDaily) {
+            this.perWorkerDaily = perWorkerDaily;
+        }
+
+        public int getMaxAutoConcurrency() {
+            return maxAutoConcurrency;
+        }
+
+        public void setMaxAutoConcurrency(int maxAutoConcurrency) {
+            this.maxAutoConcurrency = maxAutoConcurrency;
+        }
+
+        public int getWarmPatientCount() {
+            return warmPatientCount;
+        }
+
+        public void setWarmPatientCount(int warmPatientCount) {
+            this.warmPatientCount = warmPatientCount;
+        }
+
+        public int getMaxVisitsPerPatientPerDay() {
+            return maxVisitsPerPatientPerDay;
+        }
+
+        public void setMaxVisitsPerPatientPerDay(int maxVisitsPerPatientPerDay) {
+            this.maxVisitsPerPatientPerDay = maxVisitsPerPatientPerDay;
+        }
+
+        public boolean isTriageRoster() {
+            return triageRoster;
+        }
+
+        public void setTriageRoster(boolean triageRoster) {
+            this.triageRoster = triageRoster;
+        }
+
+        public boolean isAppointBook() {
+            return appointBook;
+        }
+
+        public void setAppointBook(boolean appointBook) {
+            this.appointBook = appointBook;
+        }
+
+        public int getAppointDaysAhead() {
+            return appointDaysAhead;
+        }
+
+        public void setAppointDaysAhead(int appointDaysAhead) {
+            this.appointDaysAhead = appointDaysAhead;
+        }
+
+        public int getAppointPerUnit() {
+            return appointPerUnit;
+        }
+
+        public void setAppointPerUnit(int appointPerUnit) {
+            this.appointPerUnit = appointPerUnit;
+        }
+
+        public boolean isReadinessSeedClinic() {
+            return readinessSeedClinic;
+        }
+
+        public void setReadinessSeedClinic(boolean readinessSeedClinic) {
+            this.readinessSeedClinic = readinessSeedClinic;
+        }
+
+        public int getReadinessSeedMaxDepts() {
+            return readinessSeedMaxDepts;
+        }
+
+        public void setReadinessSeedMaxDepts(int readinessSeedMaxDepts) {
+            this.readinessSeedMaxDepts = readinessSeedMaxDepts;
+        }
+
+        public boolean isOpdNurseRoster() {
+            return opdNurseRoster;
+        }
+
+        public void setOpdNurseRoster(boolean opdNurseRoster) {
+            this.opdNurseRoster = opdNurseRoster;
+        }
+
+        public int getOpdNurseRosterMaxDepts() {
+            return opdNurseRosterMaxDepts;
+        }
+
+        public void setOpdNurseRosterMaxDepts(int opdNurseRosterMaxDepts) {
+            this.opdNurseRosterMaxDepts = opdNurseRosterMaxDepts;
+        }
+
+        public boolean isOpdNurseWeekFill() {
+            return opdNurseWeekFill;
+        }
+
+        public void setOpdNurseWeekFill(boolean opdNurseWeekFill) {
+            this.opdNurseWeekFill = opdNurseWeekFill;
         }
 
         public String getBusinessStart() {
@@ -2506,13 +2713,21 @@ public class BizSimProperties {
         /** ICU 科室ID（重症医学科 19580050）。 */
         private long deptId = 19580050L;
         /** 在科患者目标上限。 */
-        private int maxInIcu = 4;
+        private int maxInIcu = 12;
+        /** 预留给急诊 I 级的机动床位数：占用控制不去填满这几张，危重患者随到随收。 */
+        private int reserveBeds = 2;
+        /** 常驻长住患者目标数（呼吸机依赖/脑出血术后这类长期带机患者，不参与短周转）。 */
+        private int longStayTarget = 9;
+        /** 每轮最多补种几位常驻患者。 */
+        private int longStaySeedPerRound = 1;
+        /** 常驻患者轮换出科时间（分钟，0=不轮换）；到点只轮换一位，腾出的床由下一轮补种。 */
+        private int longStayRotateMinutes = 0;
         /** 每轮最多新收入科几位。 */
         private int admitPerRound = 1;
         /** 两次监护记录的最小间隔（秒）。 */
-        private int recordIntervalSeconds = 45;
+        private int recordIntervalSeconds = 120;
         /** 在科满多少分钟（仿真口径）后出科。 */
-        private int dischargeAfterMinutes = 90;
+        private int dischargeAfterMinutes = 30;
         /** ICU 出科转入普通病区后，住院满多少分钟（仿真压缩 1 天≈1 分钟，即 5~7 天）办理出院结算。 */
         private int postIcuDischargeMinMinutes = 5;
         private int postIcuDischargeMaxMinutes = 7;
@@ -2536,6 +2751,14 @@ public class BizSimProperties {
         public void setDeptId(long deptId) { this.deptId = deptId; }
         public int getMaxInIcu() { return maxInIcu; }
         public void setMaxInIcu(int maxInIcu) { this.maxInIcu = maxInIcu; }
+        public int getReserveBeds() { return reserveBeds; }
+        public void setReserveBeds(int reserveBeds) { this.reserveBeds = reserveBeds; }
+        public int getLongStayTarget() { return longStayTarget; }
+        public void setLongStayTarget(int longStayTarget) { this.longStayTarget = longStayTarget; }
+        public int getLongStaySeedPerRound() { return longStaySeedPerRound; }
+        public void setLongStaySeedPerRound(int v) { this.longStaySeedPerRound = v; }
+        public int getLongStayRotateMinutes() { return longStayRotateMinutes; }
+        public void setLongStayRotateMinutes(int v) { this.longStayRotateMinutes = v; }
         public int getAdmitPerRound() { return admitPerRound; }
         public void setAdmitPerRound(int admitPerRound) { this.admitPerRound = admitPerRound; }
         public int getRecordIntervalSeconds() { return recordIntervalSeconds; }
@@ -3080,6 +3303,12 @@ public class BizSimProperties {
         private long surgeonId = 9302L;
         /** 申请人候选岗位（按顺序试）：手术室/麻醉有「手术申请」权限，申请人是谁由 teams 指派的术者决定。 */
         private String applicants = "admin,anesthesia,doctor";
+        /**
+         * 排台与定版的岗位别名：ipd:surgery:schedule 与 ipd:surgery:confirm 只授 10055 手术室调度
+         * （2026-12-17 起从 10042 手术室护士岗收回），所以开单的人与排台的人不是同一个账号。
+         * 这个岗位没配/没登成功时退回申请人自己的会话。
+         */
+        private String dispatchRole = "ordispatch";
         /** 麻醉医师员工ID（单条时兜底；anesthetists 为空才用它）。 */
         private long anesthetistId = 897001347L;
         /**
@@ -3243,6 +3472,11 @@ public class BizSimProperties {
         public void setSurgeonId(long surgeonId) { this.surgeonId = surgeonId; }
         public String getApplicants() { return applicants; }
         public void setApplicants(String applicants) { this.applicants = applicants; }
+        /** 排台/定版岗位别名（空白则退回申请人会话）。 */
+        public String getDispatchRole() {
+            return dispatchRole == null ? "" : dispatchRole.trim();
+        }
+        public void setDispatchRole(String dispatchRole) { this.dispatchRole = dispatchRole; }
         public long getAnesthetistId() { return anesthetistId; }
         public void setAnesthetistId(long anesthetistId) { this.anesthetistId = anesthetistId; }
         public String getRooms() { return rooms; }
@@ -3564,3 +3798,4 @@ public class BizSimProperties {
         public void setCodeTaskPerRound(int codeTaskPerRound) { this.codeTaskPerRound = codeTaskPerRound; }
     }
 }
+

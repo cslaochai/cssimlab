@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -31,6 +32,8 @@ public final class ArchiveScenarios {
 
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
 
+    private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
+
     /** 编码结果池：主诊断都取真实 ICD-10 常用码，编码池页面看起来才像病案室在干活。 */
     private static final String[][] ICD_POOL = {
             {"J18.900", "肺炎，未特指"},
@@ -47,18 +50,29 @@ public final class ArchiveScenarios {
     private final RolePool pool;
     private final int archiveLimit;
     private final int codeTaskLimit;
+    /** 办证用；为空表示只跑不依赖证书的段（住院归档会跳过）。 */
+    private final CertSeeder seeder;
+    private final String signPin;
 
     public ArchiveScenarios(JsonHttp http, RolePool pool, int archiveLimit, int codeTaskLimit) {
+        this(http, pool, archiveLimit, codeTaskLimit, null, null);
+    }
+
+    public ArchiveScenarios(JsonHttp http, RolePool pool, int archiveLimit, int codeTaskLimit,
+                            CertSeeder seeder, String signPin) {
         this.http = http;
         this.pool = pool;
         this.archiveLimit = Math.max(1, archiveLimit);
         this.codeTaskLimit = Math.max(1, codeTaskLimit);
+        this.seeder = seeder;
+        this.signPin = com.cs.simlab.biz.config.SimSignPin.of(signPin);
     }
 
-    /** 一轮造数：五段各自记账，缺岗位只少那一段，不影响其它段。 */
+    /** 一轮造数：六段各自记账，缺岗位只少那一段，不影响其它段。 */
     public Map<String, Object> runAll() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("archive", archiveBacklog());
+        out.put("inpatientArchive", dischargeArchive());
         out.put("coding", codingPool());
         out.put("report", statReport());
         out.put("handover", handover());
@@ -122,6 +136,189 @@ public final class ArchiveScenarios {
         add(out, "病案归档", ok > 0,
                 "本轮核验并归档 " + ok + " 份（候选 " + page.data().path("records").size() + "，跳过 " + skipped + "）");
         return out;
+    }
+
+    // ── 住院病案归档：已出院 → 经治医师补出院记录并签 → 病案室归档 ──────────
+
+    /**
+     * 住院病案的归档链路。
+     *
+     * <p>门诊结诊会把病历推进「待归档」，住院不会：出院接口对出院记录是软闸
+     * （{@code his.discharge.require-record} 默认 false，按国家病案质控口径 MER-TL-03 允许出院后
+     * 24 小时内补录），所以当天出院、超长住院、欠费离院这些简化动线办完出院就走了，
+     * 病案里没有 type=7 的出院记录，{@code archive} 没有可归档的载体。
+     *
+     * <p>这一段按国家口径把缺口补齐：出院 → 经治医师补写出院记录并签名 → 病案室归档。
+     * 三步都走真实接口，归档时间由 HIS 记在归档那一刻，档案人写病案室在岗员工，
+     * 不做任何字段回填。
+     */
+    private List<Map<String, Object>> dischargeArchive() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession coder = pool.one("coder");
+        if (coder == null) {
+            add(out, "住院病案归档", false, "没有病案质控员岗位（10026），跳过住院归档造数");
+            return out;
+        }
+        // 归档时未签名的文书要由归档人补签，签名证书得先有；没有证会停在「归档失败：请输入签名 PIN」
+        RoleSession itadmin = pool.one("itadmin");
+        if (seeder != null && itadmin != null && coder.employeeId() > 0
+                && !seeder.ensureIssued(itadmin, coder.employeeId(), coder.realName(), coder.deptId(), "")) {
+            add(out, "病案室签名证书", false, "归档人 " + coder.realName() + " 的签名证书未就绪，本轮跳过住院归档");
+            return out;
+        }
+        // admitStatus=0 是已出院（AdmitStatusEnum：0-已出院 1-在院）
+        CallResult page = http.get("/patient/inpatient/listPage?admitStatus=0&pageNum=1&pageSize=200", coder.token());
+        if (page.bizCode() != 200) {
+            add(out, "住院病案归档", false, "已出院患者读取失败：" + page.message());
+            return out;
+        }
+        // 先归近出院的：出院到归档的间隔决定 7 日归档率，历史积压归了也只能是超时档
+        List<JsonNode> discharged = new ArrayList<>();
+        for (JsonNode n : page.data().path("records")) {
+            if (n.path("admissionId").asLong(0) > 0 && !n.path("dischargeTime").asText("").isBlank()) {
+                discharged.add(n);
+            }
+        }
+        discharged.sort((a, b) -> b.path("dischargeTime").asText("").compareTo(a.path("dischargeTime").asText("")));
+        if (discharged.isEmpty()) {
+            add(out, "住院病案归档", false, "当前没有已出院且未归档的住院病案");
+            return out;
+        }
+        int archived = 0;
+        int supplemented = 0;
+        int skipped = 0;
+        int done = 0;
+        for (JsonNode row : discharged) {
+            // 一轮只推进 archiveLimit 份，剩下的留给下一轮：既让页面上一直有在办的单子，
+            // 也避免一次请求把 200 条病案全查一遍
+            if (done >= archiveLimit) {
+                break;
+            }
+            long admissionId = row.path("admissionId").asLong(0);
+            String patientName = row.path("patientName").asText("");
+            CallResult list = http.get("/patient/inpatient/record/listPage?admissionId=" + admissionId
+                    + "&pageNum=1&pageSize=200", coder.token());
+            if (list.bizCode() != 200) {
+                skipped++;
+                if (skipped <= 3) {
+                    add(out, "读取病案 " + patientName, false, list.message());
+                }
+                continue;
+            }
+            boolean hasDischargeRecord = false;
+            List<Long> submittable = new ArrayList<>();
+            for (JsonNode r : list.data().path("records")) {
+                int type = r.path("recordType").asInt(0);
+                int status = r.path("recordStatus").asInt(0);
+                if (type == 7 && status >= 2) {
+                    hasDischargeRecord = true;
+                }
+                // 归档只吃「已提交」：混一份草稿进去整批都会被拒
+                if (status == 2 && r.path("id").asLong(0) > 0) {
+                    submittable.add(r.path("id").asLong(0));
+                }
+            }
+            if (!hasDischargeRecord) {
+                long doctorId = row.path("doctorId").asLong(0);
+                RoleSession doctor = pool.loginDoctorByEmployeeId(doctorId);
+                if (doctor == null) {
+                    skipped++;
+                    if (skipped <= 3) {
+                        add(out, "补录出院记录 " + patientName, false, "主管医师会话取不到（工号 " + doctorId + "）");
+                    }
+                    continue;
+                }
+                if (seeder != null && itadmin != null && doctor.employeeId() > 0) {
+                    seeder.ensureIssued(itadmin, doctor.employeeId(), doctor.realName(), doctor.deptId(), "");
+                }
+                String diagnosisName = row.path("mainDiagnosisName").asText(
+                        row.path("diagnosis").asText("社区获得性肺炎"));
+                if (diagnosisName.isBlank()) {
+                    diagnosisName = "社区获得性肺炎";
+                }
+                ObjectNode rec = http.mapper().createObjectNode();
+                rec.put("admissionId", admissionId);
+                rec.put("recordType", 7);
+                rec.put("recordTitle", "出院记录");
+                rec.put("recordTime", dischargeOf(row));
+                rec.put("chiefComplaint", diagnosisName + "相关症状入院");
+                rec.put("presentIllness", "患者因" + diagnosisName + "入院，入院后完善血常规、生化及影像检查，"
+                        + "予抗感染、对症支持治疗，住院 " + row.path("inpatientDays").asInt(0) + " 天。");
+                rec.put("pastHistory", "既往体健，否认高血压、糖尿病等慢性病史");
+                rec.put("allergyHistory", "否认药物及食物过敏史");
+                rec.put("diagnosisName", diagnosisName);
+                rec.put("diagnosisCode", row.path("diagnosisCode").asText(""));
+                rec.put("courseNote", "住院期间体温恢复正常，咳嗽咳痰减轻，复查炎症指标下降，"
+                        + "生命体征平稳，达到出院标准，今日办理出院。");
+                rec.put("treatmentPlan", "出院医嘱：注意休息，清淡饮食；按时服药；不适随诊，1 周后门诊复查。");
+                rec.put("remark", "仿真实验室：按 MER-TL-03 出院后 24 小时内补录出院记录");
+                CallResult save = http.post("/patient/inpatient/record/save", doctor.token(), rec.toString());
+                if (save.bizCode() != 200) {
+                    skipped++;
+                    if (skipped <= 3) {
+                        add(out, "补录出院记录 " + patientName, false, save.message());
+                    }
+                    continue;
+                }
+                long recordId = save.data().path("id").asLong(0);
+                ObjectNode submit = http.mapper().createObjectNode();
+                submit.putArray("ids").add(recordId);
+                submit.put("pin", signPin);
+                submit.put("remark", "出院记录：经治医师签名");
+                CallResult sub = http.post("/patient/inpatient/record/submit", doctor.token(), submit.toString());
+                if (sub.httpStatus() == 409 && sub.bizCode() != 200) {
+                    // 质控否决项：病史页缺项在边角动线里常见，按「仍要提交」留痕放行
+                    submit.put("forceSubmit", true);
+                    sub = http.post("/patient/inpatient/record/submit", doctor.token(), submit.toString());
+                }
+                if (sub.bizCode() != 200) {
+                    skipped++;
+                    if (skipped <= 3) {
+                        add(out, "补录出院记录 " + patientName, false, sub.message());
+                    }
+                    continue;
+                }
+                submittable.add(recordId);
+                supplemented++;
+            }
+            if (submittable.isEmpty()) {
+                continue;
+            }
+            ObjectNode archive = http.mapper().createObjectNode();
+            var ids = archive.putArray("ids");
+            submittable.forEach(ids::add);
+            archive.put("remark", "病案室归档：出院病案按批次归档核验");
+            archive.put("pin", signPin);
+            CallResult arc = http.post("/patient/inpatient/record/archive", coder.token(), archive.toString());
+            if (arc.httpStatus() == 409 && arc.bizCode() != 200) {
+                archive.put("forceSubmit", true);
+                arc = http.post("/patient/inpatient/record/archive", coder.token(), archive.toString());
+            }
+            if (arc.bizCode() == 200) {
+                archived++;
+            } else {
+                skipped++;
+                if (skipped <= 3) {
+                    add(out, "归档病案 " + patientName, false, arc.message());
+                }
+            }
+            done++;
+        }
+        add(out, "住院病案归档", archived > 0,
+                "本轮归档 " + archived + " 份病案（补录并签发出院记录 " + supplemented + " 份，跳过 " + skipped + "）");
+        return out;
+    }
+
+    /** 出院时刻就是出院记录的书写时刻；HIS 出入参是「yyyy-MM-dd HH:mm:ss」，文书报文要 ISO 的 T 分隔。 */
+    private static String dischargeOf(JsonNode row) {
+        String t = row.path("dischargeTime").asText("").replace(' ', 'T');
+        if (t.length() >= 19) {
+            return t.substring(0, 19);
+        }
+        if (t.length() == 10) {
+            return t + "T00:00:00";
+        }
+        return LocalDateTime.now().withNano(0).format(TS);
     }
 
     // ── 编码任务池：同步 → 分配 → 提交 → 审核（通过/退修） ──────────

@@ -234,8 +234,33 @@ public class OperationTheatreService {
     private record Case(JsonNode admission, BizSimProperties.Operation.Team team) {
     }
 
+    /**
+     * HIS 给出的排台人员候选：主刀限「申请科室医师 + 手术授权够级」，麻醉限「麻醉岗 + 麻醉授权够级」。
+     *
+     * <p>{@code surgeonId = 0} 表示这个科没有够级的术者——不是排台失败，是这个术式本院做不了，
+     * 该撤单+停用术式，而不是留在待排里一天天撞闸。
+     */
+    private record Staff(long surgeonId, String surgeonName, List<Long> anesthetistIds) {
+        boolean staffable() {
+            return surgeonId > 0;
+        }
+    }
+
+    /** 本台实际排上去的主刀/麻醉：间或人被换过时，占用表要按真人记，否则下一台会重复占同一个人。 */
+    private long lastSurgeon;
+    private long lastAnesthetist;
+    /**
+     * 术式等级 → 够级麻醉医师（从 HIS 候选名单学来）。
+     *
+     * <p>麻醉池是按科室编制配的（30 人，二级到四级都有），随手派一位给四级台就会被
+     * 「麻醉授权上限二级」拒掉。问到候选名单后按等级记住谁能上，下一台派台时就只在这批人里挑。
+     */
+    private final Map<Integer, Set<Long>> anesByLevel = new ConcurrentHashMap<>();
+
     /** 该住院已有同名在途台：本轮跳过，不是错误、也不该占一个新时段。 */
     private static final RuntimeException SKIPPED = new IllegalStateException("SKIPPED");
+    /** 手术室调度：ipd:surgery:schedule / ipd:surgery:confirm 的唯一持有角色（2026-12-17 起）。 */
+    private static final String DISPATCH_ROLE_CODE = "10055";
 
     public OperationTheatreService(BizSimProperties props, JourneyService journey) {
         this.props = props;
@@ -461,7 +486,6 @@ public class OperationTheatreService {
                 break;
             }
             long admissionId = cand.admission().path("admissionId").asLong();
-            long surgeonId = surgeonOf(cand);
             usedAdmission.put(admissionId, true);
             try {
                 if (createCase(cand, today.size(), slot, t)) {
@@ -469,9 +493,11 @@ public class OperationTheatreService {
                     pending++;
                     today.add(syntheticSlot(slot));
                     occ.book(slot.room(), slot.start(), slot.end());
-                    occ.book(surgeonId, slot.start(), slot.end());
-                    occ.book(slot.anesthetistId(), slot.start(), slot.end());
-                    anesLoad.merge(slot.anesthetistId(), 1, Integer::sum);
+                    // 人按「实际排上去的那位」记：术者/麻醉被候选名单换过时，
+                    // 还按配置里的人占位，下一台就会重复占同一个人、被 HIS 判分身
+                    occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), slot.start(), slot.end());
+                    occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), slot.start(), slot.end());
+                    anesLoad.merge(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), 1, Integer::sum);
                 } else {
                     // 该患者已有在途台（跨天遗留），换下一个人，这个时段不算被占用
                     notes.add("跳过已有在途台的患者：" + cand.admission().path("patientName").asText(""));
@@ -502,7 +528,6 @@ public class OperationTheatreService {
         LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
         int created = 0;
         int[][] offsets = {{-150, -60}, {-60, 30}};   // 相对现在：已做完的、正在台上的
-        List<Long> anesthes = anesthetistIds();
         for (int i = 0; i < offsets.length && i < rooms.size(); i++) {
             Case cand = nextCase(wardByDept, used);
             if (cand == null) {
@@ -517,14 +542,15 @@ public class OperationTheatreService {
             }
             LocalDateTime s = now.plusMinutes(offsets[i][0]);
             LocalDateTime e = now.plusMinutes(offsets[i][1]);
+            List<Long> anesthes = anesthetistsFor(t.level());
             Slot slot = new Slot(rooms.get(i), s, e, false, anesthes.get(i % anesthes.size()));
             try {
                 if (createCase(cand, today.size(), slot, t)) {
                     created++;
                     today.add(syntheticSlot(slot));
                     occ.book(slot.room(), s, e);
-                    occ.book(surgeonOf(cand), s, e);
-                    occ.book(slot.anesthetistId(), s, e);
+                    occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), s, e);
+                    occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), s, e);
                 } else {
                     notes.add("历史台跳过：" + cand.admission().path("patientName").asText("") + " 已有在途台");
                 }
@@ -591,9 +617,9 @@ public class OperationTheatreService {
                     created++;
                     today.add(syntheticSlot(slot));
                     occ.book(slot.room(), slot.start(), slot.end());
-                    occ.book(surgeonOf(cand), slot.start(), slot.end());
-                    occ.book(slot.anesthetistId(), slot.start(), slot.end());
-                    anesLoad.merge(slot.anesthetistId(), 1, Integer::sum);
+                    occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), slot.start(), slot.end());
+                    occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), slot.start(), slot.end());
+                    anesLoad.merge(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), 1, Integer::sum);
                 }
             } catch (Exception e) {
                 String msg = e.getMessage() == null ? "" : e.getMessage();
@@ -618,7 +644,7 @@ public class OperationTheatreService {
                                  Map<Long, Integer> anesLoad) {
         long surgeonId = surgeonOf(cand);
         int minutes = Math.max(15, t.minutes());
-        List<Long> anesthes = anesthetistIds();
+        List<Long> anesthes = anesthetistsFor(t.level());
         Slot best = null;
         for (String room : rooms) {
             if (room == null || room.isBlank()) {
@@ -703,7 +729,7 @@ public class OperationTheatreService {
         List<String> rooms = night ? List.of(c.getNightRoom()) : c.roomList();
         LocalDateTime earliest = now.plusMinutes(lead);
         int gap = night ? Math.max(0, c.getNightGap()) : Math.max(0, c.getRoomGapMinutes());
-        List<Long> anesthes = anesthetistIds();
+        List<Long> anesthes = anesthetistsFor(t.level());
 
         Slot best = null;
         for (String room : rooms) {
@@ -960,32 +986,139 @@ public class OperationTheatreService {
             }
         }
 
-        // ② 排台
-        ObjectNode schedule = http.mapper().createObjectNode();
-        schedule.put("applyId", applyId);
-        schedule.put("operationRoom", room);
-        schedule.put("plannedStartTime", start.format(DATETIME));
-        schedule.put("plannedEndTime", end.format(DATETIME));
-        schedule.put("surgeonId", team.getSurgeonId() == null ? c.getSurgeonId() : team.getSurgeonId());
-        schedule.put("anesthetistId", slot.anesthetistId());
-        schedule.put("scheduleRemark", "SIM 仿真排台");
-        CallResult scheduled = http.post("/patient/inpatient/operationApply/schedule", token, schedule.toString());
-        if (scheduled.bizCode() != 200) {
-            throw new IllegalStateException("排台被拒：" + scheduled.message());
+        // ⑥ 排台前先按 HIS 的候选口径换人：配置里写死的主刀常常不够级（三级医生做四级台），
+        //    麻醉池里也有二级的；先照「够格的名单」挑人，比排上去被 HIS 拒掉再退避干净得多。
+        String dispatch = dispatchToken(token);
+        long surgeonId = team.getSurgeonId() == null ? c.getSurgeonId() : team.getSurgeonId();
+        String surgeonName = team.getSurgeonName() == null ? "" : team.getSurgeonName();
+        List<Long> anesTry = List.of(slot.anesthetistId());
+        Staff staff = staffOf(applyId, dispatch, t.level());
+        if (staff != null) {
+            if (!staff.staffable()) {
+                // 这个科一个够级的主刀都没有：撤掉刚建的单，别让它在待排里挂着
+                abandonApply(token, applyId, "本院" + team.getDeptName() + "无「" + t.level() + "级」手术授权医师，无法排台");
+                blockedOps.add(team.getDeptId() + "|" + t.name());
+                throw new IllegalStateException("无够格主刀：拟施手术「" + t.name() + "」要求 " + t.level()
+                        + " 级授权，" + team.getDeptName() + " 无够格术者（已撤单并停用该术式）");
+            }
+            if (staff.surgeonId() != surgeonId) {
+                log.info("术者换人：「{}」{} → {}（够 {} 级），术式「{}」", team.getDeptName(), surgeonName,
+                        staff.surgeonName(), t.level(), t.name());
+                surgeonName = staff.surgeonName();
+            }
+            surgeonId = staff.surgeonId();
+            List<Long> ordered = new ArrayList<>();
+            if (staff.anesthetistIds().contains(slot.anesthetistId())) {
+                ordered.add(slot.anesthetistId()); // 计划的这位够级就照计划来，占用表才对得上
+            }
+            for (long id : staff.anesthetistIds()) {
+                if (!ordered.contains(id)) {
+                    ordered.add(id);
+                }
+            }
+            if (!ordered.isEmpty()) {
+                anesTry = new ArrayList<>(ordered.subList(0, Math.min(3, ordered.size())));
+            }
+        }
+        lastSurgeon = surgeonId;
+        lastAnesthetist = slot.anesthetistId();
+
+        // ② 排台：ipd:surgery:schedule 只授 10055 手术室调度（与开单的麻醉/术者不是同一个岗位）
+        //    被「同一人不能同时分身」挡下时换下一位够级麻醉，而不是把整台放弃
+        CallResult scheduled = null;
+        String lastScheduleMsg = "";
+        for (long anesth : anesTry) {
+            ObjectNode schedule = http.mapper().createObjectNode();
+            schedule.put("applyId", applyId);
+            schedule.put("operationRoom", room);
+            schedule.put("plannedStartTime", start.format(DATETIME));
+            schedule.put("plannedEndTime", end.format(DATETIME));
+            schedule.put("surgeonId", surgeonId);
+            schedule.put("anesthetistId", anesth);
+            schedule.put("scheduleRemark", "SIM 仿真排台");
+            scheduled = http.post("/patient/inpatient/operationApply/schedule", dispatch, schedule.toString());
+            if (scheduled.bizCode() == 200) {
+                lastAnesthetist = anesth;
+                break;
+            }
+            lastScheduleMsg = String.valueOf(scheduled.message());
+            if (!lastScheduleMsg.contains("分身") && !lastScheduleMsg.contains("冲突")) {
+                break; // 与人力冲突无关的拒绝（权限/授权/状态），换麻醉也过不了
+            }
+            log.info("麻醉医师分身被拦，换下一位够级麻醉续排：{}", lastScheduleMsg);
+        }
+        if (scheduled == null || scheduled.bizCode() != 200) {
+            throw new IllegalStateException("排台被拒：" + lastScheduleMsg);
         }
 
         // ③ 医务科审批：排台只是占位（OCCUPIED），审批通过才能定版
         approveApply(applyId);
 
-        // ④ 排台定版：未定版的占位单不能做术前核对（HIS 定版才允许核对）
-        confirmSchedule(token, applyId);
+        // ④ 排台定版：未定版的占位单不能做术前核对（HIS 定版才允许核对；定版同样只授手术室调度）
+        confirmSchedule(dispatchToken(token), applyId);
 
         // ⑤ 术前核对（四项必核项）
         preopCheck(token, applyId);
         log.info("已排台 applyId={} {} {}~{} {} {} 主刀={}", applyId, admission.path("patientName").asText(""),
-                start.format(HHMM), end.format(HHMM), room, t.name(),
-                team.getSurgeonName() == null ? "" : team.getSurgeonName());
+                start.format(HHMM), end.format(HHMM), room, t.name(), surgeonName);
         return true;
+    }
+
+    /**
+     * HIS 口径的排台人员候选：{@code GET /operationApply/scheduleCandidates}。
+     *
+     * <p>为什么不自己按授权表挑：术者要「本科室 + 手术授权够级」、麻醉要「麻醉岗 + 麻醉授权够级」，
+     * 这套收口在 HIS 排台界面里本来就有一份（{@code loadScheduleCandidates}）。仿真再抄一遍必然漂移，
+     * 问 HIS 要名单才是单一口径。接口拿不到（旧版本/无权限）时返回 null，退回配置里的术者与麻醉池。
+     */
+    private Staff staffOf(long applyId, String token, int level) {
+        CallResult r = http.get("/patient/inpatient/operationApply/scheduleCandidates?applyId=" + applyId, token);
+        if (r.bizCode() != 200 || !r.data().isObject()) {
+            return null;
+        }
+        JsonNode d = r.data();
+        long surgeonId = 0;
+        String surgeonName = "";
+        for (JsonNode n : d.path("surgeons")) {
+            long id = n.path("id").asLong(0);
+            if (id > 0) {
+                surgeonId = id;
+                surgeonName = n.path("empName").asText("");
+                break;
+            }
+        }
+        List<Long> anes = new ArrayList<>();
+        for (JsonNode n : d.path("anesthetists")) {
+            long id = n.path("id").asLong(0);
+            if (id > 0 && !anes.contains(id)) {
+                anes.add(id);
+            }
+        }
+        if (!anes.isEmpty()) {
+            Set<Long> known = anesByLevel.getOrDefault(level, Set.of());
+            if (known.size() != anes.size() || !known.containsAll(anes)) {
+                anesByLevel.put(level, new LinkedHashSet<>(anes));
+                log.info("学到 {} 级术式可上的麻醉医师 {} 位（来自 HIS 候选名单）", level, anes.size());
+            }
+        }
+        return new Staff(surgeonId, surgeonName, anes);
+    }
+
+    /**
+     * 撤掉一张本院做不了的单：留在待排里只会每天被 HIS 拒一次，还把手术排班台堆成垃圾场。
+     *
+     * <p>取消权限（ipd:surgery:delete）在麻醉医师/医生岗上，申请人自己就能撤，不用另找账号。
+     */
+    private void abandonApply(String token, long applyId, String reason) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("applyId", applyId);
+        body.put("cancelReason", "SIM 仿真：" + reason);
+        CallResult r = http.post("/patient/inpatient/operationApply/cancel", token, body.toString());
+        if (r.bizCode() == 200) {
+            log.info("撤单 applyId={}：{}", applyId, reason);
+        } else {
+            log.warn("撤单失败 applyId={}：{}", applyId, r.message());
+        }
     }
 
     /** 医务科审批通过（approvalLevel=2）：1~4 级台次都走医务科，四级手术本来就是必须到这一级。 */
@@ -1037,7 +1170,7 @@ public class OperationTheatreService {
                 approveApply(applyId);
             }
             if (row.path("scheduleStage").asInt(0) == 1) {
-                confirmSchedule(token, applyId);
+                confirmSchedule(dispatchToken(token), applyId);
             }
             preopCheck(token, applyId);
             log.info("补审批/定版并完成术前核对 applyId={} {} {}", applyId,
@@ -1706,6 +1839,22 @@ public class OperationTheatreService {
         return id == null ? cfg().getSurgeonId() : id;
     }
 
+    /** 该等级术式能上的麻醉：已从 HIS 候选名单学到就只在这批人里派；冷启动（还没学到）就用全池。 */
+    private List<Long> anesthetistsFor(int level) {
+        List<Long> pool = anesthetistIds();
+        Set<Long> learned = anesByLevel.get(level);
+        if (learned == null || learned.isEmpty()) {
+            return pool;
+        }
+        List<Long> out = new ArrayList<>();
+        for (long id : pool) {
+            if (learned.contains(id)) {
+                out.add(id);
+            }
+        }
+        return out.isEmpty() ? pool : out;
+    }
+
     /** 麻醉医师池：四个间要四位麻醉，否则 HIS 的人力冲突闸会把台次压成一条连台的队。 */
     private List<Long> anesthetistIds() {
         return cfg().anesthetistList();
@@ -1937,6 +2086,27 @@ public class OperationTheatreService {
         RoleSession s = pool().one(role);
         if (s == null) {
             throw new IllegalStateException("岗位「" + role + "」没有登录成功（检查 cs-sim.accounts 与口令）");
+        }
+        return s.token();
+    }
+
+    /**
+     * 排台/定版用的会话：HIS 把 ipd:surgery:schedule / confirm 只授给 10055 手术室调度，
+     * 开单的麻醉医师与巡回护士都点不动「排台」。没配 dispatch-role 或该岗位没登成功时退回申请人会话，
+     * 至少能把原来的行为（撞权限、留一条清楚的报错）保持住，不静默改成别的岗位。
+     */
+    private String dispatchToken(String fallback) {
+        String role = cfg().getDispatchRole();
+        RoleSession s = role.isBlank() ? null : pool().one(role);
+        if (s == null) {
+            // 配置别名没绑上 / 没登成功：按权限的实际持有角色码兜一层，别再拿申请人的会话去撞 403
+            s = pool().byRoleCode(DISPATCH_ROLE_CODE);
+        }
+        if (s == null) {
+            if (FailureLog.allow("op:noDispatch", 300)) {
+                log.warn("排台岗位「{}」/{} 都没有可用会话，排台/定版退回申请人会话", role, DISPATCH_ROLE_CODE);
+            }
+            return fallback;
         }
         return s.token();
     }

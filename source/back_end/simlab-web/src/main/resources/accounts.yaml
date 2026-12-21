@@ -83,15 +83,22 @@ cs-sim:
       username: caoyaxia       # 心血管内科 护士长（审批 asset:deviceRental:approve）
     - role: asset
       username: lijinxin       # 设备科（发放/验收 asset:deviceRental:issue/accept）
-    # 手术室链路全靠手术室护士（10042）：申请/排台/术前核对/开台/完成都是 ipd:surgery:add/edit，
-    # 只有麻醉医师 10041 与手术室护士 10042 有。护士本人没有手术技术授权，但手术单上的
-    # 「申请人」落的是 teams 里那位术者（代录），医务科的准入闸校验术者资质，不校验录单的人。
+    # 手术室链路按 HIS 权限码分工，不是一个账号包打全程：
+    #   申请 ipd:surgery:add        → 医生(10013)/急诊医生(10019)/麻醉医师(10041)，护士踩不到
+    #   排台+定版 schedule/confirm  → 只授手术室调度(10055)，这是 2026-12-17 起从护士岗收回的
+    #   术前核对/开台/完成 preopCheck/start/finish → 麻醉医师(10041)/手术室护士(10042)
+    #   审批 approve                → 医务科管理员(10036)/科主任(10037)
+    # 所以申请落麻醉医师（单上的「申请人」仍是 teams 里那位术者，代录留痕在备注），
+    # 排台定版落手术室调度，审批落医务科——每个动作都是 HIS 里那个岗位本人点的。
     - role: anesthesia
-      username: yuanfengzhi    # 麻醉科 袁凤芝（麻醉授权 4 级）：排台指定麻醉医师
+      username: yuanfengzhi    # 麻醉科 袁凤芝（麻醉授权 4 级）：开单 + 排台指定的麻醉医师 + 术前核对/开台/收台
     - role: surgeon
       username: xiaoweicai     # 普通外科 肖卫才（手术授权 4 级）：teams 的首位术者
     - role: surgerynurse
-      username: wenchengyan    # 手术室 巡回护士 温晟岩（ipd:surgery:add/edit，代术者开单）
+      username: wenchengyan    # 手术室 巡回护士 温晟岩（10042：术前核对/开台/收台，开单要落麻醉医师）
+    # 手术室调度（10055 邓琴芳）：ipd:surgery:schedule + ipd:surgery:confirm 的唯一持有岗位
+    - role: ordispatch
+      username: dengqinfang    # 麻醉医学中心 手术室调度 邓琴芳（排台、排台定版，全院数据范围）
     # 手术审批（ipd:surgery:approve）只授给医务科管理员(10036)与科主任(10037)：排台后先审批、再定版、才能术前核对
     - role: approver
       username: tanxiangli     # 医务科管理员 谭向礼（全院数据范围）

@@ -138,6 +138,16 @@ public class JourneyService {
     /** 当前号源池对应的营业日；跨天后要重铺，否则第二天一早全是昨天的过期号段。 */
     private volatile java.time.LocalDate poolDate;
 
+    /** 门诊预约簿：给未来几天提前约号，一天只铺一轮（null 表示本进程还没铺过）。 */
+    private volatile com.cs.simlab.biz.journey.OpdAppointBook appointBook;
+    private volatile java.time.LocalDate appointBookDay;
+    private volatile Map<String, Object> appointBookStats = Map.of();
+
+    /** 开诊就绪清单：逐科室的排班/诊室/分诊护士/签到账号，缺的科室今天不放号。 */
+    private volatile Map<String, Object> readinessStats = Map.of();
+    /** 开机核对门诊护理周表的结果（今日出诊科室 / 本周已满 / 补排了几个科几天）。 */
+    private volatile Map<String, Object> opdNurseStats = Map.of();
+
     /** 上次装配链路的时间；HIS 未就绪时用它给重建降温，避免每个请求都全量重登。 */
     private volatile long lastInitAt;
 
@@ -215,10 +225,235 @@ public class JourneyService {
             log.warn("没有配置全院排班岗位（医务调配员 10045）：只能给排班员本科室补班，其余科室当天不开诊");
         }
         master.refreshSlots(pool.one("admin"), pool.one("scheduler"), pool.one("outpatient"), pool.registrar());
+        // 开机第一件事：今天哪些科室出诊、这些科室的门诊护理周表排没排、没排的日子补上。
+        // 不先做这一步，后面「拉分诊当班表」拉到的就是空表，签到只能退回配置里那几个账号。
+        ensureOpdNurseRoster();
+        warmPatientPool();
+        // 今天谁在门诊分诊，是护理排班排出来的：先拉当班表，再决定用谁的账号签到/分诊。
+        Map<Long, com.cs.simlab.biz.journey.TriageRoster.Duty> duty = Map.of();
+        if (props.getJourney().isTriageRoster()) {
+            duty = new java.util.LinkedHashMap<>(new com.cs.simlab.biz.journey.TriageRoster(props, http)
+                    .load(pool, rosterDepts, java.time.LocalDate.now()));
+        }
+        // 开诊前最后一道闸：逐科室核对「医生排班 / 诊室 / 分诊护士当班 / 签到账号」，
+        // 缺分诊的科室先补班，补不上就今天不放号——挂了也签不了到，等于造假单。
+        checkReadiness(duty);
+        pool.attachOnDutyTriage(duty);
         ensureDoctorCerts();
         runner = new JourneyRunner(props, http, master, pool, metrics, insurance);
         poolDate = java.time.LocalDate.now();
+        // 未来几天的号是「提前约」出去的：这一步铺完，HIS 的预约看板才有数
+        seedAppointBook();
         log.info("门诊链路就绪：岗位 {}，号源 {} 个", pool.snapshot(), master.slotCount());
+    }
+
+    /**
+     * 门诊护理周表：开机第一件事——今天哪个科有分诊护士上班、这周哪几天全空。
+     *
+     * <p>顺序照真医院走：先看今天出诊的科室 → 读这些科室门诊单元（unitType=2）的护理周表 →
+     * 空着的日子用本科室护士长补白班、提交、报科护士长/护理部主任审核发布 →
+     * 补完的周表就是分诊台的真实当班，下一步读它登岗位。
+     *
+     * <p>幂等：本周已经七格都有人的科室只读不写；今天有人、只是本周其余日子空着的科室，
+     * 也一并补齐——门诊排班本来就是一周一铺，不是一天一排。
+     *
+     * <p>只碰门诊单元，不动病区夜班（病区是另一套人力模型，顺手重排会打乱夜班连续性）。
+     */
+    private void ensureOpdNurseRoster() {
+        if (!props.getJourney().isOpdNurseRoster() || master == null
+                || rosterDepts == null || rosterDepts.isEmpty()) {
+            return;
+        }
+        java.time.LocalDate today = java.time.LocalDate.now();
+        java.time.LocalDate monday = today.minusDays(today.getDayOfWeek().getValue() - 1L);
+        java.util.Map<Long, Integer> units = master.deptUnitCounts();
+        com.cs.simlab.biz.journey.TriageSeeder seeder = new com.cs.simlab.biz.journey.TriageSeeder(props, http);
+        com.cs.simlab.biz.journey.RoleSession auditor = directorSession();
+        if (auditor == null) {
+            log.warn("没有可用的护理部主任账号：门诊补班只能提交，审核发布会停在待审核（当班表读不到）");
+        }
+        int budget = Math.max(0, props.getJourney().getOpdNurseRosterMaxDepts());
+        int checked = 0;
+        int weekFull = 0;
+        int seededDepts = 0;
+        int seededDays = 0;
+        int noHeadNurse = 0;
+        java.util.List<String> problems = new java.util.ArrayList<>();
+        for (BizSimProperties.Journey.Dept d : rosterDepts) {
+            if (d == null || d.getId() == null || d.getId() <= 0) {
+                continue;
+            }
+            long deptId = d.getId();
+            // 今天不出诊的科室不排：门诊护理排的是「给当天开诊的科配分诊台」
+            if (units.getOrDefault(deptId, 0) <= 0) {
+                continue;
+            }
+            checked++;
+            com.cs.simlab.biz.journey.RoleSession head = pool.headNurseFor(deptId);
+            if (head == null) {
+                noHeadNurse++;
+                problems.add(d.getName() + "：没有本科室护士长账号，排不了门诊护理班");
+                continue;
+            }
+            if (seededDepts >= budget) {
+                continue;
+            }
+            try {
+                com.cs.simlab.biz.journey.TriageSeeder.WeekResult r =
+                        seeder.seedWeek(head, auditor, deptId, monday);
+                if (r.filledDays().isEmpty()) {
+                    if (r.ok()) {
+                        weekFull++;
+                    } else {
+                        problems.add(d.getName() + "：" + r.message());
+                    }
+                } else if (r.ok()) {
+                    seededDepts++;
+                    seededDays += r.filledDays().size();
+                } else {
+                    problems.add(d.getName() + "：" + r.filledDays().size() + " 天补进，但未全部生效（" + r.message() + "）");
+                }
+            } catch (Exception e) {
+                problems.add(d.getName() + "：补班异常 " + e.getMessage());
+            }
+        }
+        java.util.Map<String, Object> stats = new java.util.LinkedHashMap<>();
+        stats.put("date", today.toString());
+        stats.put("weekStart", monday.toString());
+        stats.put("checkedDepts", checked);
+        stats.put("weekFull", weekFull);
+        stats.put("seededDepts", seededDepts);
+        stats.put("seededDays", seededDays);
+        stats.put("noHeadNurse", noHeadNurse);
+        stats.put("problems", problems.size() > 12 ? problems.subList(0, 12) : problems);
+        opdNurseStats = stats;
+        log.info("门诊护理周表核对：今日出诊 {} 个科室，本周七格已满 {}，补排 {} 个科室共 {} 天，缺护士长 {} 个",
+                checked, weekFull, seededDepts, seededDays, noHeadNurse);
+    }
+
+    /** 审核发布用的护理部主任会话（10039，全院数据范围）；没配账号返回 null。 */
+    private com.cs.simlab.biz.journey.RoleSession directorSession() {
+        String acc = props.getNurseRoster() == null ? null : props.getNurseRoster().getDirector();
+        if (acc == null || acc.isBlank()) {
+            return null;
+        }
+        try {
+            com.cs.simlab.biz.auth.Session s = auth.login(acc, props.getPassword());
+            return new com.cs.simlab.biz.journey.RoleSession("base", s.token(), s.roleCode(), s.deptId(), 0L, acc);
+        } catch (Exception e) {
+            log.warn("护理部主任 {} 登录失败：{}", acc, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 开诊前核对并补齐「今天这个科能不能真的接一个病人走完全程」。
+     *
+     * <p>顺序是硬的：先补分诊班（缺人的科室用本科室护士长补今天的白班并发布），
+     * 再按补完的当班表登分诊岗，最后才核对签到账号——不补班就登不进人，核对也查不出账号。
+     * 核对不过的科室从号源里摘掉：挂了号没人分诊，患者会永远停在候诊。
+     */
+    private void checkReadiness(Map<Long, com.cs.simlab.biz.journey.TriageRoster.Duty> duty) {
+        if (master == null || rosterDepts == null || rosterDepts.isEmpty()) {
+            return;
+        }
+        java.time.LocalDate today = java.time.LocalDate.now();
+        Map<Long, Integer> units = master.deptUnitCounts();
+        Map<Long, Integer> rooms = master.deptRoomCounts();
+        Map<Long, String> notes = new LinkedHashMap<>();
+        // ① 缺分诊护士的科室补一班（只补有班次、有人力的，最多 readiness-seed-max-depts 个）
+        if (props.getJourney().isReadinessSeedClinic()) {
+            com.cs.simlab.biz.journey.TriageSeeder seeder =
+                    new com.cs.simlab.biz.journey.TriageSeeder(props, http);
+            com.cs.simlab.biz.journey.RoleSession auditor = directorSession();
+            int budget = seeder.maxDepts();
+            int seeded = 0;
+            for (BizSimProperties.Journey.Dept d : rosterDepts) {
+                if (d == null || d.getId() == null || d.getId() <= 0 || seeded >= budget) {
+                    continue;
+                }
+                long deptId = d.getId();
+                if (units.getOrDefault(deptId, 0) <= 0 || duty.containsKey(deptId)) {
+                    continue;
+                }
+                try {
+                    com.cs.simlab.biz.journey.TriageSeeder.Result r =
+                            seeder.seed(pool.headNurseFor(deptId), auditor, deptId, today);
+                    if (r.ok() && r.employeeId() > 0) {
+                        duty.put(deptId, new com.cs.simlab.biz.journey.TriageRoster.Duty(
+                                deptId, r.employeeId(), r.nurseName()));
+                        notes.put(deptId, "补排 " + r.shiftName());
+                        seeded++;
+                    } else {
+                        notes.put(deptId, r.message());
+                    }
+                } catch (Exception e) {
+                    notes.put(deptId, "补班异常：" + e.getMessage());
+                }
+            }
+            if (seeded > 0) {
+                log.info("开诊前补分诊班：{} 个科室", seeded);
+            }
+        }
+        // ② 按补完的当班表登分诊岗，再把「哪些科有签到账号」列出来
+        pool.attachOnDutyTriage(duty);
+        Map<Long, String> accounts = new LinkedHashMap<>();
+        for (BizSimProperties.Journey.Dept d : rosterDepts) {
+            if (d == null || d.getId() == null) {
+                continue;
+            }
+            com.cs.simlab.biz.journey.RoleSession tri = pool.triageFor(d.getId());
+            if (tri != null) {
+                accounts.put(d.getId(), tri.realName() + "@" + tri.deptId());
+            }
+        }
+        // ③ 出清单，按清单收号源
+        com.cs.simlab.biz.journey.OpdReadiness.Report rep = com.cs.simlab.biz.journey.OpdReadiness
+                .check(today, rosterDepts, units, rooms, duty, accounts, notes);
+        readinessStats = rep.toMap();
+        // HIS 抖动时（登录全熔断）宁可不动号源，也不要把全院关停
+        int half = Math.max(3, rep.total() / 2);
+        if (rep.servable().size() >= half) {
+            master.restrictDepts(rep.servable());
+        } else {
+            log.warn("可开诊科室只有 {} / {}，疑似 HIS 抖动，本轮不裁剪号源（保持原样继续跑）",
+                    rep.servable().size(), rep.total());
+        }
+    }
+
+    /**
+     * 预约簿铺一轮（每天一次，后台线程跑）。
+     *
+     * <p>放在 init 之后而不是链路里：几百次建单会拖慢启动，而预约本来就发生在患者到院之前。
+     * 一天只铺一次，跨天重铺时由 {@link #reinitForToday()} 重新触发。
+     */
+    private void seedAppointBook() {
+        if (!props.getJourney().isAppointBook()) {
+            return;
+        }
+        java.time.LocalDate today = java.time.LocalDate.now();
+        if (today.equals(appointBookDay)) {
+            return;
+        }
+        appointBookDay = today;
+        com.cs.simlab.biz.journey.OpdAppointBook book = appointBook;
+        if (book == null) {
+            book = new com.cs.simlab.biz.journey.OpdAppointBook(props, http, patientPool, random);
+            appointBook = book;
+        }
+        com.cs.simlab.biz.journey.OpdAppointBook target = book;
+        com.cs.simlab.biz.journey.RoleSession registrar = pool.registrar();
+        com.cs.simlab.biz.journey.RoleSession reader = pool.one("admin");
+        java.util.List<BizSimProperties.Journey.Dept> depts = rosterDepts;
+        int days = props.getJourney().getAppointDaysAhead();
+        Thread.ofVirtual().name("sim-appoint-book").start(() -> {
+            try {
+                appointBookStats = target.seed(registrar, reader, depts, days);
+            } catch (Exception e) {
+                appointBookStats = Map.of("error", String.valueOf(e.getMessage()));
+                log.warn("门诊预约簿铺底失败：{}", e.getMessage());
+            }
+        });
     }
 
     /**
@@ -236,6 +471,62 @@ public class JourneyService {
         } catch (Exception e) {
             log.warn("跨天重铺失败：{}", e.getMessage());
         }
+    }
+
+    /**
+     * 复诊池预载：从 HIS 拉一批既有患者档案进池。
+     *
+     * <p>不预载的话，池子只装本进程新建的患者（上限 200/天），一天最多 700 人次就到顶了，
+     * 全院 200 个出诊单元的号源根本铺不满——看板上「很多医生有班没号」的直接原因就是这个。
+     * 真实门诊靠的是存量患者反复就诊，所以进来先把存量取回来。
+     */
+    private void warmPatientPool() {
+        int want = props.getJourney().getWarmPatientCount();
+        if (want <= 0 || patientPool.size() >= Math.max(200, want / 2)) {
+            return;
+        }
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.registrar();
+        }
+        if (reader == null) {
+            log.warn("没有可读患者档案的岗位，复诊池只能靠新建患者慢慢攒");
+            return;
+        }
+        int pageSize = 500;
+        int pages = Math.min(12, Math.max(1, (int) Math.ceil(want / (double) pageSize)));
+        java.util.List<com.cs.simlab.biz.journey.ReusedPatient> got = new ArrayList<>();
+        for (int page = 1; page <= pages; page++) {
+            var q = http.mapper().createObjectNode();
+            q.put("pageNum", page);
+            q.put("pageSize", pageSize);
+            q.put("status", 1);
+            CallResult r = http.post("/patient/listPage", reader.token(), q.toString());
+            if (r.bizCode() != 200) {
+                log.warn("预载患者档案失败（第 {} 页）：{} {}", page, r.bizCode(), r.message());
+                break;
+            }
+            var rows = r.data().path("records");
+            if (!rows.isArray() || rows.isEmpty()) {
+                break;
+            }
+            for (var n : rows) {
+                long id = n.path("id").asLong();
+                if (id <= 0) {
+                    continue;
+                }
+                got.add(new com.cs.simlab.biz.journey.ReusedPatient(id,
+                        n.path("patientNo").asText(""), n.path("patientName").asText(""),
+                        n.path("gender").asInt(1), Math.max(1, n.path("age").asInt(40)),
+                        n.path("maritalStatus").asInt(1)));
+            }
+            if (rows.size() < pageSize) {
+                break;
+            }
+        }
+        int added = patientPool.seed(got);
+        log.info("复诊池预载：HIS 取到 {} 份既有档案，入池 {} 位（池共 {} 位）",
+                got.size(), added, patientPool.size());
     }
 
     /** 医生签名不可用时审方/发药/检验记账必然失败：没证书的先建密钥对，再统一提交 CA。 */    private void ensureDoctorCerts() {
@@ -379,7 +670,8 @@ public class JourneyService {
         // 单次跑与常驻同一个口径：优先从患者池取个老患者复诊，池空才建档。
         com.cs.simlab.biz.journey.ReusedPatient reuse =
                 random.nextDouble() < props.getJourney().getReuseRatio()
-                        ? patientPool.next(random, LocalDate.now()) : null;
+                        ? patientPool.next(random, LocalDate.now(),
+                                props.getJourney().getMaxVisitsPerPatientPerDay()) : null;
         JourneyRunner.Trace t = reuse != null
                 ? runner.run(reuse, true, random.nextBoolean())
                 : runner.run(true, random.nextBoolean());
@@ -476,8 +768,16 @@ public class JourneyService {
     public synchronized Map<String, Object> archive() {
         init();
         com.cs.simlab.biz.config.BizSimProperties.Archive cfg = props.getArchive();
+        // 住院病案归档要「经治医师补录 + 病案室归档」两处签名，两边都得先有 CA 证书
+        com.cs.simlab.biz.config.BizSimProperties.Journey jcfg = props.getJourney();
+        com.cs.simlab.biz.journey.CaApprover caApprover = jcfg.isCaAutoApprove()
+                ? new com.cs.simlab.biz.journey.CaApprover(jcfg.getCaBaseUrl(),
+                        jcfg.getCaApprovers(), jcfg.getCaOperator(), jcfg.getCaIssueIntervalMs())
+                : null;
+        com.cs.simlab.biz.journey.CertSeeder seeder =
+                new com.cs.simlab.biz.journey.CertSeeder(http, jcfg.getSignPin(), caApprover);
         ArchiveScenarios scenarios = new ArchiveScenarios(http, pool,
-                cfg.getArchivePerRound(), cfg.getCodeTaskPerRound());
+                cfg.getArchivePerRound(), cfg.getCodeTaskPerRound(), seeder, jcfg.getSignPin());
         Map<String, Object> rounds = scenarios.runAll();
         int ok = 0;
         int total = 0;
@@ -770,18 +1070,20 @@ public class JourneyService {
         running = true;
         workers = Executors.newVirtualThreadPerTaskExecutor();
         long deadline = minutes <= 0 ? Long.MAX_VALUE : System.currentTimeMillis() + minutes * 60_000L;
-        int n = Math.max(1, concurrency);
+        int n = matchedConcurrency(concurrency);
         for (int i = 0; i < n; i++) {
             // 真实节奏下不管并发多少，患者都是一个人在院里慢走，不是连点；
             // 并发只代表「同时在院的人数」，吞吐 = 并发 / 平均在院时长。
             final int idx = i;
+            final int total = n;
             workers.submit(() -> {
                 // 开门诊不是一瞬间满号：患者到院时间是错开的，第一个小时内陆续来，
                 // 否则 42 个虚拟患者同一秒全在建卡窗口，照样是一屏弹框。
-                if (props.getJourney().isRealistic() && n > 1) {
-                    sleep((long) (idx * 20_000L) + random.nextInt(20_000));
+                // 并发越大错峰越短，否则 140 个循环按 20 秒错峰要 45 分钟才铺满。
+                if (props.getJourney().isRealistic() && total > 1) {
+                    sleep(Math.max(2_000L, 60_000L / total) * idx + random.nextInt(4_000));
                 }
-                loop(deadline, n <= 1 || props.getJourney().isRealistic());
+                loop(deadline, total <= 1 || props.getJourney().isRealistic());
             });
         }
         log.info("门诊链路仿真启动：mode={} concurrency={} minutes={}（{}）", this.mode, n, minutes,
@@ -789,8 +1091,33 @@ public class JourneyService {
         return status();
     }
 
-    private void loop(long deadline, boolean paced) {
-        while (running && System.currentTimeMillis() < deadline) {
+    /**
+     * 并发按当天排班的目标号量倒推：目标号量 ÷ 单个循环一天能走的患者数。
+     *
+     * <p>写死 42 个循环时，一天只能跑出 500-1000 人次，而全院当天 200 个出诊单元的目标号量是 3000+，
+     * 于是看板上必然是「大部分医生有班、却没几个号」——不是分配不均，是人次根本不够摊。
+     * 用户明确要求「至少用一半、每个医生 10-20 个号」，那就得按号量配人。
+     */
+    private int matchedConcurrency(int requested) {
+        int n = Math.max(1, requested);
+        BizSimProperties.Journey cfg = props.getJourney();
+        if (!cfg.isAutoMatchLoad() || master == null) {
+            return n;
+        }
+        int quota = master.boardQuota();
+        if (quota <= 0) {
+            return n;
+        }
+        int need = (int) Math.ceil(quota / (double) Math.max(1, cfg.getPerWorkerDaily()));
+        int want = Math.max(1, Math.min(Math.max(1, cfg.getMaxAutoConcurrency()), need));
+        if (want != n) {
+            log.info("门诊量按当日目标号量配并发：目标 {} 个号 ÷ 每循环 {} 条/天 → 需要 {} 个循环（原请求 {}）",
+                    quota, cfg.getPerWorkerDaily(), want, n);
+        }
+        return Math.max(n, want);
+    }
+
+    private void loop(long deadline, boolean paced) {        while (running && System.currentTimeMillis() < deadline) {
             if (props.getJourney().isRealistic() && poolDate != null
                     && !poolDate.equals(java.time.LocalDate.now())) {
                 reinitForToday();
@@ -806,7 +1133,8 @@ public class JourneyService {
             // 只有池空（比如进程刚重启）或概率落在新建档位时才建档，并受当日配额约束。
             com.cs.simlab.biz.journey.ReusedPatient reuse =
                     random.nextDouble() < props.getJourney().getReuseRatio()
-                            ? patientPool.next(random, LocalDate.now()) : null;
+                            ? patientPool.next(random, LocalDate.now(),
+                                    props.getJourney().getMaxVisitsPerPatientPerDay()) : null;
             JourneyRunner.Trace t;
             try {
                 if (reuse != null) {
@@ -1900,6 +2228,13 @@ public class JourneyService {
                 ? java.time.Duration.between(startedAt, Instant.now()).getSeconds() : 0);
         m.put("roles", pool == null ? Map.of() : pool.snapshot());
         m.put("slots", master == null ? 0 : master.slotCount());
+        // 当班看板：今天开了多少出诊单元、目标多少号、已经挂了多少（观察台据此判断"用没用满"）
+        m.put("opdBoard", master == null ? Map.of() : master.boardStats());
+        // 门诊预约簿：未来几天已经约住多少号（HIS 的预约看板要靠它才有数）
+        m.put("appointBook", appointBookStats);
+        // 开诊就绪：哪个科今天真能挂号→签到→接诊，哪个科因为没分诊护士不放号
+        m.put("readiness", readinessStats);
+        m.put("opdNurseRoster", opdNurseStats);
         Map<String, Object> pace = new LinkedHashMap<>();
         pace.put("minSeconds", props.getJourney().getPaceMinSeconds());
         pace.put("maxSeconds", props.getJourney().getPaceMaxSeconds());

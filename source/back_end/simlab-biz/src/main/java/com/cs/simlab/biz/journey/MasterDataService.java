@@ -32,6 +32,8 @@ public final class MasterDataService {
     private final ScheduleSeeder seeder;
 
     private volatile List<SlotInfo> slots = new ArrayList<>();
+    /** 当天当班看板：排班的分配口径，号源池只是它的原料。 */
+    private volatile OpdDayBoard board;
     /** 排班窗口（今日起 N 天）是否已铺过：装配后只铺一次，补号轮次不再重复查排班。 */
     private volatile boolean windowSeeded;
     private volatile Drug drug;
@@ -111,9 +113,11 @@ public final class MasterDataService {
             deptNames.put(cfg.getDeptId(), cfg.getDeptName());
         }
         java.util.LinkedHashMap<Long, List<SlotInfo>> byDept = new java.util.LinkedHashMap<>();
+        // 排班单元按 scheduleId 去重收集：补号/补排班会重复取同一个科室，后取的覆盖先取的
+        java.util.LinkedHashMap<Long, OpdDayBoard.Unit> units = new java.util.LinkedHashMap<>();
         int total = 0;
         for (Long deptId : deptNames.keySet()) {
-            List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today);
+            List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today, units);
             byDept.put(deptId, got);
             total += got.size();
         }
@@ -128,7 +132,7 @@ public final class MasterDataService {
             log.info("当日号源低于低水位 {} 的科室 {} 个，按科室补排班", cfg.getLowWaterSource(), refill.size());
             for (Long deptId : refill) {
                 seeder.ensureTodaySchedule(scheduler, outpatient, visible, today, deptId);
-                List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today);
+                List<SlotInfo> got = fetchSlots(visible, deptId, deptNames.get(deptId), today, units);
                 byDept.put(deptId, got);
             }
         }
@@ -136,13 +140,16 @@ public final class MasterDataService {
         if (total < cfg.getLowWaterSource() && seeder.topUpSource(scheduler, visible, today)) {
             // 排班都在，只是号被打光：加号比新开班次更贴近真实门诊（加号摊到原号段）
             for (Long deptId : deptNames.keySet()) {
-                byDept.put(deptId, fetchSlots(visible, deptId, deptNames.get(deptId), today));
+                byDept.put(deptId, fetchSlots(visible, deptId, deptNames.get(deptId), today, units));
             }
             total = byDept.values().stream().mapToInt(List::size).sum();
         }
         List<SlotInfo> all = new ArrayList<>();
         byDept.values().forEach(all::addAll);
         slots = all;
+        board = OpdDayBoard.of(today, new ArrayList<>(units.values()),
+                cfg.getOpdFillPercent(), cfg.getOpdQuotaFloor(), cfg.getOpdQuotaCeil());
+        board.logSummary();
         log.info("号源池就绪：{} 个，覆盖科室 {} 个", total, deptNames.size());
     }
 
@@ -177,7 +184,15 @@ public final class MasterDataService {
         return grown;
     }
 
-    private List<SlotInfo> fetchSlots(RoleSession admin, long deptId, String deptNameHint, LocalDate date) {
+    /**
+     * 取一个科室当天已发布的排班与号段。
+     *
+     * <p>除了给号源池用的 {@link SlotInfo}，同时把「排班单元」（科室 × 医生 × 班次 + 号源总数/已用）
+     * 收进 {@code units}——看板要按班次算配额，只知道「还剩几个号」是不够的：
+     * 一个班次已经挂了 18 个、还剩 2 个空号，和「一个人都没挂」是两回事。
+     */
+    private List<SlotInfo> fetchSlots(RoleSession admin, long deptId, String deptNameHint, LocalDate date,
+                                      java.util.Map<Long, OpdDayBoard.Unit> units) {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("deptId", deptId);
         q.put("visitDate", date.toString());
@@ -190,27 +205,39 @@ public final class MasterDataService {
         for (JsonNode n : list.data()) {
             long scheduleId = n.path("id").asLong();
             int available = n.path("availableSource").asInt(0);
-            if (scheduleId <= 0 || available <= 0) {
-                continue;
-            }
             long doctorId = n.path("doctorId").asLong();
             String doctorName = n.path("doctorName").asText("");
             long dDeptId = n.path("deptId").asLong(deptId);
             String deptName = n.path("deptName").asText(deptNameHint);
-            CallResult slotR = http.get("/schedule/slotList?scheduleId=" + scheduleId, admin.token());
+            String shiftStart = n.path("startTime").asText("");
+            String shiftEnd = n.path("endTime").asText("");
+            if (scheduleId <= 0) {
+                continue;
+            }
+            List<OpdDayBoard.Segment> segs = new ArrayList<>();
             boolean added = false;
+            CallResult slotR = http.get("/schedule/slotList?scheduleId=" + scheduleId, admin.token());
             if (slotR.bizCode() == 200) {
                 for (JsonNode s : slotR.data()) {
                     int left = s.path("availableSource").asInt(0);
+                    String segStart = s.path("startTime").asText("");
+                    segs.add(new OpdDayBoard.Segment(s.path("id").asLong(), segStart,
+                            s.path("totalSource").asInt(0), s.path("usedSource").asInt(0)));
                     if (left <= 0) {
                         continue;
                     }
-                    out.add(new SlotInfo(scheduleId, s.path("id").asLong(), s.path("startTime").asText(""),
+                    out.add(new SlotInfo(scheduleId, s.path("id").asLong(), segStart,
                             dDeptId, deptName, doctorId, doctorName));
                     added = true;
                 }
             }
-            if (!added) {
+            // 看板按排班收，不看还剩几个号：剩 0 个的班次也要在册，否则「今天这个人没上班」和
+            // 「已经挂满了」在看板上分不出来
+            if (units != null) {
+                units.put(scheduleId, new OpdDayBoard.Unit(scheduleId, dDeptId, deptName, doctorId, doctorName,
+                        shiftStart, shiftEnd, available, 0, segs, n.path("roomName").asText("")));
+            }
+            if (available > 0 && !added) {
                 // 号段还没生成：只带排班号也能挂号，后端按排班放号
                 out.add(new SlotInfo(scheduleId, 0, "", dDeptId, deptName, doctorId, doctorName));
             }
@@ -221,8 +248,11 @@ public final class MasterDataService {
     private final java.util.concurrent.atomic.AtomicInteger slotCursor = new java.util.concurrent.atomic.AtomicInteger();
 
     /**
-     * 挂号取号段：优先取「和现在这个钟点最接近」的号段——真实门诊里患者来到就挂最近的号，
-     * 不是把上午的号挂到下午去。离得太远（超过两小时）的号段才退回轮转。
+     * 挂号取号段。
+     *
+     * <p>口径已经改到「今天谁出诊、每个班次该挂多少」上（见 {@link OpdDayBoard}）：
+     * 缺口大的班次先给、正在开诊的班次优先、收班的班次也能补录迟到患者。
+     * 原来的「随机挑一个离现在两小时内的号段」只作为看板为空（排班查询失败）时的兜底。
      */
     public SlotInfo nextSlot() {
         return nextSlot(java.util.Set.of());
@@ -230,6 +260,14 @@ public final class MasterDataService {
 
     /** 带排除集的取号段：约满的号段记下来，别反复撞同一个。 */
     public SlotInfo nextSlot(java.util.Set<Long> excludedSlotIds) {
+        OpdDayBoard b = board;
+        if (b != null) {
+            SlotInfo s = b.pick(null, excludedSlotIds);
+            if (s != null) {
+                return s;
+            }
+            // 看板里还有号但这一步挑不到（全在同一批被排除的号段上）：交给兜底，不要直接判没号
+        }
         return pick(null, excludedSlotIds);
     }
 
@@ -241,7 +279,62 @@ public final class MasterDataService {
      * 这里宁可让他等补号，也不把人和科室拆开。
      */
     public SlotInfo nextSlot(long deptId, java.util.Set<Long> excludedSlotIds) {
+        OpdDayBoard b = board;
+        if (b != null) {
+            SlotInfo s = b.pick(deptId, excludedSlotIds);
+            if (s != null) {
+                return s;
+            }
+        }
         return pick(deptId, excludedSlotIds);
+    }
+
+    /** 挂号成功：把这一次记到看板的班次/号段上，下一次分配就知道这里已经有人了。 */
+    public void commitSlot(SlotInfo slot) {
+        OpdDayBoard b = board;
+        if (b != null) {
+            b.commit(slot);
+        }
+    }
+
+    /** 这次挂号的来源：窗口 / 自助机 / 网上 / 预约（预约看板的数据口径靠它）。 */
+    public int registSource(SlotInfo slot) {
+        OpdDayBoard b = board;
+        return b == null ? 1 : b.registSource(slot);
+    }
+
+    /** 当天门诊的目标号量：并发按它配，不再写死 42 个线程跑不满号源。 */
+    public int boardQuota() {
+        OpdDayBoard b = board;
+        return b == null ? 0 : b.quotaTotal();
+    }
+
+    /** 当班看板快照（观察台用）。 */
+    public java.util.Map<String, Object> boardStats() {
+        OpdDayBoard b = board;
+        return b == null ? java.util.Map.of() : b.stats();
+    }
+
+    /** 科室 → 当天班次数（开诊就绪清单用）。 */
+    public java.util.Map<Long, Integer> deptUnitCounts() {
+        OpdDayBoard b = board;
+        return b == null ? java.util.Map.of() : b.deptUnitCounts();
+    }
+
+    /** 科室 → 排了诊室的班次数。 */
+    public java.util.Map<Long, Integer> deptRoomCounts() {
+        OpdDayBoard b = board;
+        return b == null ? java.util.Map.of() : b.deptRoomCounts();
+    }
+
+    /**
+     * 只对「今天真能签到」的科室放号。
+     *
+     * <p>分诊护士排班没排到人的科室，挂号会挂成、签到会卡死；宁可今天这个科不接诊。
+     */
+    public int restrictDepts(java.util.Collection<Long> deptIds) {
+        OpdDayBoard b = board;
+        return b == null ? 0 : b.retainDepts(deptIds);
     }
 
     private SlotInfo pick(Long deptId, java.util.Set<Long> excludedSlotIds) {
@@ -321,11 +414,30 @@ public final class MasterDataService {
         slots = keep;
     }
 
+    /** 约满时连排班一起带上：看板要把这个号段摘掉，否则下一个患者还会被分到同一个人身上。 */
+    public synchronized void markSlotFull(SlotInfo slot) {
+        if (slot == null) {
+            return;
+        }
+        OpdDayBoard b = board;
+        if (b != null) {
+            b.markFull(slot);
+        }
+        markSlotFull(slot.slotId());
+    }
+
     /**
      * 指定科室的可用号段：门诊输液这类「固定归口科室」的治疗单必须挂在本科室就诊上，
      * 否则护士开单会被 HIS 的科室数据范围拒（10014 是 data_scope=3）。
      */
     public SlotInfo nextSlotForDept(long deptId) {
+        OpdDayBoard b = board;
+        if (b != null) {
+            SlotInfo s = b.pickForDept(deptId);
+            if (s != null) {
+                return s;
+            }
+        }
         List<SlotInfo> match = new ArrayList<>();
         for (SlotInfo s : slots) {
             if (s.deptId() == deptId) {

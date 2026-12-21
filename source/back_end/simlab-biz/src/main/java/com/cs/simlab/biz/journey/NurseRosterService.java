@@ -141,12 +141,21 @@ public final class NurseRosterService {
 
     /** 同步跑（自动档与内部调用用），返回每个病区的结果。 */
     public Map<String, Object> run(Long wardId, Long deptId, int weeks, boolean audit, boolean file) {
+        return run(wardId, deptId, weeks, audit, file, false);
+    }
+
+    /**
+     * @param clinicOnly true 时只铺门诊单元（unitType=2），不碰病区夜班：门诊仿真按「今天哪些科室出诊」
+     *                   逐个补门诊周表，病区排班是另一套人力模型，顺手重排会打乱夜班连续性
+     */
+    public Map<String, Object> run(Long wardId, Long deptId, int weeks, boolean audit, boolean file,
+                                   boolean clinicOnly) {
         long t0 = System.currentTimeMillis();
         int weekCount = weeks <= 0 ? props.getNurseRoster().getWeeks() : weeks;
         Map<String, Object> renew = props.getNurseRoster().isRenewPost()
                 ? renewExpiringPosts(weekCount, deptId)
                 : Map.of("skipped", "renew-post 已关");
-        List<Unit> units = new ArrayList<>(loadWards(deptId, wardId));
+        List<Unit> units = new ArrayList<>(clinicOnly ? List.of() : loadWards(deptId, wardId));
         if (props.getNurseRoster().isClinicEnabled()) {
             units.addAll(loadClinicUnits(deptId));
         }
@@ -474,6 +483,12 @@ public final class NurseRosterService {
         List<Long> deptIds = new ArrayList<>(props.getNurseRoster().getClinicDeptIds());
         if (deptId != null) {
             deptIds.removeIf(d -> d.longValue() != deptId.longValue());
+            // 显式点名一个科室时，不再要求它出现在 clinic-dept-ids 清单里。
+            // 门诊仿真按「今天哪些科室出诊」逐个铺周表，出诊科室是 HIS 排班给的、会天天变；
+            // 配置清单跟不上时，表现就是大批科室有医生排班、门诊护理排班一片空白，分诊只能靠配置兜底。
+            if (deptId > 0 && !deptIds.contains(deptId)) {
+                deptIds.add(deptId);
+            }
         }
         List<Unit> out = new ArrayList<>();
         if (deptIds.isEmpty()) {

@@ -978,7 +978,7 @@ cs-sim:
     room-id: 8610000000000000008
     room-name: 心血管内科一诊室
     shift-id: 890000000000000003       # 全天门诊 08:00-17:00（全院通用班次）
-    total-source: 120
+    total-source: 20
     regist-fee: "5.00"
     diagnosis-fee: "10.00"
     low-water-source: 10
@@ -1070,7 +1070,7 @@ cs-sim:
             username: shenchunguo
             room-id: 8610000000000000001
             room-name: 呼吸内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580013
         name: 普通外科
         triage-username: qinjingna
@@ -1082,7 +1082,7 @@ cs-sim:
             username: xiaoweicai
             room-id: 8610000000000000029
             room-name: 普通外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580022
         name: 妇科
         triage-username: wangwenqing
@@ -1094,7 +1094,7 @@ cs-sim:
             username: xuxiuyun
             room-id: 8610000000000000052
             room-name: 妇科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580026
         name: 小儿内科
         triage-username: wenmengxia
@@ -1106,7 +1106,7 @@ cs-sim:
             username: xiangyaoli
             room-id: 8610000000000000062
             room-name: 小儿内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580030
         name: 眼科
         triage-username: momeinan
@@ -1118,7 +1118,7 @@ cs-sim:
             username: guozhangfeng
             room-id: 8610000000000000071
             room-name: 眼科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580053
         name: 中医内科
         triage-username: mayayun
@@ -1130,7 +1130,7 @@ cs-sim:
             username: xieshaojing
             room-id: 8610000000000000093
             room-name: 中医内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580064
         name: 精神科门诊
         triage-username: longzhen
@@ -1142,7 +1142,7 @@ cs-sim:
             username: shiaifen
             room-id: 8610000000000000103
             room-name: 精神科门诊一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580004
         name: 消化内科
         triage-username: jiangjingjing
@@ -1154,7 +1154,7 @@ cs-sim:
             username: wenyuhai
             room-id: 8610000000000000005
             room-name: 消化内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580014
         name: 骨科
         triage-username: dongjingjuan
@@ -1166,7 +1166,7 @@ cs-sim:
             username: dujinrong
             room-id: 8610000000000000033
             room-name: 骨科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580023
         name: 产科
         triage-username: zengjingting
@@ -1178,7 +1178,7 @@ cs-sim:
             username: hulishan
             room-id: 8610000000000000055
             room-name: 产科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580027
         name: 小儿外科
         triage-username: qiuxiaorong
@@ -1190,7 +1190,7 @@ cs-sim:
             username: qianyunyuan
             room-id: 8610000000000000065
             room-name: 小儿外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580031
         name: 耳鼻喉科
         triage-username: yangfangyuan
@@ -1202,7 +1202,7 @@ cs-sim:
             username: chenqiuxin
             room-id: 8610000000000000074
             room-name: 耳鼻喉科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580054
         name: 中医骨伤科
         triage-username: ludanwei
@@ -1214,7 +1214,7 @@ cs-sim:
             username: zhengjinxue
             room-id: 8610000000000000095
             room-name: 中医骨伤科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580065
         name: 临床心理科
         triage-username: xiaxiaofeng
@@ -1226,7 +1226,7 @@ cs-sim:
             username: heyougui
             room-id: 8610000000000000105
             room-name: 临床心理科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580005
         name: 心血管内科
         triage-username: kangqindan
@@ -1238,7 +1238,7 @@ cs-sim:
             username: shizhiqing
             room-id: 8610000000000000008
             room-name: 心血管内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580015
         name: 神经外科
         triage-username: shenhuidan
@@ -1250,7 +1250,7 @@ cs-sim:
             username: xiejiancheng
             room-id: 8610000000000000036
             room-name: 神经外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580024
         name: 生殖医学中心
         triage-username: huangjienan
@@ -1262,7 +1262,7 @@ cs-sim:
             username: longyaoyong
             room-id: 8610000000000000058
             room-name: 生殖医学中心一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580028
         name: 新生儿科
         triage-username: wanyurong
@@ -1274,7 +1274,7 @@ cs-sim:
             username: fengjianfu
             room-id: 8610000000000000067
             room-name: 新生儿科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580032
         name: 口腔科
         triage-username: panyalan
@@ -1286,7 +1286,7 @@ cs-sim:
             username: qiuzhisheng
             room-id: 8610000000000000076
             room-name: 口腔科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580055
         name: 针灸推拿科
         triage-username: suzhi
@@ -1298,7 +1298,7 @@ cs-sim:
             username: yelanping
             room-id: 8610000000000000097
             room-name: 针灸推拿科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580066
         name: 睡眠医学中心
         triage-username: dongyuanni
@@ -1310,7 +1310,7 @@ cs-sim:
             username: tanlanhua
             room-id: 8610000000000000107
             room-name: 睡眠医学中心一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580070
         name: 肝病科
         triage-username: maqianqin
@@ -1322,7 +1322,7 @@ cs-sim:
             username: yuxingfeng
             room-id: 8610000000000000113
             room-name: 肝病科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580006
         name: 神经内科
         triage-username: jinyingwei
@@ -1334,7 +1334,7 @@ cs-sim:
             username: nijintang
             room-id: 8610000000000000012
             room-name: 神经内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580016
         name: 心胸外科
         triage-username: xuruiyang
@@ -1346,7 +1346,7 @@ cs-sim:
             username: liaoyucheng
             room-id: 8610000000000000038
             room-name: 心胸外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580033
         name: 皮肤科
         triage-username: shiyun
@@ -1358,7 +1358,7 @@ cs-sim:
             username: renweizheng
             room-id: 8610000000000000079
             room-name: 皮肤科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580056
         name: 中医妇科
         triage-username: rongdanqing
@@ -1370,7 +1370,7 @@ cs-sim:
             username: kangdingming
             room-id: 8610000000000000099
             room-name: 中医妇科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580089
         name: 产前诊断中心
         triage-username: yinderan
@@ -1382,7 +1382,7 @@ cs-sim:
             username: kangqiuyuan
             room-id: 8610000000000000060
             room-name: 产前诊断中心一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580090
         name: 儿童保健科
         triage-username: cuixiaolin
@@ -1394,7 +1394,7 @@ cs-sim:
             username: huangjianping
             room-id: 8610000000000000069
             room-name: 儿童保健科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580007
         name: 内分泌科
         triage-username: luojingyu
@@ -1406,7 +1406,7 @@ cs-sim:
             username: yangzhangxiang
             room-id: 8610000000000000015
             room-name: 内分泌科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580017
         name: 泌尿外科
         triage-username: yangminni
@@ -1418,7 +1418,7 @@ cs-sim:
             username: xiaochunzhi
             room-id: 8610000000000000040
             room-name: 泌尿外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580057
         name: 中医儿科
         triage-username: wangyanna
@@ -1430,7 +1430,7 @@ cs-sim:
             username: qianzhanghai
             room-id: 8610000000000000101
             room-name: 中医儿科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580091
         name: 医疗美容科
         triage-username: guoyingyan
@@ -1442,7 +1442,7 @@ cs-sim:
             username: lvfutang
             room-id: 8610000000000000081
             room-name: 医疗美容科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580008
         name: 肾内科
         triage-username: shenxiaomei
@@ -1454,7 +1454,7 @@ cs-sim:
             username: guojinsheng
             room-id: 8610000000000000018
             room-name: 肾内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580018
         name: 烧伤整形外科
         triage-username: pengjun
@@ -1466,7 +1466,7 @@ cs-sim:
             username: luodeyong
             room-id: 8610000000000000042
             room-name: 烧伤整形外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580009
         name: 血液内科
         triage-username: dongpingyu
@@ -1478,7 +1478,7 @@ cs-sim:
             username: lvlibang
             room-id: 8610000000000000020
             room-name: 血液内科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580019
         name: 血管外科
         triage-username: humingwen
@@ -1490,7 +1490,7 @@ cs-sim:
             username: yanjibang
             room-id: 8610000000000000044
             room-name: 血管外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580010
         name: 风湿免疫科
         triage-username: moleini
@@ -1502,7 +1502,7 @@ cs-sim:
             username: hurongbang
             room-id: 8610000000000000022
             room-name: 风湿免疫科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580020
         name: 肝胆外科
         triage-username: hemengyi
@@ -1514,7 +1514,7 @@ cs-sim:
             username: xubaoxin
             room-id: 8610000000000000046
             room-name: 肝胆外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580011
         name: 老年病科
         triage-username: yuyanting
@@ -1526,7 +1526,7 @@ cs-sim:
             username: qianguisheng
             room-id: 8610000000000000024
             room-name: 老年病科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580087
         name: 甲乳外科
         triage-username: dengyingqi
@@ -1538,7 +1538,7 @@ cs-sim:
             username: cuijinjun
             room-id: 8610000000000000048
             room-name: 甲乳外科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580086
         name: 全科医学科
         triage-username: hehongying
@@ -1550,7 +1550,7 @@ cs-sim:
             username: fengyurong
             room-id: 8610000000000000026
             room-name: 全科医学科一诊室
-            total-source: 120
+            total-source: 20
       - id: 19580088
         name: 肛肠外科
         triage-username: duyuxia
@@ -1562,7 +1562,7 @@ cs-sim:
             username: yuzhiming
             room-id: 8610000000000000050
             room-name: 肛肠外科一诊室
-            total-source: 120
+            total-source: 20
 
     # 药品必须给全名：药房库存只按药名过滤，编号对不上批次就补错药
     drug-id: 74

@@ -215,16 +215,30 @@ public final class ScheduleSeeder {
         return out;
     }
 
-    /** 号源打满时按「加号」补能：加号走的就是 HIS 的加号接口，号段余量同步摊开并留痕。 */
+    /**
+     * 号源打满时按「加号」补能：加号走的就是 HIS 的加号接口，号段余量同步摊开并留痕。
+     *
+     * <p>加号不是第二套号源：HIS 按诊次卡上限（半天 20 / 全天 40），加号只能在余量里加。
+     * 已经放到上限的班次直接跳过——补不进去是正常结果，不该每轮都刷一条失败日志；
+     * 真要更多患者，走的是「多排医生 / 多开一个班次」，不是把一个人的号堆到 100 个。
+     */
     public synchronized boolean topUpSource(RoleSession scheduler, RoleSession reader, LocalDate date) {
         int added = 0;
+        int capped = 0;
         for (Plan p : plans()) {
-            long id = findSchedule(reader, p.deptId(), date, p.doctorId()).id();
+            Found existing = findSchedule(reader, p.deptId(), date, p.doctorId());
+            long id = existing.id();
             if (id <= 0) {
                 continue;
             }
-            // 单次加号上限 50（HIS 校验），补能按上限加，多补几次没有副作用
-            int num = p.totalSource() <= 0 ? 50 : Math.min(50, p.totalSource());
+            int cap = sourceCapOf();
+            int headroom = cap - Math.max(existing.totalSource(), 0);
+            if (headroom <= 0) {
+                capped++;
+                continue;
+            }
+            // 一次别加满：按该医生一个班次的量补，仍受余量夹取
+            int num = Math.min(headroom, Math.max(1, p.totalSource()));
             ObjectNode body = http.mapper().createObjectNode();
             body.put("scheduleId", id);
             body.put("addNum", num);
@@ -237,9 +251,19 @@ public final class ScheduleSeeder {
             }
         }
         if (added > 0) {
-            log.info("当日号源不足，按加号补入 {} 个号源", added);
+            log.info("当日号源不足，按加号补入 {} 个号源（{} 个班次已在上限）", added, capped);
+        } else if (capped > 0) {
+            log.info("当日号源已全部放到班次上限（{} 个班次），需靠多排医生/多开班次扩容", capped);
         }
         return added > 0;
+    }
+
+    /**
+     * 一条排班的号源上限：恒定 20（与 HIS 侧 OpdSourceQuota.PER_SHIFT_MAX 同口径：一条排班 = 一个出诊诊次）。
+     * 跟班次时长无关——全天班也是 20，一天要 40 就得排上午 + 下午两条。
+     */
+    private int sourceCapOf() {
+        return 20;
     }
 
     /** 幂等：已有当天同科室同医生的排班就复用，不会重复写库。 */
@@ -337,8 +361,7 @@ public final class ScheduleSeeder {
                         continue;
                     }
                     Duty variant = new Duty(d.plan(), v.shiftId(), v.start(), v.end(),
-                            v.shiftId() == SHIFT_FULL ? d.plan().totalSource()
-                                    : Math.max(20, d.plan().totalSource() / 2),
+                            d.plan().totalSource(),
                             room.id(), room.name());
                     int outcome = seedOne(scheduler, outpatient, reader, date, variant, busy);
                     if (outcome == SEED_OK) {
@@ -416,7 +439,7 @@ public final class ScheduleSeeder {
                     Plan p = new Plan(deptId, deptName, doc.id(), doc.name(),
                             room.id(), room.name(), d.plan().totalSource());
                     Duty variant = new Duty(p, v.shiftId(), v.start(), v.end(),
-                            v.shiftId() == SHIFT_FULL ? p.totalSource() : Math.max(20, p.totalSource() / 2),
+                            p.totalSource(),
                             room.id(), room.name());
                     if (seedOne(scheduler, outpatient, reader, date, variant, busy) == SEED_OK) {
                         used.add(doc.id());
@@ -467,19 +490,22 @@ public final class ScheduleSeeder {
         return docs;
     }
 
-    /** 一个出诊单元的候选班次（首选班次 + 上午/下午/全天），去重后按顺序试。 */
+    /** 一个出诊单元的候选班次（上午/下午两个诊次），去重后按顺序试。全天班不再作为候选：
+     * 号源口径是「一条排班 = 一个诊次 = 20」，全天 40 必须落成上午 + 下午两条行。 */
     private record Variant(long shiftId, String start, String end) {
     }
 
     private List<Variant> variantsOf(Duty d) {
         List<Variant> out = new ArrayList<>(4);
         java.util.Set<Long> seen = new java.util.LinkedHashSet<>();
-        for (long shiftId : new long[]{d.shiftId(), SHIFT_AM, SHIFT_PM, SHIFT_FULL}) {
-            if (shiftId <= 0 || !seen.add(shiftId)) {
+        // 计划里的全天班（或取不到班次）一律折成上午，进而由下面补上下午
+        long primary = d.shiftId() == SHIFT_FULL || d.shiftId() <= 0 ? SHIFT_AM : d.shiftId();
+        for (long shiftId : new long[]{primary, SHIFT_AM, SHIFT_PM}) {
+            if (shiftId == SHIFT_FULL || !seen.add(shiftId)) {
                 continue;
             }
             String start = shiftId == SHIFT_PM ? "14:00" : "08:00";
-            String end = shiftId == SHIFT_AM ? "12:00" : shiftId == SHIFT_PM ? "17:30" : "17:00";
+            String end = shiftId == SHIFT_PM ? "17:30" : "12:00";
             out.add(new Variant(shiftId, start, end));
         }
         return out;
@@ -596,15 +622,15 @@ public final class ScheduleSeeder {
             List<Duty> list = new ArrayList<>();
             for (int i = 0; i < count; i++) {
                 Plan p = docs.get((offset + i) % n);
-                int shiftIdx = Math.floorMod(day + i, 3);
-                long shift = switch (shiftIdx) {
-                    case 0 -> SHIFT_AM;
-                    case 1 -> SHIFT_PM;
-                    default -> SHIFT_FULL;
-                };
+                // 只排上午/下午两个诊次，不再排「全天门诊」一条：真实门诊按诊次出号，
+                // 一条全天班放 40 号在挂号看板上就是一个医生一天 40 个号全挤在同一条行里，
+                // 上午/下午的余量分不开，加号也没法按时段控制。
+                long shift = Math.floorMod(day + i, 2) == 0 ? SHIFT_AM : SHIFT_PM;
                 String start = shift == SHIFT_PM ? "14:00" : "08:00";
-                String end = shift == SHIFT_AM ? "12:00" : shift == SHIFT_PM ? "17:30" : "17:00";
-                int source = shift == SHIFT_FULL ? p.totalSource() : Math.max(20, p.totalSource() / 2);
+                String end = shift == SHIFT_PM ? "17:30" : "12:00";
+                // 配置里的 total-source 是**一条排班（一个诊次）**的号源数（20，15 分钟一个患者）。
+                // 一个医生一天最多两条（上午 + 下午）= 40，不许再乘倍。
+                int source = p.totalSource();
                 Room room = rooms.isEmpty() ? new Room(p.roomId(), p.roomName())
                         : rooms.get(i % rooms.size());
                 list.add(new Duty(p, shift, start, end, source, room.id(), room.name()));
@@ -744,7 +770,7 @@ public final class ScheduleSeeder {
             }
         }
         log.warn("查当天排班失败（候选账号均无权限）：科室 {} 医生 {}", deptId, doctorId);
-        return new Found(-1, 0);
+        return new Found(-1, 0, 0, "", "");
     }
 
     /** 单次查询：200 时返回找到的排班（id=0 表示当天没有班）；非 200 返回 null。 */
@@ -761,21 +787,22 @@ public final class ScheduleSeeder {
             log.debug("查排班 {} 失败：{} {}", reader.realName(), r.bizCode(), r.message());
             return null;
         }
-        Found hit = new Found(0, 0);
+        Found hit = new Found(0, 0, 0, "", "");
         for (JsonNode n : r.data()) {
             long id = n.path("id").asLong();
             long doc = n.path("doctorId").asLong();
             if (doctorId > 0 ? doc == doctorId : doc == props.getJourney().getDoctorId()) {
                 if (id > hit.id()) {
-                    hit = new Found(id, n.path("publishStatus").asInt(0));
+                    hit = new Found(id, n.path("publishStatus").asInt(0), n.path("totalSource").asInt(0),
+                            n.path("startTime").asText(""), n.path("endTime").asText(""));
                 }
             }
         }
         return hit;
     }
 
-    /** 排班主键 + 发布状态（1-待审核 2-已发布）。 */
-    private record Found(long id, int publishStatus) {
+    /** 排班主键 + 发布状态（1-待审核 2-已发布）+ 已放号源与班次窗口，补号时要靠它们判还能不能再加。 */
+    private record Found(long id, int publishStatus, int totalSource, String startTime, String endTime) {
         boolean published() {
             return publishStatus == 2;
         }

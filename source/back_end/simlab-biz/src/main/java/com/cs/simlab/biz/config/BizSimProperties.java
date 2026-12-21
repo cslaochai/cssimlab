@@ -784,8 +784,8 @@ public class BizSimProperties {
         private String roomName = "消化内科一诊室";
         /** 班次：默认全天门诊 08:00-17:00。 */
         private Long shiftId = 890000000000000003L;
-        /** 每个新排班放多少号。 */
-        private int totalSource = 60;
+        /** 每个新排班放多少号：**一个半天**的量（上午 20 / 下午 20），全天班自动按 2 个半天 = 40 算。 */
+        private int totalSource = 20;
         private String registFee = "5.00";
         private String diagnosisFee = "10.00";
         /** 可用号源少于这个数才补排班，避免每次启动都写库。 */

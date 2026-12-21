@@ -55,13 +55,14 @@ public final class ArchiveScenarios {
         this.codeTaskLimit = Math.max(1, codeTaskLimit);
     }
 
-    /** 一轮造数：四段各自记账，缺岗位只少那一段，不影响其它段。 */
+    /** 一轮造数：五段各自记账，缺岗位只少那一段，不影响其它段。 */
     public Map<String, Object> runAll() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("archive", archiveBacklog());
         out.put("coding", codingPool());
         out.put("report", statReport());
         out.put("handover", handover());
+        out.put("borrow", borrowLog());
         return out;
     }
 
@@ -347,6 +348,111 @@ public final class ArchiveScenarios {
         add(out, "急诊交班", ok, ok ? "已交班 " + count + " 人 → " + taker.path("empName").asText("")
                 : save.message());
         return out;
+    }
+
+    // ── 病案借阅/复印：申请 → 病案室复核 → 借出 → 归还 ──────────────
+
+    /**
+     * 借阅复印台账造数：借阅单走「申请 → 病案室复核 → 借出 → 归还」，复印单走「申请 → 复核 → 已复印」。
+     *
+     * <p>只有病案质控员（10026）同时持有 {@code emr:archiveBorrow:add|edit}，核准节点也是 {@code role:10026}，
+     * 所以申请人与复核人只能都落这个岗位——这是 HIS 权限设计的现状，不是仿真偷懒。
+     * 复核走统一待办 {@code /workflow/runtime/approve}，与真人点「通过」是同一条流程。
+     */
+    private List<Map<String, Object>> borrowLog() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        RoleSession op = pool.one("coder");
+        if (op == null) {
+            add(out, "借阅复印", false, "没有病案质控员岗位（10026），跳过借阅复印造数");
+            return out;
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("pageNum", 1);
+        q.put("pageSize", 100);
+        CallResult ledger = http.post("/charge/archiveBorrow/listPage", op.token(), q.toString());
+        if (ledger.bizCode() != 200) {
+            add(out, "借阅复印", false, "借阅台账读取失败：" + ledger.message());
+            return out;
+        }
+        int existing = ledger.data().path("total").asInt(ledger.data().path("records").size());
+        if (existing >= 6) {
+            add(out, "借阅复印", true, "台账已有 " + existing + " 张单（含在办与已归还），本轮不重复申请");
+            return out;
+        }
+        ObjectNode aq = http.mapper().createObjectNode();
+        aq.put("archiveStatus", 2);
+        aq.put("pageNum", 1);
+        aq.put("pageSize", 4);
+        CallResult arcs = http.post("/charge/archive/listPage", op.token(), aq.toString());
+        if (arcs.bizCode() != 200) {
+            add(out, "借阅复印", false, "已归档病案读取失败：" + arcs.message());
+            return out;
+        }
+        // 用途按真实借阅理由取：医保核查、质量评审、司法取证、患者复印
+        String[] purposes = {"医保飞行检查抽查病历", "医疗质量评审调阅", "司法取证调阅（律师函）", "患者复印出院记录"};
+        int applied = 0;
+        long firstLendId = 0;
+        int idx = 0;
+        for (JsonNode row : arcs.data().path("records")) {
+            long archiveId = row.path("id").asLong();
+            if (archiveId <= 0 || idx >= purposes.length) {
+                continue;
+            }
+            int type = idx < 3 ? 1 : 2;
+            ObjectNode b = http.mapper().createObjectNode();
+            b.put("archiveId", archiveId);
+            b.put("borrowType", type);
+            b.put("purpose", purposes[idx]);
+            if (type == 1) {
+                b.put("expectReturnDate", LocalDate.now().plusDays(7).toString());
+            }
+            CallResult ap = http.post("/charge/archiveBorrow/apply", op.token(), b.toString());
+            idx++;
+            if (ap.bizCode() != 200) {
+                add(out, "申请" + (type == 1 ? "借阅" : "复印") + " " + row.path("archiveNo").asText(""), false, ap.message());
+                continue;
+            }
+            long id = ap.data().path("id").asLong(0);
+            applied++;
+            boolean approved = approveBorrow(op, String.valueOf(id), out, type == 1 ? "借阅" : "复印");
+            if (approved && type == 1 && firstLendId == 0) {
+                firstLendId = id;
+            }
+        }
+        // 借出的头一张过两天还回来：让「已归还」也有一条真实流转记录
+        if (firstLendId > 0) {
+            CallResult back = http.post("/charge/archiveBorrow/giveBack?id=" + firstLendId, op.token(), "{}");
+            add(out, "借阅归还", back.bizCode() == 200,
+                    back.bizCode() == 200 ? "借阅单 " + firstLendId + " 已登记归还" : back.message());
+        }
+        add(out, "借阅复印", applied > 0, "本轮新申请 " + applied + " 张（复核走统一待办）");
+        return out;
+    }
+
+    /** 在病案质控员自己的统一待办里找到这张单并点通过；找不到就留作待审核，别硬造状态。 */
+    private boolean approveBorrow(RoleSession op, String bizId, List<Map<String, Object>> out, String kind) {
+        for (int page = 1; page <= 2; page++) {
+            CallResult tasks = http.get("/workflow/runtime/listMyTasks?pageNum=" + page + "&pageSize=100", op.token());
+            if (tasks.bizCode() != 200) {
+                add(out, kind + "复核 " + bizId, false, "待办读取失败：" + tasks.message());
+                return false;
+            }
+            for (JsonNode t : tasks.data().path("records")) {
+                if (!bizId.equals(t.path("businessId").asText(""))) {
+                    continue;
+                }
+                CallResult r = http.post("/workflow/runtime/approve", op.token(),
+                        "{\"taskId\":" + t.path("taskId").asLong() + ",\"message\":\"仿真实验室：病案室复核，用途合规\"}");
+                boolean ok = r.bizCode() == 200;
+                add(out, kind + "复核 " + bizId, ok, ok ? "病案室复核通过" : r.message());
+                return ok;
+            }
+            if (tasks.data().path("records").size() < 100) {
+                break;
+            }
+        }
+        add(out, kind + "复核 " + bizId, false, "统一待办里暂未出现该单，留在待审核");
+        return false;
     }
 
     private static void add(List<Map<String, Object>> out, String name, boolean ok, String detail) {

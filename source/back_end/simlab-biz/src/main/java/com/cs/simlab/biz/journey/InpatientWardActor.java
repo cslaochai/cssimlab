@@ -738,9 +738,13 @@ public final class InpatientWardActor {
         if (cashier == null || registrar == null || doctor == null) {
             return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
         }
+        // 病案首页只写主诊断等于废首页：CC/MCC 只从其他诊断判，缺了它订单只进基础组、清单报盘也没有 CC/MCC 段。
+        // 结算前补齐（首页在院期间可改，归档后不可改），失败只留痕不阻断出院。
+        WardCaseCoding.writeQuietly(http, doctor, ctx.admissionId,
+                WardCaseCoding.plan(ctx.diagnosisCode, ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays),
+                ctx.admitAt());
         ObjectNode settle = http.mapper().createObjectNode();
-        settle.put("admissionId", ctx.admissionId);
-        settle.put("settleMode", ctx.insured ? 2 : 1);
+        settle.put("admissionId", ctx.admissionId);        settle.put("settleMode", ctx.insured ? 2 : 1);
         settle.put("remark", "仿真：出院前一次性结清");
         CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
         if (s.bizCode() != 200) {

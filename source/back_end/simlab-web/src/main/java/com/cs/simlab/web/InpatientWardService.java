@@ -10,6 +10,7 @@ import com.cs.simlab.biz.journey.InpatientWardActor.WardContext;
 import com.cs.simlab.biz.journey.PathwayPlan;
 import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
+import com.cs.simlab.biz.journey.WardCaseCoding;
 import com.cs.simlab.biz.journey.WardDayCharge;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
@@ -735,9 +736,100 @@ public class InpatientWardService {
         persist.bumpDaily(BIZ, ok ? "ok" : "bizError", 1, null);
     }
 
+    /**
+     * 病案首页「其他诊断 + 手术操作」补数：扫在院住院单，缺其他诊断的自带 1~2 条 CC/MCC 与对应术式。
+     *
+     * <p>为什么要有这个口子：状态机从本轮起会在出院结算前造这份数据，但在院那批存量住院单
+     * 首页只有主诊断，DRG 恒落基础组、医保清单报盘也没有 CC/MCC 段。
+     * 只补在院单：出院后首页已归档（saveSummary 直接拒），历史单据按归档口径不回写。
+     * 它是一次性补历史，不是日常链路——观察台不暴露按钮，只在 IDE/直连联调时手动跑一轮。
+     *
+     * <p>已有其他诊断的不占本次名额：否则重复调用永远停在同一批已补齐的单子上。
+     *
+     * @param limit 本次最多扫多少张住院单（0 取 50，上限 500）：每张都要读一次首页详情，别一口吃下全院
+     */
+    public synchronized Map<String, Object> caseCodingSweep(int limit) {
+        RolePool pool = ensureActor();
+        if (pool == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.one("cashier");
+        }
+        if (reader == null) {
+            return Map.of("skipped", "无只读会话（admin/收费员）");
+        }
+        int max = limit <= 0 ? 50 : Math.min(limit, 500);
+        int scanned = 0;   // 真正尝试写数的（已有其他诊断的不占名额，否则第二遍永远停在同一批人身上）
+        int already = 0;   // 首页已经造过，跳过
+        int filled = 0;
+        int skipped = 0;
+        List<String> reasons = new ArrayList<>();
+        for (int pageNum = 1; pageNum <= 60 && scanned < max; pageNum++) {
+            CallResult r = http.get("/patient/inpatient/listPage?admitStatus=0&pageNum=" + pageNum
+                    + "&pageSize=100", reader.token());
+            if (r.bizCode() != 200) {
+                reasons.add("在院列表第 " + pageNum + " 页读取失败：" + r.message());
+                break;
+            }
+            JsonNode records = r.data().path("records");
+            if (!records.isArray() || records.isEmpty()) {
+                break;
+            }
+            for (JsonNode n : records) {
+                if (scanned >= max) {
+                    break;
+                }
+                long admissionId = n.path("admissionId").asLong(0);
+                long deptId = n.path("deptId").asLong(0);
+                int age = n.path("age").asInt(-1);
+                if (admissionId <= 0) {
+                    continue;
+                }
+                // 病案首页写入口按岗位收口到执业医师/科主任，且只能写本科室患者：按患者科室取医生
+                RoleSession doctor = deptId > 0 ? pool.loginDoctorForDept(deptId) : null;
+                if (doctor == null) {
+                    doctor = pool.one("doctor");
+                }
+                if (doctor == null) {
+                    skipped++;
+                    continue;
+                }
+                String err;
+                try {
+                    err = WardCaseCoding.writeForAdmission(http, doctor, admissionId, age < 0 ? -1 : age * 365);
+                } catch (Exception e) {
+                    err = "异常：" + e.getMessage();
+                }
+                if (err == null) {
+                    scanned++;
+                    filled++;
+                } else if (err.contains("已有其他诊断")) {
+                    already++;
+                } else {
+                    scanned++;
+                    skipped++;
+                    if (!err.contains("无可用合并症")
+                            && !err.contains("无主要诊断") && reasons.size() < 10) {
+                        reasons.add(admissionId + " " + err);
+                    }
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("scanned", scanned);
+        out.put("filled", filled);
+        out.put("already", already);
+        out.put("skipped", skipped);
+        out.put("failures", reasons);
+        log.info("[ward] 病案首页其他诊断/手术补数：尝试 {} 张，补齐 {} 张，已造过 {} 张，跳过 {} 张",
+                scanned, filled, already, skipped);
+        return out;
+    }
+
     /** 看板状态：在院仿真患者列表 + 本轮汇总。 */
-    public Map<String, Object> statusMap() {
-        Map<String, Object> m = new LinkedHashMap<>();
+    public Map<String, Object> statusMap() {        Map<String, Object> m = new LinkedHashMap<>();
         m.put("enabled", props.getInpatientWard().isEnabled());
         m.put("config", Map.of(
                 "maxInWard", props.getInpatientWard().getMaxInWard(),

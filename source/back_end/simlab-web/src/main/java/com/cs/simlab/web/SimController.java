@@ -556,6 +556,23 @@ public class SimController {
         return out;
     }
 
+    /**
+     * 病案首页「其他诊断 + 手术操作」补数：给存量住院单补 CC/MCC 与术式。
+     * 一次性补历史用，不接观察台按钮——日常由住院状态机在出院结算前自动造。
+     */
+    @PostMapping("/case-coding/sweep")
+    public Map<String, Object> caseCodingSweep(@RequestParam(defaultValue = "50") int limit) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", wardService.caseCodingSweep(limit));
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 营养科链路：只读看板（在跑什么、今天产了多少）。 */
     @GetMapping("/nutrition/status")
     public Map<String, Object> nutritionStatus() {

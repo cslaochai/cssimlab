@@ -1185,11 +1185,10 @@ public class IcuService {
         String existingName = null;
         if (d.bizCode() == 200 && d.data() != null) {
             for (JsonNode n : d.data().path("diagnoses")) {
-                String code = n.path("icdCode").asText("");
-                if (n.path("diagType").asInt(0) == 1 && (code.startsWith("J18") || code.startsWith("I50")
-                        || code.startsWith("S72") || code.startsWith("J96") || code.startsWith("I61")
-                        || code.startsWith("K85") || code.startsWith("A41") || code.startsWith("J44")
-                        || code.startsWith("I63") || code.startsWith("S09"))) {
+                // 首页已经有人下过主诊断就绝不再写：summary/save 是整表替换语义，
+                // 只发一条主诊断会把同批的其他诊断（CC/MCC）一起洗掉，还会造出多条 diag_type=1
+                // —— 病案首页「主诊断唯一」当场破掉，清单报盘必退。
+                if (n.path("diagType").asInt(0) == 1 && !n.path("icdCode").asText("").isBlank()) {
                     return null;
                 }
                 if (n.path("diagType").asInt(0) == 1 && !n.path("icdName").asText("").isBlank()) {
@@ -1233,9 +1232,10 @@ public class IcuService {
         } else if (diagName.contains("多发伤") || diagName.contains("创伤")) {
             icd = "S09.9";
         } else {
-            // 真兜不住才按心衰标准；名字加后缀是为了在病程/首页上能一眼看出是仿真按兜底口径评估的
+            // 真兜不住才按心衰标准评估；名称必须与编码同义，不能拼口径说明后缀
+            // （「脑膜瘤（按心力衰竭标准评估）」这种名字会被当成真实诊断上传医保，编码与名称对不上）
             icd = "I50.9";
-            diagName = diagName + "（按心力衰竭标准评估）";
+            diagName = "心力衰竭";
         }
         ObjectNode body = mapper.createObjectNode();
         body.put("admissionId", admissionId);

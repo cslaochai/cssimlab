@@ -221,8 +221,50 @@ public final class HisDbDirectory {
         }
     }
 
-    /** 唯一口径：在岗员工 × 有效期覆盖今天的岗位 × 启用角色 × 启用账号。 */
-    private static final String SQL = """
+    /** 术式名 → ICD-9-CM3 编码缓存（仿真按术式名造单，编码必须回 HIS 字典取，不能空着上报医保）。 */
+    private final Map<String, String> opCodeCache = new ConcurrentHashMap<>();
+
+    /**
+     * 按手术名称取 ICD-9-CM3 编码；取不到返回空串。
+     *
+     * <p>医保结算清单的 A07 规则（有手术治疗费用必须有手术编码）与 DRG 手术入组都靠这个码，
+     * 所以手术申请单建单时就得带上，等到收台回写首页就已经来不及了。
+     */
+    public String operationCodeByName(String operationName) {
+        if (!available() || operationName == null || operationName.isBlank()) {
+            return "";
+        }
+        String cached = opCodeCache.get(operationName);
+        if (cached != null) {
+            return cached;
+        }
+        String sql = """
+                SELECT op_code FROM sys_icd9cm3
+                WHERE op_name = ? AND del_flag = 0 AND status = 1
+                ORDER BY code_std DESC, id
+                LIMIT 1
+                """;
+        String code = "";
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, operationName.trim());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    code = rs.getString("op_code");
+                    if (code == null) {
+                        code = "";
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 手术字典取「{}」编码失败：{}", operationName, e.getMessage());
+            return "";
+        }
+        opCodeCache.put(operationName, code);
+        return code;
+    }
+
+    /** 唯一口径：在岗员工 × 有效期覆盖今天的岗位 × 启用角色 × 启用账号。 */    private static final String SQL = """
             SELECT u.user_name, u.real_name, u.last_login_time,
                    e.id AS emp_id, e.emp_name, e.emp_code, e.emp_type, e.gender,
                    p.dept_id, e.dept_name, r.role_code, p.is_primary

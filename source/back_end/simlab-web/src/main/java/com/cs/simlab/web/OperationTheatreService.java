@@ -67,85 +67,85 @@ public class OperationTheatreService {
      */
     private static final List<Template> TEMPLATES = List.of(
             // ── 普通外科 ──
-            new Template("腹腔镜胆囊切除术", 3, 2, 1, 80, 0, "胆囊结石伴慢性胆囊炎反复右上腹痛，结石直径>2cm，择期手术"),
-            new Template("腹股沟疝无张力修补术", 2, 1, 2, 55, 0, "右侧腹股沟斜疝，站立时包块坠入阴囊，影响日常活动"),
-            new Template("阑尾切除术", 2, 2, 2, 50, 0, "急性阑尾炎，右下腹压痛反跳痛，白细胞升高"),
-            new Template("甲状腺次全切除术", 3, 1, 1, 100, 0, "结节性甲状腺肿伴气管受压移位，保守观察无缩小"),
-            new Template("大隐静脉高位结扎剥脱术", 2, 1, 2, 65, 0, "左下肢大隐静脉曲张伴色素沉着，CEAP 分级 C4"),
-            new Template("体表肿物切除术", 1, 1, 4, 40, 0, "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
-            new Template("体表脓肿切开引流术", 1, 2, 4, 30, 0, "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
-            new Template("清创缝合术", 1, 2, 4, 35, 0, "皮肤软组织裂伤，需清创缝合，避免继发感染"),
-            new Template("腱鞘囊肿切除术", 1, 1, 4, 35, 0, "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
+            new Template("51.2300", "腹腔镜下胆囊切除术", 3, 2, 1, 80, 0, "胆囊结石伴慢性胆囊炎反复右上腹痛，结石直径>2cm，择期手术"),
+            new Template("53.0501", "单侧腹股沟疝无张力修补术", 2, 1, 2, 55, 0, "右侧腹股沟斜疝，站立时包块坠入阴囊，影响日常活动"),
+            new Template("47.0901", "阑尾切除术", 2, 2, 2, 50, 0, "急性阑尾炎，右下腹压痛反跳痛，白细胞升高"),
+            new Template("06.3900x004", "单侧甲状腺次全切除术", 3, 1, 1, 100, 0, "结节性甲状腺肿伴气管受压移位，保守观察无缩小"),
+            new Template("38.5903", "大隐静脉曲张剥脱术", 2, 1, 2, 65, 0, "左下肢大隐静脉曲张伴色素沉着，CEAP 分级 C4"),
+            new Template("86.3x03", "皮下组织病损切除术", 1, 1, 4, 40, 0, "体表良性肿物逐渐增大，影响活动且有感染风险，择期切除送病理"),
+            new Template("86.0400x011", "皮肤和皮下组织切开引流术", 1, 2, 4, 30, 0, "皮下脓肿形成，红肿热痛明显，保守治疗无效需切开引流"),
+            new Template("86.2201", "皮肤伤口切除性清创术", 1, 2, 4, 35, 0, "皮肤软组织裂伤，需清创缝合，避免继发感染"),
+            new Template("83.3101", "腱鞘囊肿切除术", 1, 1, 4, 35, 0, "腕部腱鞘囊肿进行性增大，压迫致手指麻木，保守治疗无效"),
             // ── 骨科 ──
-            new Template("股骨颈骨折闭合复位内固定术", 3, 2, 1, 90, 0, "右股骨颈骨折 Garden Ⅲ 型，伤前可独立行走"),
-            new Template("膝关节镜下半月板部分切除术", 3, 0, 2, 70, 0, "右膝内侧半月板撕裂，反复交锁，保守治疗无效"),
-            new Template("桡骨远端骨折切开复位内固定术", 2, 2, 3, 65, 0, "左桡骨远端粉碎性骨折，闭合复位后位置丢失"),
-            new Template("腰椎间盘髓核摘除术", 3, 1, 1, 110, 0, "L4/5 椎间盘突出，规范保守 6 周无效，下肢放射痛"),
-            new Template("人工全髋关节置换术", 4, 1, 1, 120, 0, "右髋骨关节炎Ⅳ期，静息痛影响睡眠，活动受限"),
-            new Template("拔甲术", 1, 1, 3, 25, 0, "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
+            new Template("79.3501", "股骨骨折切开复位内固定术", 3, 2, 1, 90, 0, "右股骨颈骨折 Garden Ⅲ 型，伤前可独立行走"),
+            new Template("80.6x03", "膝半月板部分切除术", 3, 0, 2, 70, 0, "右膝内侧半月板撕裂，反复交锁，保守治疗无效"),
+            new Template("78.5301", "桡骨内固定术", 2, 2, 3, 65, 0, "左桡骨远端粉碎性骨折，闭合复位后位置丢失"),
+            new Template("80.5109", "腰椎髓核切除术", 3, 1, 1, 110, 0, "L4/5 椎间盘突出，规范保守 6 周无效，下肢放射痛"),
+            new Template("81.5100", "全髋关节置换", 4, 1, 1, 120, 0, "右髋骨关节炎Ⅳ期，静息痛影响睡眠，活动受限"),
+            new Template("86.2300x005", "拔甲术", 1, 1, 3, 25, 0, "嵌甲反复甲沟感染，保守换药不愈，需拔甲引流"),
             // ── 肝胆外科 ──
-            new Template("胆总管切开取石＋T 管引流术", 4, 2, 1, 140, 0, "胆总管结石伴梗阻性黄疸，MRCP 证实结石嵌顿"),
-            new Template("肝囊肿开窗引流术", 3, 2, 1, 85, 0, "肝右叶巨大囊肿压迫邻近脏器，腹胀明显"),
-            new Template("经皮肝穿刺胆道引流术", 2, 1, 4, 45, 0, "梗阻性黄疸合并胆道感染，先行减黄控制感染"),
-            new Template("腹腔镜肝部分切除术", 4, 2, 1, 180, 0, "肝左外叶占位，影像提示恶性可能，需手术切除"),
-            new Template("深静脉穿刺置管术", 1, 1, 4, 25, 0, "长期静脉治疗，外周血管条件差，需中心静脉通路"),
+            new Template("51.4100x001", "胆总管切开取石术", 4, 2, 1, 140, 0, "胆总管结石伴梗阻性黄疸，MRCP 证实结石嵌顿"),
+            new Template("50.0x03", "腹腔镜下肝囊肿开窗引流术", 3, 2, 1, 85, 0, "肝右叶巨大囊肿压迫邻近脏器，腹胀明显"),
+            new Template("51.9800x012", "经皮肝穿刺胆管引流术", 2, 1, 4, 45, 0, "梗阻性黄疸合并胆道感染，先行减黄控制感染"),
+            new Template("50.2205", "腹腔镜下肝部分切除术", 4, 2, 1, 180, 0, "肝左外叶占位，影像提示恶性可能，需手术切除"),
+            new Template("38.9302", "颈内静脉穿刺中心静脉置管术", 1, 1, 4, 25, 0, "长期静脉治疗，外周血管条件差，需中心静脉通路"),
             // ── 泌尿外科 ──
-            new Template("经尿道前列腺电切术", 3, 0, 2, 90, 1, "前列腺增生伴反复尿潴留，药物控制不佳"),
-            new Template("输尿管镜下钬激光碎石取石术", 3, 0, 2, 60, 0, "左输尿管上段结石 1.2cm，伴肾积水"),
-            new Template("腹腔镜肾囊肿去顶减压术", 3, 1, 1, 75, 0, "右肾下极囊肿直径 8cm，腰部胀痛"),
-            new Template("睾丸鞘膜翻转术", 2, 1, 2, 45, 1, "左侧睾丸鞘膜积液进行性增大，坠胀不适"),
-            new Template("膀胱镜检查＋活检术", 2, 0, 4, 30, 0, "无痛性肉眼血尿待查，超声提示膀胱占位"),
-            new Template("包皮环切术", 1, 1, 1, 30, 1, "包茎反复感染，影响排尿与清洁，择期手术"),
+            new Template("60.2902", "经尿道前列腺切除术（TURP）", 3, 0, 2, 90, 1, "前列腺增生伴反复尿潴留，药物控制不佳"),
+            new Template("56.0x00x003", "经尿道输尿管镜输尿管取石术", 3, 0, 2, 60, 0, "左输尿管上段结石 1.2cm，伴肾积水"),
+            new Template("55.0106", "腹腔镜下肾囊肿去顶术", 3, 1, 1, 75, 0, "右肾下极囊肿直径 8cm，腰部胀痛"),
+            new Template("61.4904", "睾丸鞘膜翻转术", 2, 1, 2, 45, 1, "左侧睾丸鞘膜积液进行性增大，坠胀不适"),
+            new Template("57.3200x001", "膀胱镜检查", 2, 0, 4, 30, 0, "无痛性肉眼血尿待查，超声提示膀胱占位"),
+            new Template("64.0x00", "包皮环切术", 1, 1, 1, 30, 1, "包茎反复感染，影响排尿与清洁，择期手术"),
             // ── 甲乳外科 ──
-            new Template("乳腺癌改良根治术", 4, 2, 1, 150, 0, "右乳浸润性癌，穿刺病理证实，临床分期ⅡA"),
-            new Template("甲状腺全切除＋中央区淋巴结清扫术", 4, 1, 1, 120, 0, "甲状腺乳头状癌，BRAF 突变阳性，需根治性切除"),
-            new Template("乳腺区段切除＋冰冻活检术", 2, 1, 1, 60, 0, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
-            new Template("超声引导下乳腺旋切活检术", 2, 0, 4, 40, 0, "左乳多发小结节，最大 1.5cm，需微创活检"),
-            new Template("甲状腺腺叶切除＋喉返神经探查术", 3, 1, 1, 95, 0, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
+            new Template("85.2301", "乳腺部分切除术", 2, 1, 1, 60, 0, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
+            new Template("85.1200x001", "乳腺活检术", 2, 0, 4, 40, 0, "左乳多发小结节，最大 1.5cm，需微创活检"),
+            new Template("06.3100", "甲状腺病损切除术", 3, 1, 1, 95, 0, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
             // ── 心胸外科 ──
-            new Template("胸腔镜下肺大疱切除术", 3, 1, 1, 95, 0, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
-            new Template("胸腔镜下纵隔肿瘤切除术", 4, 1, 1, 150, 0, "前纵隔占位 4cm，考虑胸腺瘤，需手术切除"),
-            new Template("冠状动脉旁路移植术", 4, 1, 1, 210, 0, "三支病变，左主干狭窄 70%，药物与介入均不适合"),
-            new Template("心包穿刺置管引流术", 2, 1, 4, 40, 0, "中等量心包积液伴心包填塞先兆，需引流缓解"),
-            new Template("胸腔闭式引流术", 1, 2, 4, 50, 0, "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
+            new Template("32.2002", "胸腔镜下肺大疱切除术", 3, 1, 1, 95, 0, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
+            new Template("36.1300", "三根冠状动脉的(主动脉)冠状动脉旁路移植", 4, 1, 1, 210, 0, "三支病变，左主干狭窄 70%，药物与介入均不适合"),
+            new Template("37.0x00x002", "心包穿刺引流术", 2, 1, 4, 40, 0, "中等量心包积液伴心包填塞先兆，需引流缓解"),
+            new Template("34.0401", "胸腔闭式引流术", 1, 2, 4, 50, 0, "肺炎合并胸腔积液，抗感染治疗后积液不吸收，需引流减压并送检明确性质"),
             // ── 肛肠外科 ──
-            new Template("痔上黏膜环切钉合术", 2, 2, 2, 55, 0, "Ⅲ度内痔反复脱出需手托回纳，保守治疗无效"),
-            new Template("肛周脓肿切开引流术", 2, 2, 2, 40, 0, "肛周红肿热痛伴波动感，坐立不安，需急诊切开"),
-            new Template("肛瘘切开挂线术", 2, 2, 2, 50, 0, "低位单纯性肛瘘反复溢脓，括约肌功能良好"),
-            new Template("混合痔外剥内扎术", 2, 2, 2, 60, 0, "混合痔反复出血伴脱出，保守治疗半年无效"),
+            new Template("49.4900x003", "吻合器痔上黏膜环切术", 2, 2, 2, 55, 0, "Ⅲ度内痔反复脱出需手托回纳，保守治疗无效"),
+            new Template("49.0100x004", "肛周脓肿切开引流术", 2, 2, 2, 40, 0, "肛周红肿热痛伴波动感，坐立不安，需急诊切开"),
+            new Template("49.7301", "肛瘘挂线术", 2, 2, 2, 50, 0, "低位单纯性肛瘘反复溢脓，括约肌功能良好"),
+            new Template("49.4500x002", "混合痔外剥内扎治疗", 2, 2, 2, 60, 0, "混合痔反复出血伴脱出，保守治疗半年无效"),
             // ── 神经外科 ──
-            new Template("开颅血肿清除＋去骨瓣减压术", 4, 1, 1, 180, 0, "高血压脑出血 45ml，意识障碍进行性加重"),
-            new Template("慢性硬膜下血肿钻孔引流术", 3, 1, 4, 70, 0, "双侧慢性硬膜下血肿，头痛伴对侧肢体乏力"),
-            new Template("腰椎管减压＋内固定术", 4, 1, 1, 200, 0, "腰椎管狭窄伴间歇性跛行 200 米，影像证实压迫"),
-            new Template("脑室－腹腔分流术", 3, 1, 1, 90, 0, "交通性脑积水，进行性认知下降伴步态不稳"),
-            new Template("颅内动脉瘤夹闭术", 4, 1, 1, 220, 0, "前交通动脉瘤 6mm，形态不规则，破裂风险高"),
+            new Template("01.2408", "颅内血肿清除术", 4, 1, 1, 180, 0, "高血压脑出血 45ml，意识障碍进行性加重"),
+            new Template("01.3108", "硬脑膜下钻孔引流术", 3, 1, 4, 70, 0, "双侧慢性硬膜下血肿，头痛伴对侧肢体乏力"),
+            new Template("03.0900x010", "椎管减压术", 4, 1, 1, 200, 0, "腰椎管狭窄伴间歇性跛行 200 米，影像证实压迫"),
+            new Template("02.3400x002", "脑室-腹腔分流术", 3, 1, 1, 90, 0, "交通性脑积水，进行性认知下降伴步态不稳"),
+            new Template("39.5100", "钳夹动脉瘤", 4, 1, 1, 220, 0, "前交通动脉瘤 6mm，形态不规则，破裂风险高"),
             // ── 烧伤整形外科 ──
-            new Template("游离皮片移植术", 3, 2, 1, 110, 0, "右小腿深度烧伤创面 6%TBSA，肉芽创面需植皮"),
-            new Template("瘢痕切除＋局部皮瓣转移术", 3, 1, 1, 100, 0, "面部烧伤后瘢痕挛缩致下睑外翻，影响闭眼"),
-            new Template("皮肤软组织扩张器置入术", 2, 1, 1, 70, 0, "头皮瘢痕性秃发，需扩张正常头皮后修复"),
-            new Template("清创＋负压封闭引流术", 2, 2, 1, 60, 0, "左足糖尿病足溃疡深达肌腱，感染已控制需清创"),
+            new Template("86.6902", "中厚皮片移植术", 3, 2, 1, 110, 0, "右小腿深度烧伤创面 6%TBSA，肉芽创面需植皮"),
+            new Template("86.3x01", "皮肤瘢痕切除术", 3, 1, 1, 100, 0, "面部烧伤后瘢痕挛缩致下睑外翻，影响闭眼"),
+            new Template("86.9301", "皮肤扩张器植入术", 2, 1, 1, 70, 0, "头皮瘢痕性秃发，需扩张正常头皮后修复"),
+            new Template("86.0401", "创面封闭式负压引流术（VSD)", 2, 2, 1, 60, 0, "左足糖尿病足溃疡深达肌腱，感染已控制需清创"),
             // ── 血管外科 ──
-            new Template("下腔静脉滤器置入术", 3, 0, 4, 50, 0, "下肢深静脉血栓合并肺栓塞风险，抗凝禁忌"),
-            new Template("下肢动脉球囊扩张＋支架置入术", 4, 0, 4, 90, 0, "右下肢动脉硬化闭塞，间歇性跛行 100 米，ABI 0.45"),
-            new Template("大隐静脉曲张腔内激光闭合术", 2, 1, 4, 55, 0, "双下肢静脉曲张伴淤积性皮炎，微创闭合"),
-            new Template("动静脉内瘘成形术", 2, 1, 4, 60, 0, "慢性肾衰需长期血透，前臂血管条件可"),
+            new Template("38.7x04", "下腔静脉滤器置入术", 3, 0, 4, 50, 0, "下肢深静脉血栓合并肺栓塞风险，抗凝禁忌"),
+            new Template("39.5000x031", "下肢动脉球囊扩张成形术", 4, 0, 4, 90, 0, "右下肢动脉硬化闭塞，间歇性跛行 100 米，ABI 0.45"),
+            new Template("38.5902", "大隐静脉曲张结扎术", 2, 1, 4, 55, 0, "双下肢静脉曲张伴淤积性皮炎，微创闭合"),
+            new Template("39.2700x001", "为肾透析的动静脉造瘘术", 2, 1, 4, 60, 0, "慢性肾衰需长期血透，前臂血管条件可"),
             // ── 肿瘤外科 ──
-            new Template("胃癌根治术", 4, 2, 1, 200, 0, "胃窦腺癌，术前分期 T3N1M0，需根治性切除"),
-            new Template("腹腔镜结肠癌根治术", 4, 2, 1, 190, 0, "升结肠腺癌，肠镜活检证实，无远处转移"),
-            new Template("腹腔镜直肠癌根治术", 4, 2, 1, 210, 0, "直肠上段腺癌，距肛缘 10cm，需保肛根治"),
-            new Template("腹腔镜探查＋腹膜活检术", 2, 1, 1, 60, 0, "不明原因腹水，影像提示腹膜增厚，需病理明确"),
+            new Template("43.9900x004", "根治性胃切除术", 4, 2, 1, 200, 0, "胃窦腺癌，术前分期 T3N1M0，需根治性切除"),
+            new Template("45.7300x007", "右半结肠切除术", 4, 2, 1, 190, 0, "升结肠腺癌，肠镜活检证实，无远处转移"),
+            new Template("48.6900x007", "直肠根治术", 4, 2, 1, 210, 0, "直肠上段腺癌，距肛缘 10cm，需保肛根治"),
+            new Template("54.1100", "开腹探查术", 2, 1, 1, 60, 0, "不明原因腹水，影像提示腹膜增厚，需病理明确"),
             // ── 小儿外科 ──
-            new Template("小儿疝囊高位结扎术", 2, 1, 1, 40, 0, "右侧腹股沟斜疝反复嵌顿，1 岁 3 月，需手术"),
-            new Template("小儿阑尾切除术", 2, 2, 1, 50, 0, "小儿急性阑尾炎，发热伴右下腹压痛"),
-            new Template("隐睾下降固定术", 2, 1, 1, 55, 1, "左侧隐睾，2 岁仍未下降至阴囊"),
-            new Template("小儿清创缝合术", 1, 2, 1, 35, 0, "额部裂伤 3cm，需全麻下清创缝合")
+            new Template("53.0202", "单侧腹股沟斜疝疝囊高位结扎术", 2, 1, 1, 40, 0, "右侧腹股沟斜疝反复嵌顿，1 岁 3 月，需手术"),
+            new Template("62.5x00", "睾丸固定术", 2, 1, 1, 55, 1, "左侧隐睾，2 岁仍未下降至阴囊"),
+            new Template("86.5900x006", "皮肤缝合术", 1, 2, 1, 35, 0, "额部裂伤 3cm，需全麻下清创缝合")
     );
 
     /**
+     * @param code  ICD-9-CM3 编码，逐条取自 HIS {@code sys_icd9cm3}（手术申请单必须带码：
+     *              不带码的台次回写下病案首页就是「有手术名、无手术码」，医保清单 A07 规则直接退单，
+     *              DRG 手术组也进不去）
+     * @param name  术式名，与 HIS 手术字典 op_name 逐字一致（HIS 会按名称判手术适应证与重复申请）
      * @param gender 性别适配：0-不限 / 1-仅男 / 2-仅女（男性专属术式前列腺、包皮、睾丸等标 1，
      *               排台时按患者性别过滤，避免女性患者排上男性专属术式）
      */
-    private record Template(String name, int level, int incision, int anesthesia, int minutes, int gender, String reason) {
+    private record Template(String code, String name, int level, int incision, int anesthesia, int minutes, int gender, String reason) {
     }
 
     private final BizSimProperties props;
@@ -261,6 +261,9 @@ public class OperationTheatreService {
     private static final RuntimeException SKIPPED = new IllegalStateException("SKIPPED");
     /** 手术室调度：ipd:surgery:schedule / ipd:surgery:confirm 的唯一持有角色（2026-12-17 起）。 */
     private static final String DISPATCH_ROLE_CODE = "10055";
+
+    /** 手术室护士：器械清点三接口的唯一权限持有岗位。 */
+    private static final String COUNT_ROLE_CODE = "10042";
 
     public OperationTheatreService(BizSimProperties props, JourneyService journey) {
         this.props = props;
@@ -962,6 +965,7 @@ public class OperationTheatreService {
         } else {
             ObjectNode apply = http.mapper().createObjectNode();
             apply.put("admissionId", admission.path("admissionId").asLong());
+            apply.put("plannedOperationCode", t.code());
             apply.put("plannedOperationName", t.name());
             apply.put("operationLevel", t.level());
             apply.put("incisionLevel", t.incision());
@@ -1265,8 +1269,17 @@ public class OperationTheatreService {
                 }
                 status = 2;
             }
-            if (status != 2) {           // 只推进「术前核对完成」的台；待排期/已取消/已完成都不碰
-                continue;
+            if (status != 2) {
+                // 僵尸单：状态还是「待排期」，但已经带着手术间和计划时段、时段整段过去了。
+                // 这是排台写了一半（占位没落库/状态没推进）留下的，不撤就会永远挂在屏上显示「待排·超时」。
+                if (status == 0 && !cooling(applyId)) {
+                    LocalDateTime zombieEnd = parse(r.path("plannedEndTime").asText(""));
+                    if (zombieEnd != null && now.isAfter(zombieEnd.plusMinutes(30))) {
+                        abandonApply(token, applyId, "排台未落库、计划时段已过，自动作废（重新申请后重排）");
+                        closedCases.add(applyId);
+                    }
+                }
+                continue;                // 其余待排期/已取消/已完成都不碰
             }
             if (cooling(applyId)) {
                 continue;
@@ -1359,9 +1372,11 @@ public class OperationTheatreService {
     }
 
     private boolean finishCase(String token, long applyId, LocalDateTime start, LocalDateTime end, JsonNode row) {
-        // 二级及以上：HIS 收台闸门要求先建器械清点单并走完三轮，仿真把这张单子按流程签完再收台
+        // 二级及以上：HIS 收台闸门要求先建器械清点单并走完三轮，仿真把这张单子按流程签完再收台。
+        // 从第 1 轮起签而不是 2~3：补录的台（重启后才发现已经过去）术前那轮可能从没签过，
+        // 直接从第 2 轮会被「必须按顺序」拒；ensureCountPhase 自己会跳过已签的轮次。
         if (row.path("operationLevel").asInt(1) >= 2) {
-            ensureCountPhase(token, applyId, row, 2, 3);
+            ensureCountDone(token, applyId, row);
         }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("applyId", applyId);
@@ -1406,7 +1421,10 @@ public class OperationTheatreService {
      * 一次性把三轮签完只适合补录，正常台次会让清点单在手术进行中还显示成"待建单"。
      */
     private void ensureCountPhase(String token, long applyId, JsonNode row, int fromPhase, int toPhase) {
-        JsonNode sheet = countSheet(token, applyId);
+        // 器械清点三接口的权限点在手术室护士岗（10042）：用申请人的会话去查清点单，
+        // HIS 一律回 403「没有权限访问」，台次就卡在术前核对里等成超时（2026-12-21 卡了 27 台）
+        String countToken = countToken(token);
+        JsonNode sheet = countSheet(countToken, applyId);
         List<Long> nurses = cfg().countNurseList();
         if (sheet == null) {
             if (nurses.size() < 2) {
@@ -1421,11 +1439,11 @@ public class OperationTheatreService {
             items.add(countItem(2, "纱布块", "10cm×10cm", 20));
             items.add(countItem(3, "圆针", "7×17", 6));
             body.put("remark", "SIM 仿真：按台次标配器械包建档");
-            CallResult created = http.post("/patient/inpatient/operationCount/create", token, body.toString());
+            CallResult created = http.post("/patient/inpatient/operationCount/create", countToken, body.toString());
             if (created.bizCode() != 200) {
                 throw new IllegalStateException("器械清点建档被拒：" + created.message());
             }
-            sheet = countSheet(token, applyId);
+            sheet = countSheet(countToken, applyId);
             if (sheet == null) {
                 throw new IllegalStateException("清点单已建立但回读不到");
             }
@@ -1457,13 +1475,30 @@ public class OperationTheatreService {
                 q.put("qty", it.path("beforeQty").asInt(0));
             }
             body.put("remark", "SIM 仿真：第 " + phase + " 轮清点相符");
-            CallResult r = http.post("/patient/inpatient/operationCount/countPhase", token, body.toString());
+            CallResult r = http.post("/patient/inpatient/operationCount/countPhase", countToken, body.toString());
             if (r.bizCode() != 200 && !(r.message() != null && r.message().contains("已"))) {
                 throw new IllegalStateException("第 " + phase + " 轮清点被拒：" + r.message());
             }
         }
         log.info("器械清点 applyId={} 清点单={} 第 {}~{} 轮 {} {}", applyId, sheet.path("countNo").asText(""),
                 start, toPhase, row.path("patientName").asText(""));
+    }
+
+    /**
+     * 器械清点会话：三个 /operationCount/* 接口都只认手术室护士岗（10042）。
+     *
+     * <p>这一条和排台 403 是同一类错——动作权限挂在岗位本身，不是挂在「参与这台手术的人」身上。
+     * 拿麻醉医师或术者的会话去查清点单，HIS 一律回「没有权限访问」，台次就永远停在术前核对。
+     */
+    private String countToken(String fallback) {
+        RoleSession s = pool().byRoleCode(COUNT_ROLE_CODE);
+        if (s != null) {
+            return s.token();
+        }
+        if (FailureLog.allow("op:noCountNurse", 300)) {
+            log.warn("手术室护士岗（{}）没有可用会话，器械清点退回申请人会话", COUNT_ROLE_CODE);
+        }
+        return fallback;
     }
 
     /** 某台手术已有的清点单；没有返回 null。 */

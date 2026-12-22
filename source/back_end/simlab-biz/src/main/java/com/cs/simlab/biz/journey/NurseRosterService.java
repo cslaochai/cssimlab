@@ -216,9 +216,9 @@ public final class NurseRosterService {
         return summary;
     }
 
-    /** 护理岗位角色码：护士 / 护士长 / 护理部主任 / 科护士长 / 手术室护士 / 调配员 / 分诊。 */
+    /** 护理岗位角色码：护士 / 护士长 / 护理部主任 / 科护士长 / 手术室护士 / 调配员 / 分诊 / 门诊输液 / 门诊治疗室。 */
     private static final Set<String> NURSE_ROLE_CODES = Set.of(
-            "10014", "10021", "10039", "10040", "10042", "10044", "10054", "10020");
+            "10014", "10021", "10039", "10040", "10042", "10044", "10054", "10020", "10056", "10057");
 
     /**
      * 把「本轮要用、但岗位快到期」的护理岗位续期。
@@ -1113,11 +1113,15 @@ public final class NurseRosterService {
         String auditor = auditorFor(unit.deptId());
         // 审核人取 base 会话不切岗：科护士长岗位钉在原片区、跨片区切岗会被后端拒绝；
         // 护理部主任为全院数据范围角色，审核闸只认员工身份与角色权限，不校验岗位科室。
-        String account = auditor != null ? auditor : props.getUsername();
-        RoleSession s = session("base", account, -1);
-        if (auditor == null) {
-            log.warn("科室 {} 未配片区护理审核人，降级管理员兜底审核发布", unit.deptId());
+        String account = auditor;
+        if (account == null) {
+            // 未配片区科护士长的科室（如门诊部只有 2 个护理单元）走二级管理体制：护理部主任直接审核。
+            // 不能降级 admin —— admin 只有 nursing:schedule:list，没有 audit，必然 403。
+            String director = props.getNurseRoster().getDirector();
+            account = (director != null && !director.isBlank()) ? director : props.getUsername();
+            log.warn("科室 {} 未配片区护理审核人，按二级管理体制交护理部主任审核", unit.deptId());
         }
+        RoleSession s = session("base", account, -1);
         Map<String, Object> r = weekAction("/nursing/schedule/auditWeek", s, unit, start, "审核发布");
         return (String) r.get("message");
     }

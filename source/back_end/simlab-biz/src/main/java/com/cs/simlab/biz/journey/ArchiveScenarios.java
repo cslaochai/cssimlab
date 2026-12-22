@@ -552,8 +552,9 @@ public final class ArchiveScenarios {
     /**
      * 借阅复印台账造数：借阅单走「申请 → 病案室复核 → 借出 → 归还」，复印单走「申请 → 复核 → 已复印」。
      *
-     * <p>只有病案质控员（10026）同时持有 {@code emr:archiveBorrow:add|edit}，核准节点也是 {@code role:10026}，
-     * 所以申请人与复核人只能都落这个岗位——这是 HIS 权限设计的现状，不是仿真偷懒。
+     * <p>申请人用病案质控员（10026）沈少远，复核人必须换成另一个 10026 账号（康芳欣）：
+     * HIS 的「我的待办」会滤掉自己发起的单（禁止自审，见 FlowRuntimeServiceImpl#listMyTasks），
+     * 同一账号既申请又复核，单据会永远卡在待审核。
      * 复核走统一待办 {@code /workflow/runtime/approve}，与真人点「通过」是同一条流程。
      */
     private List<Map<String, Object>> borrowLog() {
@@ -561,6 +562,11 @@ public final class ArchiveScenarios {
         RoleSession op = pool.one("coder");
         if (op == null) {
             add(out, "借阅复印", false, "没有病案质控员岗位（10026），跳过借阅复印造数");
+            return out;
+        }
+        RoleSession reviewer = pool.one("codeaudit");
+        if (reviewer == null) {
+            add(out, "借阅复印", false, "没有第二位病案质控员（10026）可做复核，跳过借阅复印造数");
             return out;
         }
         ObjectNode q = http.mapper().createObjectNode();
@@ -571,9 +577,35 @@ public final class ArchiveScenarios {
             add(out, "借阅复印", false, "借阅台账读取失败：" + ledger.message());
             return out;
         }
-        int existing = ledger.data().path("total").asInt(ledger.data().path("records").size());
-        if (existing >= 6) {
-            add(out, "借阅复印", true, "台账已有 " + existing + " 张单（含在办与已归还），本轮不重复申请");
+        // 先把存量待审核单推完：历史轮次若没有第二位复核人，单据会一直停在 1-待审核
+        int approvedStock = 0;
+        for (JsonNode row : ledger.data().path("records")) {
+            if (row.path("status").asInt(0) != 1) {
+                continue;
+            }
+            String kind = row.path("borrowType").asInt(0) == 1 ? "借阅" : "复印";
+            if (approveBorrow(reviewer, String.valueOf(row.path("id").asLong(0)), out, kind + "复核（存量）")) {
+                approvedStock++;
+            }
+        }
+        if (approvedStock > 0) {
+            add(out, "存量待审核单复核", true, "本轮推动 " + approvedStock + " 张待审核单进入借出/已复印");
+            ledger = http.post("/charge/archiveBorrow/listPage", op.token(), q.toString());
+            if (ledger.bizCode() != 200) {
+                add(out, "借阅复印", false, "复核后台账复读失败：" + ledger.message());
+                return out;
+            }
+        }
+        int open = 0;
+        for (JsonNode row : ledger.data().path("records")) {
+            int st = row.path("status").asInt(0);
+            if (st == 1 || st == 2) {
+                open++;
+            }
+        }
+        if (open >= 4) {
+            add(out, "借阅复印", true, "台账已有 " + open + " 张在办单（待审核/已借出），本轮不重复申请");
+            giveBackOne(out, ledger.data().path("records"), op);
             return out;
         }
         ObjectNode aq = http.mapper().createObjectNode();
@@ -588,7 +620,6 @@ public final class ArchiveScenarios {
         // 用途按真实借阅理由取：医保核查、质量评审、司法取证、患者复印
         String[] purposes = {"医保飞行检查抽查病历", "医疗质量评审调阅", "司法取证调阅（律师函）", "患者复印出院记录"};
         int applied = 0;
-        long firstLendId = 0;
         int idx = 0;
         for (JsonNode row : arcs.data().path("records")) {
             long archiveId = row.path("id").asLong();
@@ -611,19 +642,43 @@ public final class ArchiveScenarios {
             }
             long id = ap.data().path("id").asLong(0);
             applied++;
-            boolean approved = approveBorrow(op, String.valueOf(id), out, type == 1 ? "借阅" : "复印");
-            if (approved && type == 1 && firstLendId == 0) {
-                firstLendId = id;
-            }
-        }
-        // 借出的头一张过两天还回来：让「已归还」也有一条真实流转记录
-        if (firstLendId > 0) {
-            CallResult back = http.post("/charge/archiveBorrow/giveBack?id=" + firstLendId, op.token(), "{}");
-            add(out, "借阅归还", back.bizCode() == 200,
-                    back.bizCode() == 200 ? "借阅单 " + firstLendId + " 已登记归还" : back.message());
+            approveBorrow(reviewer, String.valueOf(id), out, type == 1 ? "借阅" : "复印");
         }
         add(out, "借阅复印", applied > 0, "本轮新申请 " + applied + " 张（复核走统一待办）");
+        // 复审一遍台账：新单通过后也要有「已归还」这一条真实流转
+        CallResult again = http.post("/charge/archiveBorrow/listPage", op.token(), q.toString());
+        if (again.bizCode() == 200) {
+            giveBackOne(out, again.data().path("records"), op);
+        }
         return out;
+    }
+
+    /**
+     * 借阅单归还：只在「还回一张之后页面仍看得到在借的单」时才归还。
+     * 一条已归还都没有时先做一条；已有归还记录时至少留一张在借——借出与已归还两种状态要同时看得见。
+     */
+    private void giveBackOne(List<Map<String, Object>> out, JsonNode records, RoleSession op) {
+        List<JsonNode> lent = new ArrayList<>();
+        int returned = 0;
+        for (JsonNode row : records) {
+            if (row.path("borrowType").asInt(0) != 1) {
+                continue;
+            }
+            int st = row.path("status").asInt(0);
+            if (st == 2) {
+                lent.add(row);
+            } else if (st == 3) {
+                returned++;
+            }
+        }
+        if (lent.isEmpty() || (returned > 0 && lent.size() < 2)) {
+            return;
+        }
+        lent.sort(java.util.Comparator.comparing(n -> n.path("expectReturnDate").asText("")));
+        long id = lent.get(0).path("id").asLong(0);
+        CallResult back = http.post("/charge/archiveBorrow/giveBack?id=" + id, op.token(), "{}");
+        add(out, "借阅归还", back.bizCode() == 200,
+                back.bizCode() == 200 ? "借阅单 " + id + " 已登记归还" : back.message());
     }
 
     /** 在病案质控员自己的统一待办里找到这张单并点通过；找不到就留作待审核，别硬造状态。 */

@@ -251,7 +251,8 @@ public final class UserDirectory {
             if (s == null || s.empType() != 2 || s.userName() == null || s.userName().isBlank()) {
                 continue;
             }
-            if (!s.hasRole("10014") && !s.hasRole("10020") && !s.hasRole("10021")) {
+            if (!s.hasRole("10014") && !s.hasRole("10020") && !s.hasRole("10021")
+                    && !s.hasRole("10056") && !s.hasRole("10057")) {
                 continue;
             }
             // 一个科室先补一个，别让同一病区把配额吃满

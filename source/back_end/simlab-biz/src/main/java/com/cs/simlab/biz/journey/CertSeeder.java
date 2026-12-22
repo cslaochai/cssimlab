@@ -19,7 +19,7 @@ public final class CertSeeder {
     private static final Logger log = LoggerFactory.getLogger(CertSeeder.class);
 
     /**
-     * [封印 2026-11-29] 仿真侧不再调用 /emr/signCert/changePin：全库签名 PIN 已统一为 246813，
+     * [封印 2026-11-29] 仿真侧不再调用 /emr/signCert/changePin：全库签名 PIN 已统一为 246810，
      * 换 PIN 这件事只由库侧一次性处理。调用点已全部注释，这里再留一道开关兜底，
      * 防止以后误加调用又把 HIS 的 PIN 洗回去。恢复时改回 true。
      */
@@ -36,7 +36,7 @@ public final class CertSeeder {
 
     public CertSeeder(JsonHttp http, String pin, CaApprover caApprover) {
         this.http = http;
-        // 兜底也用统一 PIN（246813）：123456 是 HIS 的系统初始口令，建出来的证书签不了
+        // 兜底也用统一 PIN（246810）：123456 是 HIS 的系统初始口令，建出来的证书签不了
         this.pin = com.cs.simlab.biz.config.SimSignPin.of(pin);
         this.caApprover = caApprover;
     }

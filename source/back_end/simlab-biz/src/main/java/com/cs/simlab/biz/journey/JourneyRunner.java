@@ -384,7 +384,7 @@ public final class JourneyRunner {
             // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
             // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
             // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
-            String forced = forceRestockAll(pharmacist, admin, plans);
+            String forced = forceRestockAll(pharmacist, pool.one("warehouse"), plans);
             if (forced == null) {
                 submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
             } else {
@@ -1319,7 +1319,7 @@ public final class JourneyRunner {
         for (PrescriptionPlan plan : plans) {
             List<MasterDataService.Drug> ok = new ArrayList<>();
             for (MasterDataService.Drug d : plan.drugs()) {
-                String err = ensureDrugStock(pharmacist, admin, d);
+                String err = ensureDrugStock(pharmacist, pool.one("warehouse"), d);
                 if (err != null) {
                     // 补货接口没权限/失败，但药房还有现成可用量时不该把药摘掉
                     StockPick pick = validStock(pharmacist, d);
@@ -1522,17 +1522,18 @@ public final class JourneyRunner {
 
     /**
      * 药房备药：可用库存低于安全线就入库补一批，免得跑到一半「库存不足」把结诊卡住。
-     * 查库存用药师号；建批/入库用 admin——药房岗对 stockUpsert 是 403，
-     * 拿药师号补货只会把药品一个个剔掉，最后变成「有病历没处方」。
+     * 查库存/入库用药剂师号（pharmacy:stock:list + edit）；建批用 {@code batchWriter}＝
+     * 药库管理员（pharmacy:stock:add）——两件事分属两个岗位，任何一方都干不了对方的活，
+     * 原先统一拿 admin 只会得到两个 403，这也是库里批次长期锁满的原因。
      */
-    private String ensureDrugStock(RoleSession reader, RoleSession writer, MasterDataService.Drug drug) {
+    private String ensureDrugStock(RoleSession reader, RoleSession batchWriter, MasterDataService.Drug drug) {
         if (reader == null || drug == null) {
             return null;
         }
         StockPick pick = validStock(reader, drug);
         if (pick == null) {
             // 一条在架有效批次都没有（常见于只铺了过期批次的老库）：直接建一条仿真批次
-            return createValidBatch(writer, drug);
+            return createValidBatch(batchWriter, drug);
         }
         if (pick.available() >= props.getJourney().getStockMin()) {
             return null;
@@ -1543,10 +1544,10 @@ public final class JourneyRunner {
             ObjectNode in = http.mapper().createObjectNode();
             in.put("stockId", pick.id());
             in.put("quantity", props.getJourney().getRestockQuantity());
-            CallResult inbound = call("药房补货", "/pharmacy/stockInbound", writer, in);
+            CallResult inbound = call("药房补货", "/pharmacy/stockInbound", reader, in);
             return ok(inbound) ? null : inbound.message();
         }
-        return createValidBatch(writer, drug);
+        return createValidBatch(batchWriter, drug);
     }
 
     /**
@@ -1568,7 +1569,8 @@ public final class JourneyRunner {
         in.put("stockId", pick.id());
         // 强补一次要够跑一阵：6 并发 × 每人 2 片 ≈ 每分钟十几片，200 只能撑几分钟
         in.put("quantity", Math.max(1000, props.getJourney().getRestockQuantity()));
-        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", writer, in);
+        // 入库走药剂师（pharmacy:stock:edit）：药库管理员只有 stock:add，对 stockInbound 是 403
+        CallResult inbound = call("药房补货", "/pharmacy/stockInbound", reader, in);
         return ok(inbound) ? null : inbound.message();
     }
 

@@ -506,19 +506,19 @@ public final class InfusionRunner {
      */
     private Visit prepareVisit(Persona persona, long patientId, RoleSession registrar, RoleSession cashier,
                                List<Step> steps) {
-        SlotInfo slot = master.nextSlotForDept(cfg.getNurseDeptId());
+        SlotInfo slot = master.nextSlotForDept(cfg.getClinicDeptId());
         if (slot == null) {
             // 号源被打光：按科室补号后再取（和门诊链路同一套补能）
             master.growCapacityNow(pool.one("scheduler"), pool.one("outpatient"), registrar);
-            slot = master.nextSlotForDept(cfg.getNurseDeptId());
+            slot = master.nextSlotForDept(cfg.getClinicDeptId());
         }
         if (slot == null) {
             // 门诊链路只缓存「有余号」的班次，号打光后缓存里就查不到本科室了。
-            // 输液室是归口科室、天天满号，必须直接查排班主表并按科室加号再取段。
+            // 输液患者挂的是归口临床科室（clinicDeptId），不是输液室护理单元——护理单元没有出诊号源。
             slot = slotByDeptDirect(registrar, pool.one("scheduler"), steps);
         }
         if (slot == null) {
-            steps.add(new Step("挂号", false, 0, "科室 " + cfg.getNurseDeptId() + " 当天没有可用号源（补号后仍为空）", 0));
+            steps.add(new Step("挂号", false, 0, "科室 " + cfg.getClinicDeptId() + " 当天没有可用号源（补号后仍为空）", 0));
             return null;
         }
         ObjectNode a = http.mapper().createObjectNode();
@@ -636,6 +636,15 @@ public final class InfusionRunner {
             return null;
         }
         MasterDataService.Drug solvent = pickSolvent(catalog);
+        // 开方前先给药房备药：结诊锁库只认「在架未过期批次 + 可用量」，
+        // dev 库里静滴药常被历史处方锁满（quantity 有、available 0），不备药整条输液流就卡在开方。
+        String stockErr = ensureIvStock(solvent);
+        if (stockErr == null) {
+            stockErr = ensureIvStock(main);
+        }
+        if (stockErr != null) {
+            log.warn("静滴备药未成功，仍尝试开方：{}", stockErr);
+        }
         boolean wantSkinTest = forceSkinTest || (needsSkinTest(main.name()) && rnd() < cfg.getSkinTestRatio());
 
         ObjectNode b = http.mapper().createObjectNode();
@@ -710,6 +719,81 @@ public final class InfusionRunner {
         }
         String summary = solvent == null ? main.name() : solvent.name() + " + " + main.name();
         return new IvRx(prescriptionId, prescriptionNo, stripDose(main.name()), summary, wantSkinTest);
+    }
+
+    /**
+     * 静滴药备货：可用量不足就入库一批，一条在架有效批次都没有就建一条仿真批次。
+     *
+     * <p>查库存用药师号（药房岗才有 pharmacy:stock:* 读权限），建批/入库用 admin——
+     * 药房岗对 stockUpsert 是 403，拿药师号补货只会把药一个个剔掉。
+     * 返回 null 表示备好了；调用方不靠它阻断开方，失败只记日志让开方自己报原因。
+     */
+    private String ensureIvStock(MasterDataService.Drug drug) {
+        if (drug == null) {
+            return null;
+        }
+        RoleSession reader = pool.one("pharmacist");
+        if (reader == null) {
+            return "缺药剂师账号";
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("drugName", drug.name());
+        q.put("stockRoom", 2);
+        q.put("pageNum", 1);
+        q.put("pageSize", 100);
+        CallResult list = http.post("/pharmacy/stockListPage", reader.token(), q.toString());
+        if (!ok(list)) {
+            return "查库存失败：" + list.message();
+        }
+        java.time.LocalDate today = java.time.LocalDate.now();
+        long stockId = 0;
+        double available = 0;
+        for (JsonNode n : list.data().path("records")) {
+            if (drug.id() > 0 && n.path("drugId").asLong() != drug.id()) {
+                continue;
+            }
+            // 停用/过期批次不算可用：库存列表把它们也算进 available，只按列表求和会误判「够用」
+            if (n.path("stockStatus").asInt(1) != 1) {
+                continue;
+            }
+            String expiry = n.path("expiryDate").asText("");
+            if (expiry.length() >= 10 && java.time.LocalDate.parse(expiry.substring(0, 10)).isBefore(today)) {
+                continue;
+            }
+            available += n.path("availableQuantity").asDouble(0);
+            if (stockId <= 0 && n.path("id").asLong() > 0) {
+                stockId = n.path("id").asLong();
+            }
+        }
+        int min = props.getJourney().getStockMin();
+        if (stockId > 0 && available >= Math.max(min, 50)) {
+            return null;
+        }
+        if (stockId > 0) {
+            // 锁库积压（quantity 有、available 0）只能靠真入库抬可用量，建新批次解不开旧锁。
+            // 入库走药剂师（pharmacy:stock:edit）：admin 反而没有这个码，管理员是运维身份不碰业务写。
+            ObjectNode in = http.mapper().createObjectNode();
+            in.put("stockId", stockId);
+            in.put("quantity", Math.max(500, props.getJourney().getRestockQuantity()));
+            CallResult inbound = http.post("/pharmacy/stockInbound", reader.token(), in.toString());
+            return ok(inbound) ? null : "入库失败：" + inbound.message();
+        }
+        // 一条在架批次都没有才建批：建批属药库管理员职责（pharmacy:stock:add），药剂师对 stockUpsert 是 403
+        RoleSession warehouse = pool.one("warehouse");
+        if (warehouse == null) {
+            return "缺药库管理员账号";
+        }
+        ObjectNode b = http.mapper().createObjectNode();
+        b.put("drugId", drug.id());
+        b.put("batchNo", "SIM-IV-" + today);
+        b.put("productionDate", today.toString());
+        b.put("expiryDate", today.plusYears(2).toString());
+        b.put("quantity", 2000);
+        b.put("costPrice", "1.00");
+        b.put("stockRoom", 2);
+        b.put("stockStatus", 1);
+        CallResult created = http.post("/pharmacy/stockUpsert", warehouse.token(), b.toString());
+        return ok(created) ? null : "建批失败：" + created.message();
     }
 
     private void addDetail(ArrayNode details, MasterDataService.Drug drug, String singleDosage, int quantity,
@@ -877,7 +961,7 @@ public final class InfusionRunner {
             return null;
         }
         ObjectNode q = http.mapper().createObjectNode();
-        q.put("deptId", cfg.getNurseDeptId());
+        q.put("deptId", cfg.getClinicDeptId());
         q.put("startDate", LocalDate.now().toString());
         q.put("endDate", LocalDate.now().toString());
         q.put("staffType", 1);
@@ -901,7 +985,7 @@ public final class InfusionRunner {
             return null;
         }
         long scheduleId = best.path("id").asLong();
-        long deptId = best.path("deptId").asLong(cfg.getNurseDeptId());
+        long deptId = best.path("deptId").asLong(cfg.getClinicDeptId());
         String deptName = best.path("deptName").asText("");
         long doctorId = best.path("doctorId").asLong(0);
         String doctorName = best.path("doctorName").asText("");
@@ -1073,7 +1157,7 @@ public final class InfusionRunner {
 
     // ── 工具 ─────────────────────────────────────────────────
 
-    /** 输液护士：门诊护士(10020) 岗位——medtech:infusion:* 归它（sql589 把 46/47 并回 10020）；旧 10014 住院护士仅作兜底。 */
+    /** 输液护士：门诊输液护士(10056) 岗位——medtech:infusion:* 归它（sql610 重建 46/10056）；旧 10014 住院护士仅作兜底。 */
     private RoleSession nurseSession() {
         RoleSession infusionNurse = pool.one("infusionnurse");
         if (infusionNurse != null) {

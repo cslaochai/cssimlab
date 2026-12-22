@@ -571,7 +571,7 @@ public class JourneyService {
             long deptId = (Long) d[2];
             String deptName = (String) d[3];
             seeder.ensureIssued(pool.one("itadmin"), doctorId, doctorName, deptId, deptName);
-            // [封印 2026-11-29] 不再调用 /emr/signCert/changePin：PIN 已在库里统一为 246813，
+            // [封印 2026-11-29] 不再调用 /emr/signCert/changePin：PIN 已在库里统一为 246810，
             // 仿真只负责建证书/提交 CA，换 PIN 由库侧一次性处理。恢复时连同 CertSeeder 的开关一起改。
             // seeder.ensurePin(pool.doctorNamed(deptId, doctorName), cfg.getSignPin(), pinCandidates());
         }

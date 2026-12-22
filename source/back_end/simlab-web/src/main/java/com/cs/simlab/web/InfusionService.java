@@ -75,6 +75,17 @@ public class InfusionService {
     /** 本进程正在跑的输液号：断点续跑扫描时跳过，避免同一个患者被两个线程同时推巡视。 */
     private final Set<String> activeNos = ConcurrentHashMap.newKeySet();
 
+    /**
+     * 手动同步跑（{@code POST /api/sim/infusion/once}，演示/验收用）期间的独占标志。
+     *
+     * <p>once 是「同一个请求线程从头跑到尾」的同步链路，它登记的输液单在跑完之前也在
+     * {@code persist.listRunning("INFUSION")} 里。断点续跑节拍若此时插手，同一条输液单会被两条线程
+     * 同时推巡视、同时发「结束输注」，后到的那条必然报「输液单不在输注中（可能刚被结束/取消）」，
+     * 在看板上留下一条假的失败记录。once 全流程独占，续跑节拍让路即可。
+     */
+    private final java.util.concurrent.atomic.AtomicBoolean manualBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     public InfusionService(BizSimProperties props, JourneyService journey, SimPersistService persist,
                            SimTickScheduler ticker) {
         this.props = props;
@@ -96,7 +107,7 @@ public class InfusionService {
      * 交给虚拟线程从时间戳断点继续（停机期间错过的巡视不补做）。
      */
     private long resumeTick() {
-        if (persist == null) {
+        if (persist == null || manualBusy.get()) {
             return 60;
         }
         try {
@@ -163,7 +174,13 @@ public class InfusionService {
         int minutes = durationMinutes > 0 ? durationMinutes : Math.max(1, cfg.getDurationMinMinutes());
         InfusionRunner runner = new InfusionRunner(props, http, journey.masterData(), journey.pool());
         runner.setSink(newPersistSink());
-        InfusionRunner.Run run = runner.run(skinTest, minutes, withTreatment);
+        InfusionRunner.Run run;
+        manualBusy.set(true);
+        try {
+            run = runner.run(skinTest, minutes, withTreatment);
+        } finally {
+            manualBusy.set(false);
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", run.success());
         out.put("stage", run.stage());
@@ -482,7 +499,7 @@ public class InfusionService {
         }
         var nurse = nurseSession();
         if (nurse == null) {
-            out.put("error", "缺门诊护士岗位（10020）");
+            out.put("error", "缺门诊输液护士岗位（10056）");
             return out;
         }
         CallResult r = http.get("/medicaltech/infusionRoom/board", nurse.token());
@@ -527,7 +544,7 @@ public class InfusionService {
     }
 
     private com.cs.simlab.biz.journey.RoleSession nurseSession() {
-        // 门诊护士(10020，岗位挂在门诊部 19580096)：medtech:infusion:* 归它（sql589 把 46/47 并回 10020）
+        // 门诊输液护士(10056，岗位挂在门诊输液室 19580114)：medtech:infusion:* 归它（sql610 重建 46/10056）
         var infusionNurse = journey.pool().one("infusionnurse");
         if (infusionNurse != null) {
             return infusionNurse;

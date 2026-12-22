@@ -1763,10 +1763,18 @@ public class BizSimProperties {
     public static class Infusion {
         /** 随进程自动开门诊输液（默认关：先让门诊主链路跑起来，输液室按需启动）。 */
         private boolean autoStart = false;
-        /** 输液室归属科室：治疗单由该科护士开立，HIS 按科室数据范围校验。 */
-        private Long nurseDeptId = 19580005L;
-        /** 开治疗单/执行打卡的护士账号（角色 10014，需 opd:treatmentStation:* 与 medtech:infusion:*）。 */
-        private String nurseUsername = "luweibin";
+        /** 输液室护理单元（门诊部下「门诊输液室」）：护士按本科室执业，HIS 按科室数据范围校验。 */
+        private Long nurseDeptId = 19580114L;
+        /**
+         * 输液患者的挂号科室（输液室归口的临床出诊科室，默认心血管内科 19580005）。
+         *
+         * <p>输液室本身是护理单元（dept_type=5），不产出诊号源，挂号挂在它名下必然「当天没有可用号源」。
+         * 真实医院也是「先挂临床科室的号 → 医生开静滴处方 → 缴费 → 到输液室执行」，
+         * 所以挂号/分诊/开方都走 clinicDeptId，只有接单/分座/输注这些站内动作走 nurseDeptId。
+         */
+        private Long clinicDeptId = 19580005L;
+        /** 接单/签到/分座的护士账号（角色 10056 门诊输液护士，需 medtech:infusion:*）。 */
+        private String nurseUsername = "shiqiyun";
         /** 治疗项目关键字：按「静脉输液(每组)」解析项目 ID，不写死价表主键。 */
         private String treatmentItemKeyword = "静脉输液";
         private Long treatmentItemId = 400003L;
@@ -1813,6 +1821,8 @@ public class BizSimProperties {
         public void setAutoStart(boolean autoStart) { this.autoStart = autoStart; }
         public Long getNurseDeptId() { return nurseDeptId; }
         public void setNurseDeptId(Long nurseDeptId) { this.nurseDeptId = nurseDeptId; }
+        public Long getClinicDeptId() { return clinicDeptId; }
+        public void setClinicDeptId(Long clinicDeptId) { this.clinicDeptId = clinicDeptId; }
         public String getNurseUsername() { return nurseUsername; }
         public void setNurseUsername(String nurseUsername) { this.nurseUsername = nurseUsername; }
         public String getTreatmentItemKeyword() { return treatmentItemKeyword; }

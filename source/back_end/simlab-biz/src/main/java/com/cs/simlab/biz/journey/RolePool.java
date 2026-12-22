@@ -59,8 +59,9 @@ public final class RolePool {
             Map.entry("bloodbank", "10022"),
             Map.entry("medtech", "10017"),
             Map.entry("nurse", "10014"),
-            // 门诊护士(10020)：门诊输液站的 medtech:infusion:* 归它（sql589 把 46/47 并回 10020；10014 住院护士无此权限）
-            Map.entry("infusionnurse", "10020"),
+            // 门诊输液护士(10056)：门诊输液站的 medtech:infusion:* 归它（sql610 重建 46/10056；
+            // 分诊护士 10020、治疗室护士 10057、住院护士 10014 都没有这个码）
+            Map.entry("infusionnurse", "10056"),
             Map.entry("nurse2", "10014"),
             Map.entry("assetnurse", "10014"),
             Map.entry("headnurse", "10021"),

@@ -1,0 +1,12 @@
+import { createRequire } from "module"
+const require = createRequire("C:/Users/10431/.workbuddy/binaries/node/workspace/package.json")
+const mysql = require("E:/work_source/his_cslk/cslk/workspace/node_modules/mysql2/promise")
+const db = await mysql.createConnection({ host: "192.168.88.132", port: 3306, user: "xz_feng", password: "Feng123456!", database: "hn_biz_his", supportBigNumbers: true, bigNumberStrings: true, dateStrings: true })
+const [r] = await db.query(`SELECT id, schedule_date, org_id, org_name, dept_id, dept_name, employee_id, employee_name, shift_id, create_by, del_flag FROM biz_schedule WHERE employee_id='8999000000000093008' AND schedule_date BETWEEN '2026-12-20' AND '2026-12-31' ORDER BY schedule_date`)
+console.log("高淑敏 12/20-12/31 排班：")
+for (const x of r) console.log(`${x.schedule_date}\torg=${x.org_name}(${x.org_id})\tshift=${x.shift_id}\tby=${x.create_by}\tdel=${x.del_flag}`)
+const [c] = await db.query(`SELECT COUNT(*) n FROM sys_employee_post WHERE employee_id='8999000000000093008'`)
+console.log("岗位数", c[0].n)
+const [p] = await db.query(`SELECT p.id, p.dept_id, d.dept_name, r.role_code, r.staff_type FROM sys_employee_post p JOIN sys_department d ON d.id=p.dept_id JOIN sys_role r ON r.id=p.role_id WHERE p.employee_id='8999000000000093008'`)
+console.log(p)
+await db.end()

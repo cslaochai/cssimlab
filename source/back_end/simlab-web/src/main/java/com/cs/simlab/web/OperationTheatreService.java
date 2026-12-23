@@ -97,8 +97,10 @@ public class OperationTheatreService {
             new Template("57.3200x001", "膀胱镜检查", 2, 0, 4, 30, 0, "无痛性肉眼血尿待查，超声提示膀胱占位"),
             new Template("64.0x00", "包皮环切术", 1, 1, 1, 30, 1, "包茎反复感染，影响排尿与清洁，择期手术"),
             // ── 甲乳外科 ──
-            new Template("85.2301", "乳腺部分切除术", 2, 1, 1, 60, 0, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
-            new Template("85.1200x001", "乳腺活检术", 2, 0, 4, 40, 0, "左乳多发小结节，最大 1.5cm，需微创活检"),
+            // 保乳/腺体活检类术式标「仅女」：男性乳腺无腺体可保，男性乳腺发育做的是皮下乳腺组织切除，
+            // 术式名不落在这两条上；不标会造出「男患者做乳腺部分切除」这种屏上一眼假的台次
+            new Template("85.2301", "乳腺部分切除术", 2, 1, 1, 60, 2, "右乳占位 BI-RADS 4b，需术中冰冻明确性质"),
+            new Template("85.1200x001", "乳腺活检术", 2, 0, 4, 40, 2, "左乳多发小结节，最大 1.5cm，需微创活检"),
             new Template("06.3100", "甲状腺病损切除术", 3, 1, 1, 95, 0, "左甲状腺结节 4cm 伴压迫感，穿刺倾向滤泡性肿瘤"),
             // ── 心胸外科 ──
             new Template("32.2002", "胸腔镜下肺大疱切除术", 3, 1, 1, 95, 0, "左侧自发性气胸反复发作，CT 见肺尖肺大疱"),
@@ -197,6 +199,7 @@ public class OperationTheatreService {
             Map.entry("骨折切开复位", Set.of("骨折")),
             Map.entry("骨折闭合复位", Set.of("骨折")),
             Map.entry("甲状腺", Set.of("甲状腺")),
+            Map.entry("乳腺", Set.of("乳腺", "乳房")),
             Map.entry("扁桃体", Set.of("扁桃体"))
     );
 
@@ -1924,8 +1927,10 @@ public class OperationTheatreService {
         if (!matched.isEmpty()) {
             return matched.get(index % matched.size());
         }
-        // 团队术式全是与患者性别相悖的专属术式（如女性患者分到全男专属的团队）：退回不限性别术式
+        // 团队术式全是与患者性别相悖的专属术式（如甲乳科男性患者只剩乳腺术式）：退回本科室不限性别术式。
+        // 回退只在本科目录内做——拿全院目录兜底会造出「甲乳外科做阑尾切除」这种跨科台次，比排不上更假
         List<Template> neutral = TEMPLATES.stream()
+                .filter(t -> ops.isEmpty() || ops.contains(t.name()))
                 .filter(t -> t.gender() == 0)
                 .filter(t -> !opBlocked(team, t))
                 .filter(t -> diagnosisFits(t.name(), diagnosis))

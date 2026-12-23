@@ -259,6 +259,125 @@ public final class ScheduleSeeder {
     }
 
     /**
+     * 号满扩容：给本科室再开一个诊次。
+     *
+     * <p>一条排班 = 一个出诊诊次，HIS 卡死 20 号上限（OpdSourceQuota.PER_SHIFT_MAX），
+     * 加号只能在余量里加。本科室当天所有班次都顶到上限时，真实门诊唯一的解法是
+     * 「再开一个诊次」——同一位医生下午再出一班（上午/下午不重叠，HIS 允许同医生一天两条），
+     * 而不是把一条班次的号堆到 40、100（历史欠账：曾有一条班被补号到 70 号）。
+     *
+     * <p>只在本科室里找：号源是科室的，把别的科室排满解决不了本科室挂不上号的问题。
+     */
+    public synchronized boolean topUpShift(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
+                                           LocalDate date, long deptId) {
+        if (scheduler == null) {
+            return false;
+        }
+        List<Existing> occupied = listDay(reader, deptId, date);
+        BizSimProperties.Journey cfg = props.getJourney();
+        // 先按正常门诊诊次找（上午/下午）；两个诊次被占满时，真实医院消化加号的最后一招是「加开午间/夜间门诊」：
+        // 诊室是硬的（HIS 校验一间诊室同一时段只能一名出诊医师），但诊室的空闲时段还空着。
+        Variant[] shifts = {new Variant(SHIFT_AM, "08:00", "12:00"), new Variant(SHIFT_PM, "14:00", "17:30"),
+                new Variant(0L, "12:00", "14:00"), new Variant(0L, "18:00", "20:00")};
+        for (Plan p : plans()) {
+            if (p.deptId() != deptId || p.doctorId() <= 0) {
+                continue;
+            }
+            for (Variant v : shifts) {
+                // 该医生这个诊次已经有班：这是「号满」不是「没排」，重复开只会撞 HIS 的重叠校验
+                boolean docBusy = occupied.stream().anyMatch(o -> o.doctorId() == p.doctorId()
+                        && v.start().compareTo(o.end()) < 0 && o.start().compareTo(v.end()) < 0);
+                if (docBusy) {
+                    continue;
+                }
+                List<Room> rooms = deptRooms.getOrDefault(deptId,
+                        p.roomId() > 0 ? List.of(new Room(p.roomId(), p.roomName())) : List.of());
+                for (Room room : rooms) {
+                    if (room.id() > 0 && roomBusy(occupied, room.id(), v.start(), v.end())) {
+                        continue;
+                    }
+                    if (createShift(p, v, room, date, scheduler, outpatient, reader, deptId)) {
+                        return true;
+                    }
+                }
+                // 诊室全被占：HIS 只要求「启用状态的医生排班必须有诊室」（分诊台按诊室编号发号），
+                // 并不卡「同一诊室同一时段只能一个医生」——今天本科室上午 5 条班次本来就只有 4 间诊室。
+                // 真实门诊这时用机动诊室/共用诊室加号，这里退回本科室第一间诊室再试一次，
+                // 否则号满了永远加不开，把「诊室排满」误报成「号满无解」。
+                Room fallback = rooms.isEmpty()
+                        ? (p.roomId() > 0 ? new Room(p.roomId(), p.roomName()) : null)
+                        : rooms.get(0);
+                if (fallback != null && fallback.id() > 0
+                        && createShift(p, v, fallback, date, scheduler, outpatient, reader, deptId)) {
+                    return true;
+                }
+            }
+        }
+        // 到这儿说明本科室配的医生上午/下午都已有班、或者诊室全被占：配置里这个科室的出诊医生太少，
+        // 真实门诊的解法是科室再派一位医生出诊（往 journey.depts[].clinics 里加一位）。
+        log.warn("号满扩容失败：科室 {} {} 无可用医生/诊室（配的医生都已排班或诊室占用），"
+                + "加号已到诊次上限，且没有第二位医生可加开诊次", deptId, date);
+        return false;
+    }
+
+    /**
+     * 给一个出诊单元建一条班并提交发布（topUpShift 的实际开工动作）。
+     *
+     * @param room 诊室；{@code id<=0} 表示机动诊室，不挂诊室号（HIS 对医生出诊不强制挂诊室）
+     * @return 建成并发布成功返回 true
+     */
+    private boolean createShift(Plan p, Variant v, Room room, LocalDate date, RoleSession scheduler,
+                                RoleSession outpatient, RoleSession reader, long deptId) {
+        BizSimProperties.Journey cfg = props.getJourney();
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("deptId", p.deptId());
+        body.put("deptName", p.deptName());
+        body.put("doctorId", p.doctorId());
+        body.put("doctorName", p.doctorName());
+        body.put("staffType", 1);
+        body.put("scheduleDate", date.toString());
+        body.put("startTime", v.start());
+        body.put("endTime", v.end());
+        if (v.shiftId() > 0) {
+            // 午间/夜间门诊不属于字典里的标准班次（shiftId=0），只给起止时间，HIS 按时间段发号
+            body.put("shiftId", v.shiftId());
+        }
+        body.put("totalSource", p.totalSource());
+        body.put("registFee", cfg.getRegistFee());
+        body.put("diagnosisFee", cfg.getDiagnosisFee());
+        body.put("diagnosisTier", 1);
+        body.put("isExpert", 0);
+        body.put("expertFee", "0.00");
+        body.put("isAppointment", 1);
+        body.put("appointmentSource", p.totalSource());
+        if (room.id() > 0) {
+            body.put("roomId", room.id());
+            body.put("roomName", room.name());
+        }
+        body.put("status", 1);
+        CallResult created = postAsWriters(p.deptId(), writers(p.deptId(), scheduler),
+                "/schedule/scheduleUpsert", body.toString());
+        if (created.bizCode() != 200) {
+            log.warn("加开诊次失败 {}/{} {}（诊室 {}）：{} {}", p.deptName(), p.doctorName(),
+                    v.start() + "-" + v.end(), room.id() > 0 ? room.name() : "机动", created.bizCode(),
+                    created.message());
+            return false;
+        }
+        long id = 0;
+        for (Existing e : listDay(reader, deptId, date)) {
+            if (e.doctorId() == p.doctorId() && v.start().equals(e.start()) && e.id() > id) {
+                id = e.id();
+            }
+        }
+        if (id > 0) {
+            submitAndPublish(p.deptId(), scheduler, outpatient, id);
+        }
+        log.info("号满扩容：{} {} 加开 {} 诊次（{} 个号，诊室 {}）", date, p.doctorName(),
+                v.start() + "-" + v.end(), p.totalSource(), room.id() > 0 ? room.name() : "机动");
+        return true;
+    }
+
+    /**
      * 一条排班的号源上限：恒定 20（与 HIS 侧 OpdSourceQuota.PER_SHIFT_MAX 同口径：一条排班 = 一个出诊诊次）。
      * 跟班次时长无关——全天班也是 20，一天要 40 就得排上午 + 下午两条。
      */

@@ -65,6 +65,9 @@ public class SurgicalWardSeeder {
             Map.entry("肿瘤外科", new String[]{"结肠恶性肿瘤", "C18.900"}),
             Map.entry("小儿外科", new String[]{"小儿腹股沟斜疝", "K40.901"}));
 
+    /** 甲乳外科的女性乳腺病种：乳腺术式的适应证要对得上（诊断含「乳腺」），男性不入这条。 */
+    private static final String[] DIAGNOSIS_BREAST = {"乳房良性肿瘤", "D24.x00"};
+
     private final JsonHttp http;
 
     /** 当天已造人数与日期：一天造多少人要有上限，不然重启几次就把病区塞满。 */
@@ -156,16 +159,18 @@ public class SurgicalWardSeeder {
             return 0;
         }
 
-        String[] dx = diagnosisOf(deptName);
         int made = 0;
         int quota = Math.min(2, Math.min(free, beds.size()));
         for (int i = 0; i < quota; i++) {
             long bedId = beds.get(i).path("bedId").asLong();
             String bedNo = beds.get(i).path("bedNo").asText("");
-            long patientId = createPatient(cashier, deptName, nurse);
+            var persona = PersonaFactory.forDept(deptName);
+            long patientId = createPatient(cashier, persona, nurse);
             if (patientId <= 0) {
                 continue;
             }
+            // 诊断按人取：甲乳外科女性才可能收乳腺病种，男性只有甲状腺病种（见 diagnosisFor）
+            String[] dx = diagnosisFor(deptName, persona.gender());
             // 入院时间写昨天：择期患者是提前收进来的，体检化验访视都在这之前做完
             LocalDateTime admitAt = LocalDateTime.now()
                     .minusHours(22 + (long) (SimRand.r().nextDouble() * 26))
@@ -209,8 +214,7 @@ public class SurgicalWardSeeder {
     }
 
     /** 门诊建档：患者档案是全院的，建档走收费员（门诊建档窗口就是它在做）。 */
-    private long createPatient(RoleSession cashier, String deptName, RoleSession nurse) {
-        var persona = PersonaFactory.forDept(deptName);
+    private long createPatient(RoleSession cashier, com.cs.simlab.biz.persona.Persona persona, RoleSession nurse) {
         AllergyFactory.Profile allergy = AllergyFactory.of(persona);
         ObjectNode p = http.mapper().createObjectNode();
         p.put("patientName", persona.name());
@@ -256,7 +260,23 @@ public class SurgicalWardSeeder {
         return true;
     }
 
-    /** 科室名对诊断：先精确、再包含，匹配不上给普外口径（不至于造出个空诊断）。 */
+    /**
+     * 甲乳外科的诊断按性别分：女性才收乳腺病种，男性只收甲状腺病种。
+     *
+     * <p>原来甲乳科固定给「甲状腺结节」一条，排台侧又按科室目录轮转乳腺术式，两边各造各的，
+     * 于是出现「男患者 · 甲状腺结节诊断 · 乳腺部分切除术」——诊断不支持术式，性别也不对。
+     * 乳腺病种给到女性后，乳腺术式的适应证（诊断含「乳腺」）才有对应的诊断可对上。
+     */
+    private static String[] diagnosisFor(String deptName, int gender) {
+        if (deptName.contains("甲乳") && gender == 2 && SimRand.r().nextInt(100) < 55) {
+            return DIAGNOSIS_BREAST;
+        }
+        return diagnosisOf(deptName);
+    }
+
+    /**
+     * 科室名对诊断：先精确、再包含，匹配不上给普外口径（不至于造出个空诊断）。
+     */
     private static String[] diagnosisOf(String deptName) {
         String[] hit = DIAGNOSIS.get(deptName);
         if (hit != null) {

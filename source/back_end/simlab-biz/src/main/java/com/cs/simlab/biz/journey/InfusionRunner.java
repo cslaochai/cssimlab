@@ -65,6 +65,9 @@ public final class InfusionRunner {
     /** 需要皮试的抗菌药族：目录里挑到这类主药，处方明细带 is_skin_test=1 */
     private static final String[] SKIN_TEST_KEYWORDS = {"头孢", "青霉素", "哌拉西林", "阿莫西林", "美洛西林", "氨苄西林"};
 
+    /** 一条门诊排班的号源上限（与 HIS OpdSourceQuota.PER_SHIFT_MAX 同口径：一条排班 = 一个出诊诊次，20 号） */
+    private static final int SHIFT_SOURCE_CAP = 20;
+
     private final BizSimProperties props;
     private final JsonHttp http;
     private final MasterDataService master;
@@ -508,8 +511,10 @@ public final class InfusionRunner {
                                List<Step> steps) {
         SlotInfo slot = master.nextSlotForDept(cfg.getClinicDeptId());
         if (slot == null) {
-            // 号源被打光：按科室补号后再取（和门诊链路同一套补能）
-            master.growCapacityNow(pool.one("scheduler"), pool.one("outpatient"), registrar);
+            // 号源被打光：按科室补号后再取（和门诊链路同一套补能）。
+            // 传 clinicDeptId：本科室班次都顶到 20 号诊次上限时，靠「加开一个诊次」扩容，
+            // 只加号的话会出现「补号后仍为空」，把号满误报成系统缺陷。
+            master.growCapacityNow(pool.one("scheduler"), pool.one("outpatient"), registrar, cfg.getClinicDeptId());
             slot = master.nextSlotForDept(cfg.getClinicDeptId());
         }
         if (slot == null) {
@@ -976,7 +981,9 @@ public final class InfusionRunner {
             if (n.path("status").asInt(0) != 1 || n.path("publishStatus").asInt(0) != 2) {
                 continue;
             }
-            best = n;
+            if (best == null || n.path("availableSource").asInt(0) > best.path("availableSource").asInt(0)) {
+                best = n;
+            }
             if (n.path("availableSource").asInt(0) > 0) {
                 break;
             }
@@ -990,9 +997,16 @@ public final class InfusionRunner {
         long doctorId = best.path("doctorId").asLong(0);
         String doctorName = best.path("doctorName").asText("");
         if (best.path("availableSource").asInt(0) <= 0) {
+            // 加号只能在诊次上限的余量里加（HIS OpdSourceQuota.PER_SHIFT_MAX = 20 号/班）。
+            // 原来固定塞 50 个，HIS 直接整条拒：「加号后总号源 70 个，超过单条排班上限 20」，
+            // 表现成「补号源失败」，实际是这条班已经放满、该走加开诊次。
+            int headroom = SHIFT_SOURCE_CAP - best.path("totalSource").asInt(0);
+            if (headroom <= 0) {
+                return null;
+            }
             ObjectNode add = http.mapper().createObjectNode();
             add.put("scheduleId", scheduleId);
-            add.put("addNum", 50);
+            add.put("addNum", headroom);
             add.put("reason", "门诊输液患者号源补充");
             CallResult added = call("补号源", "/schedule/addSource", scheduler == null ? registrar : scheduler, add, steps);
             if (!ok(added)) {

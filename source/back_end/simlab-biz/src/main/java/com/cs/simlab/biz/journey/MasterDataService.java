@@ -176,10 +176,27 @@ public final class MasterDataService {
      * 否则「测出来的失败」其实是号源打光，不是被测行为。
      */
     public synchronized boolean growCapacityNow(RoleSession scheduler, RoleSession outpatient, RoleSession reader) {
+        return growCapacityNow(scheduler, outpatient, reader, null);
+    }
+
+    /**
+     * 补能（可指定科室）。
+     *
+     * <p>指定了 focusDeptId 就只认这个科室：调用方（如输液单链路）已经按本科室班次余量加过号，
+     * 走到这里说明本科室班次都顶到诊次上限，唯一的解是给本科室再加开一个诊次（{@link ScheduleSeeder#topUpShift}）。
+     * 这时**不能再走全院加号**——全院加号会把号加到别的科室有余量的班次上、返回「补到了」，
+     * 本科室照样一个号没有，现象是「补号后仍为空」，把号满误报成缺陷（实测 19580005 就这么挂不上）。
+     *
+     * @param focusDeptId 需要补号的科室；null 时保持全院口径的旧行为（只加号）
+     */
+    public synchronized boolean growCapacityNow(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
+                                                Long focusDeptId) {
         if (scheduler == null) {
             return false;
         }
-        boolean grown = seeder.topUpSource(scheduler, reader, LocalDate.now());
+        boolean grown = focusDeptId == null
+                ? seeder.topUpSource(scheduler, reader, LocalDate.now())
+                : seeder.topUpShift(scheduler, outpatient, reader, LocalDate.now(), focusDeptId);
         refreshSlots(null, scheduler, outpatient, reader);
         return grown;
     }

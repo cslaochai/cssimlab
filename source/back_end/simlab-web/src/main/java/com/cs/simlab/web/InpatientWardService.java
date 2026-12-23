@@ -4,6 +4,7 @@ import com.cs.simlab.biz.config.BizSimProperties;
 import com.cs.simlab.biz.insurance.MssInsuranceClient;
 import com.cs.simlab.biz.journey.CaApprover;
 import com.cs.simlab.biz.journey.CertSeeder;
+import com.cs.simlab.biz.journey.DeathChainActor;
 import com.cs.simlab.biz.journey.InpatientWardActor;
 import com.cs.simlab.biz.journey.InpatientWardActor.HisState;
 import com.cs.simlab.biz.journey.InpatientWardActor.WardContext;
@@ -63,6 +64,16 @@ public class InpatientWardService {
     private final MssInsuranceClient insurance;
 
     private volatile InpatientWardActor actor;
+    /** 死亡后续文书执行器：死亡离院之后接着开证→审核→签发→打印→上报→登记。 */
+    private volatile DeathChainActor deathChain;
+    /** 住院状态机用的岗位池（死亡链路要按科室找科主任，得从同一池里取）。 */
+    private volatile RolePool rolePool;
+
+    // ── 每日死亡名额：真实三甲一天院内死亡个位数，仿真压到 2~3 例，自然日重置 ──
+    private final java.util.Random deathRand = new java.util.Random();
+    private volatile String deathDay = "";
+    private volatile int deathTarget;
+    private volatile int deathDone;
 
     private final LongAdder admitted = new LongAdder();
     private final LongAdder advanced = new LongAdder();
@@ -479,6 +490,10 @@ public class InpatientWardService {
             // 出院是终态：收尾实例并计当日聚合。
             persist.addStep(inst.getId(), new SimPersistService.StepRecord(
                     res.stage(), null, null, res.httpStatus(), res.bizCode(), true, res.ms(), res.message()));
+            // 死亡离院不是终点：证明与登记两条文书线接着走，走完才收尾（失败只留痕，不改出院结果）
+            if (res.extra() != null && Boolean.TRUE.equals(res.extra().get("death"))) {
+                runDeathChain(inst, ctx, res.extra(), actions);
+            }
             persist.finishInstance(inst.getId(), "SUCCESS", InpatientWardActor.STAGE_DISCHARGED,
                     null, null, ctxJson(ctx));
             discharged.increment();
@@ -522,8 +537,13 @@ public class InpatientWardService {
         if (planAt == null) {
             return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_BILLED, "缺少入院时间，算不出计划出院时刻");
         }
-        // ① 到点出院：文书还没签的先补一轮文书（下一轮再结算），已签的直接结算出院
+        // ① 到点出院：死亡离院不走出院评估（人已死，不签出院评估），直接结算按死亡办离院；
+        //    常规出院：文书还没签的先补一轮文书（下一轮再结算），已签的直接结算出院
         if (!now.isBefore(planAt)) {
+            int deathSeq = claimDeath(cfg);
+            if (deathSeq > 0) {
+                return deathDischarge(ctx, deathSeq);
+            }
             if (!ctx.dischargeDocsReady) {
                 InpatientWardActor.StageResult docs = actor.prepareDischargeDocs(ctx);
                 if (!docs.ok()) {
@@ -553,6 +573,53 @@ public class InpatientWardService {
         return actor.nursingRound(ctx, InpatientWardActor.STAGE_BILLED, ctx.roundIndex);
     }
 
+    /**
+     * 死亡后续文书（证明 + 登记）跑一遍，逐步写进留痕。
+     *
+     * <p>三种收尾口径按当天第几例轮换：第 1 例办到底（签发+打印+上报+登记确认），第 2 例停在已审核
+     * 留着等医务科签发，第 3 例登记只存草稿等家属领联次——台账上因此每天都能看到不同状态的真实单据。
+     *
+     * <p>任何一步失败都只留痕：出院已经办完，人已死亡离院，证明办不办得下去不影响住院终态。
+     */
+    private void runDeathChain(SimRunInstance inst, WardContext ctx, Map<String, Object> extra,
+                               List<Map<String, Object>> actions) {
+        if (deathChain == null) {
+            return;
+        }
+        String deathTime = extra.get("deathTime") == null ? "" : String.valueOf(extra.get("deathTime"));
+        int seq = extra.get("deathSeq") instanceof Number n ? n.intValue() : 1;
+        int mode = switch (seq) {
+            case 1 -> DeathChainActor.MODE_FULL;
+            case 2 -> DeathChainActor.MODE_AWAIT_ISSUE;
+            default -> DeathChainActor.MODE_REGISTER_DRAFT;
+        };
+        RoleSession doctor = rolePool == null ? null : rolePool.doctorByEmployeeId(ctx.doctorId);
+        List<Map<String, Object>> steps;
+        try {
+            steps = deathChain.run(ctx, deathTime, doctor, mode);
+        } catch (Exception e) {
+            log.warn("[住院仿真] 死亡后续文书异常 admissionId={}：{}", ctx.admissionId, e.toString());
+            return;
+        }
+        boolean allOk = true;
+        StringBuilder summary = new StringBuilder();
+        for (Map<String, Object> s : steps) {
+            boolean ok = Boolean.TRUE.equals(s.get("ok"));
+            allOk = allOk && ok;
+            String name = String.valueOf(s.get("step"));
+            String msg = s.get("message") == null ? null : String.valueOf(s.get("message"));
+            persist.addStep(inst.getId(), new SimPersistService.StepRecord(
+                    "死亡文书-" + name, null, null,
+                    s.get("httpStatus") instanceof Integer hs ? hs : null,
+                    s.get("bizCode") instanceof Integer bc ? bc : null,
+                    ok, 0L, msg));
+            summary.append(summary.length() == 0 ? "" : " → ").append(name).append(ok ? "✓" : "×");
+        }
+        actions.add(action("DEATH_CHAIN", ctx.patientName, ctx.bedNo, allOk,
+                "死亡后续：" + summary, null, null));
+        log.info("[住院仿真] 死亡后续文书 admissionId={} 第 {} 例：{}", ctx.admissionId, seq, summary);
+    }
+
     /** DISCHARGE_READY：出院文书已签，等到计划出院时刻结算办理出院。 */
     private InpatientWardActor.StageResult dischargeWhenDue(WardContext ctx, BizSimProperties.InpatientWard cfg) {
         LocalDateTime planAt = plannedDischargeOf(ctx, cfg);
@@ -563,7 +630,32 @@ public class InpatientWardService {
         if (!ctx.dischargeDocsReady) {
             return actor.prepareDischargeDocs(ctx);
         }
-        return actor.settleAndDischarge(ctx);
+        return dischargeOrDeath(ctx, cfg);
+    }
+
+    /**
+     * 到点出院的两种去向：死亡离院（当天有名额时）或常规出院。
+     *
+     * <p>死亡离院不走出院预审/评估签名：人已经死了不签「出院评估」，直接结算 → 按死亡口径办离院。
+     * 死亡名额领到手但结算或出院被 HIS 驳回时退回名额，留痕照常记失败。
+     */
+    private InpatientWardActor.StageResult dischargeOrDeath(WardContext ctx, BizSimProperties.InpatientWard cfg) {
+        int seq = claimDeath(cfg);
+        if (seq <= 0) {
+            return actor.settleAndDischarge(ctx);
+        }
+        return deathDischarge(ctx, seq);
+    }
+
+    /** 办死亡离院并把「当天第几例」带进 extra，供后续文书按口径收尾；失败退回名额（留痕照常记失败）。 */
+    private InpatientWardActor.StageResult deathDischarge(WardContext ctx, int seq) {
+        InpatientWardActor.StageResult res = actor.deathDischarge(ctx);
+        if (res.ok()) {
+            res.extra().put("deathSeq", seq);
+        } else {
+            refundDeath();
+        }
+        return res;
     }
 
     /** 计划出院时刻：优先用上下文里按临床路径/科室标准日抽样出的计划出院时刻，旧上下文退回固定时长口径。 */
@@ -885,7 +977,49 @@ public class InpatientWardService {
             CertSeeder seeder = new CertSeeder(http, cfg.getSignPin(), caApprover);
             actor = new InpatientWardActor(http, pool, seeder, cfg.getSignPin(), insurance, props);
         }
+        if (deathChain == null) {
+            deathChain = new DeathChainActor(http, pool);
+        }
+        rolePool = pool;
         return pool;
+    }
+
+    /**
+     * 领一个当天死亡名额：当天目标在 {@code deathPerDayMin~deathPerDayMax} 之间随机（2~3 例），
+     * 名额未用完时按 {@code deathChance} 概率把这一位「到点出院」的患者改成死亡离院。
+     *
+     * <p>只在「到点出院」这一个点判断，不额外造死亡患者：死亡是出院的一种去向，
+     * 仿真侧不凭空让人死，床位、诊断、住院日、结算都还是这条住院线上原本的数据。
+     *
+     * @return 当天第几例死亡（1 起）；0 表示这轮不出死亡
+     */
+    private synchronized int claimDeath(BizSimProperties.InpatientWard cfg) {
+        int max = Math.max(0, cfg.getDeathPerDayMax());
+        if (max <= 0) {
+            return 0;
+        }
+        String today = LocalDate.now().toString();
+        if (!today.equals(deathDay)) {
+            deathDay = today;
+            int min = Math.min(Math.max(0, cfg.getDeathPerDayMin()), max);
+            deathTarget = min + (max > min ? deathRand.nextInt(max - min + 1) : 0);
+            deathDone = 0;
+            if (deathTarget > 0) {
+                log.info("[住院仿真] {} 死亡名额 {} 例", today, deathTarget);
+            }
+        }
+        if (deathDone >= deathTarget || deathRand.nextDouble() >= cfg.getDeathChance()) {
+            return 0;
+        }
+        deathDone++;
+        return deathDone;
+    }
+
+    /** 死亡名额已领但结算/出院失败：把名额退回去，下一轮换人（别让一例失败吃掉整天的额度）。 */
+    private synchronized void refundDeath() {
+        if (deathDone > 0) {
+            deathDone--;
+        }
     }
 
     private String nextActionOf(String stage) {

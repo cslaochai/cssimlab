@@ -588,6 +588,29 @@ public final class RolePool {
     }
 
     /**
+     * 取指定科室的科主任（10037）会话。
+     *
+     * <p>死亡证明的审核是科内把关，HIS 按死亡科室做数据范围收口：别的科室科主任点审核会被 403，
+     * 所以不能拿 {@link #loginChiefDoctor()} 随便顶一位，必须按科室找人。
+     */
+    public synchronized RoleSession chiefFor(long deptId) {
+        for (RoleSession s : doctors()) {
+            if ("10037".equals(s.roleCode()) && s.deptId() == deptId) {
+                return s;
+            }
+        }
+        if (userDirectory == null) {
+            return null;
+        }
+        for (UserDirectory.Staff st : userDirectory.staff()) {
+            if (st.hasRole("10037") && st.deptId() == deptId) {
+                return loginDoctorByEmployeeId(st.empId());
+            }
+        }
+        return null;
+    }
+
+    /**
      * 取科主任（10037）会话：用于主管医师为急诊医生（10019，无住院病历权限）时，
      * 按 HIS「科主任可代为主持出院评估」口径完成评估与出院办理。
      */

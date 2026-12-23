@@ -390,14 +390,15 @@ public class OperationTheatreService {
             return out;
         }
         String token = sessionToken();
-        List<String> rooms = c.roomList();
+        LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
+        // 起点按日期轮转：固定从 1 号开始的话，每天第一台永远落 1 号（详见 rotateByDay 注释）
+        List<String> rooms = rotateByDay(c.roomList(), now);
         if (rooms.isEmpty()) {
             out.put("ok", false);
             out.put("message", "rooms 没配，排不了台");
             return out;
         }
 
-        LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
         boolean night = isNight(now, c);
         List<JsonNode> today = new ArrayList<>(todayRows(token));
         Map<Long, Boolean> usedAdmission = new HashMap<>();
@@ -717,6 +718,32 @@ public class OperationTheatreService {
     }
 
     /**
+     * 当天的手术间遍历顺序：起点按日期在清单上轮转。
+     *
+     * <p>原来固定从「1号手术间」开始遍历，而每天开场时所有间都空、{@code start} 全部并列，
+     * 代码用「严格早于」比较，并列就保留先遇到的那个 —— 于是每天第一台永远落 1 号、
+     * 第二台 2 号……一个月下来 1 号累计 80 台、15 号以后只有二十几台，
+     * 利用率表一眼就看出是造的。
+     *
+     * <p>起点按 epochDay 轮转后，规则不变（仍然选最早能开工的间，同一间连续接台也保留），
+     * 但"每天从哪一间开始铺"会摊到全部择期间上，长周期利用率自然收敛。
+     */
+    private static List<String> rotateByDay(List<String> rooms, LocalDateTime at) {
+        int n = rooms.size();
+        if (n <= 1) {
+            return rooms;
+        }
+        int offset = (int) Math.floorMod(at.toLocalDate().toEpochDay(), (long) n);
+        if (offset == 0) {
+            return rooms;
+        }
+        List<String> out = new ArrayList<>(n);
+        out.addAll(rooms.subList(offset, n));
+        out.addAll(rooms.subList(0, offset));
+        return out;
+    }
+
+    /**
      * 挑一个能开工的（间 + 时段 + 麻醉）。
      *
      * <p>不是「挑最早空出来的间」就完事：HIS 排台会拦「同一主刀/麻醉不能同时分身两台」，
@@ -732,7 +759,7 @@ public class OperationTheatreService {
         LocalDateTime limit = night
                 ? nextDayStart(now, c)
                 : now.toLocalDate().atTime(LocalTime.parse(c.getDayEnd()));
-        List<String> rooms = night ? List.of(c.getNightRoom()) : c.roomList();
+        List<String> rooms = night ? List.of(c.getNightRoom()) : rotateByDay(c.roomList(), now);
         LocalDateTime earliest = now.plusMinutes(lead);
         int gap = night ? Math.max(0, c.getNightGap()) : Math.max(0, c.getRoomGapMinutes());
         List<Long> anesthes = anesthetistsFor(t.level());

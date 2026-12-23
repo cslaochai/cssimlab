@@ -2806,6 +2806,26 @@ public class BizSimProperties {
         private int dailyChargePages = 5;
         /** 床日计费巡检间隔（秒）：比状态机快，账要跟着天走。 */
         private int dailyChargeIntervalSeconds = 60;
+        /**
+         * 每天造几例院内死亡（自然日重置，当天取值在 min~max 之间随机）。
+         *
+         * <p>死亡不是独立造数：只有「已到计划出院时刻」的在院患者才可能走到这一步，走的是
+         * 出院办理的死亡口径（离院方式=死亡 + 死亡标志），HIS 当场打主索引死亡标记；
+         * 之后死亡证明（开证→科主任审核→医务科签发→打印→统计上报）与死亡登记（填报→确认）
+         * 由 {@code DeathChainActor} 接着跑。取 0 即完全不造死亡。
+         */
+        private int deathPerDayMin = 2;
+        /** 当天死亡例数上界（含）：真实三甲一天院内死亡个位数，仿真压到 2~3 例即可。 */
+        private int deathPerDayMax = 3;
+        /** 拿到当天死亡名额后，真正落在这位到点出院患者身上的概率：不是每个出院的人都死。 */
+        private double deathChance = 0.6;
+
+        public int getDeathPerDayMin() { return deathPerDayMin; }
+        public void setDeathPerDayMin(int deathPerDayMin) { this.deathPerDayMin = deathPerDayMin; }
+        public int getDeathPerDayMax() { return deathPerDayMax; }
+        public void setDeathPerDayMax(int deathPerDayMax) { this.deathPerDayMax = deathPerDayMax; }
+        public double getDeathChance() { return deathChance; }
+        public void setDeathChance(double deathChance) { this.deathChance = deathChance; }
 
         public boolean isDailyChargeEnabled() { return dailyChargeEnabled; }
         public void setDailyChargeEnabled(boolean dailyChargeEnabled) { this.dailyChargeEnabled = dailyChargeEnabled; }

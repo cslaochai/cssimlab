@@ -179,6 +179,8 @@ const STAGE_LABELS = {
   BILLED: '账单核对',
   SETTLED: '已结算',
   DISCHARGED: '已出院',
+  DISCHARGE_READY: '待办出院',
+  DEATH_CHAIN: '死亡证明与登记',
 }
 function stageLabel(stage) {
   return STAGE_LABELS[stage] || stage || '—'

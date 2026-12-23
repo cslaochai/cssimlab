@@ -738,17 +738,64 @@ public final class InpatientWardActor {
         if (cashier == null || registrar == null || doctor == null) {
             return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
         }
+        SettleOutcome settled = settleBeforeDischarge(ctx, cashier, doctor);
+        if (!settled.ok()) {
+            return settled.fail();
+        }
+        long billId = settled.billId();
+        Map<String, Object> payment = settled.payment();
+
+        // 出院带药：医师在出院小结写带药医嘱 → 药剂师开带药单 → 药房窗口发药。
+        // 放在出院前，和真实窗口一致（先取药再办出院）；药剂师缺会话/药房异常只留痕，不阻断出院。
+        DischargeDrugWriter.Result drug = DischargeDrugWriter.write(http, pool, ctx.admissionId, "仿真：普通病区出院带药");
+        if (!drug.ok()) {
+            log.warn("[ward] 出院带药未完成 admissionId={}: {}", ctx.admissionId, drug.message());
+        }
+        ObjectNode dis = http.mapper().createObjectNode();
+        dis.put("admissionId", ctx.admissionId);
+        dis.put("dischargeTime", LocalDateTime.now().minusMinutes(5).format(TS));
+        dis.put("dischargeDoctorId", doctor.employeeId());
+        dis.put("dischargeWay", 1);
+        dis.put("deathFlag", 0);
+        // 老上下文可能没有诊断（上线前已入院的），按当前病区科室补一条，避免出院写成「待查」
+        String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
+                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName,
+                        ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name() : ctx.diagnosisName;
+        dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
+        dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
+        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        if (d.bizCode() != 200) {
+            return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);
+        }
+        // 出院后结束在径记录，路径统计落到已完成（失败不阻断出院）
+        try {
+            PathwayPlan.finish(http, doctor, ctx.admissionId);
+        } catch (Exception e) {
+            log.warn("[ward] 结束临床路径失败 admissionId={}: {}", ctx.admissionId, e.getMessage());
+        }
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("billId", billId);
+        extra.putAll(payment);
+        return StageResult.pass(STAGE_DISCHARGED, "结算完成，已办理出院并释放床位", extra);
+    }
+
+    /**
+     * 出院前的结算动作（正常出院与死亡离院共用）：补病案首页 → 住院结算 → 医保试算/正式结算 → 收自付差额 → 医保清单报盘。
+     * 只做钱的部分，不含出院带药与出院登记——死亡病例不发带药。
+     */
+    private SettleOutcome settleBeforeDischarge(WardContext ctx, RoleSession cashier, RoleSession doctor) {
         // 病案首页只写主诊断等于废首页：CC/MCC 只从其他诊断判，缺了它订单只进基础组、清单报盘也没有 CC/MCC 段。
         // 结算前补齐（首页在院期间可改，归档后不可改），失败只留痕不阻断出院。
         WardCaseCoding.writeQuietly(http, doctor, ctx.admissionId,
                 WardCaseCoding.plan(ctx.diagnosisCode, ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays),
                 ctx.admitAt());
         ObjectNode settle = http.mapper().createObjectNode();
-        settle.put("admissionId", ctx.admissionId);        settle.put("settleMode", ctx.insured ? 2 : 1);
+        settle.put("admissionId", ctx.admissionId);
+        settle.put("settleMode", ctx.insured ? 2 : 1);
         settle.put("remark", "仿真：出院前一次性结清");
         CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
         if (s.bizCode() != 200) {
-            return StageResult.fail(STAGE_SETTLED, "住院结算失败：" + s.message(), s);
+            return SettleOutcome.failed(StageResult.fail(STAGE_SETTLED, "住院结算失败：" + s.message(), s));
         }
         long billId = s.data().path("id").asLong(0);
         Map<String, Object> payment = new LinkedHashMap<>();
@@ -783,39 +830,79 @@ public final class InpatientWardActor {
                 }
             }
         }
+        return SettleOutcome.succeeded(billId, payment);
+    }
 
-        // 出院带药：医师在出院小结写带药医嘱 → 药剂师开带药单 → 药房窗口发药。
-        // 放在出院前，和真实窗口一致（先取药再办出院）；药剂师缺会话/药房异常只留痕，不阻断出院。
-        DischargeDrugWriter.Result drug = DischargeDrugWriter.write(http, pool, ctx.admissionId, "仿真：普通病区出院带药");
-        if (!drug.ok()) {
-            log.warn("[ward] 出院带药未完成 admissionId={}: {}", ctx.admissionId, drug.message());
+    private record SettleOutcome(StageResult fail, long billId, Map<String, Object> payment) {
+        static SettleOutcome succeeded(long billId, Map<String, Object> payment) {
+            return new SettleOutcome(null, billId, payment);
         }
-        ObjectNode dis = http.mapper().createObjectNode();
-        dis.put("admissionId", ctx.admissionId);
-        dis.put("dischargeTime", LocalDateTime.now().minusMinutes(5).format(TS));
-        dis.put("dischargeDoctorId", doctor.employeeId());
-        dis.put("dischargeWay", 1);
-        dis.put("deathFlag", 0);
-        // 老上下文可能没有诊断（上线前已入院的），按当前病区科室补一条，避免出院写成「待查」
+
+        static SettleOutcome failed(StageResult fail) {
+            return new SettleOutcome(fail, 0, Map.of());
+        }
+
+        boolean ok() {
+            return fail == null;
+        }
+    }
+
+    /**
+     * 死亡离院：结算照办，出院按死亡口径登记（离院方式=死亡、死亡标志=1），HIS 当场给主索引打死亡标记，
+     * 之后该患者再也不能挂号/办入院。
+     *
+     * <p>为什么死亡也要先结算：HIS 的出院门禁要求账单已结清（死亡病例不走出院评估），欠着费办不了死亡离院，
+     * 与真实窗口一致——人走了家属照样要结账。
+     *
+     * <p>返回 extra 里带 deathTime：死亡证明上的死亡时间必须与离院时点逐秒一致，否则 HIS 签发时会驳回，
+     * 所以这里算一次时间，交给死亡链路原样使用。
+     */
+    public StageResult deathDischarge(WardContext ctx) {
+        RoleSession cashier = pool.one("cashier");
+        RoleSession registrar = pool.one("nurse");
+        RoleSession doctor = doctorOf(ctx);
+        if (cashier == null || registrar == null || doctor == null) {
+            return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
+        }
+        SettleOutcome settled = settleBeforeDischarge(ctx, cashier, doctor);
+        if (!settled.ok()) {
+            return settled.fail();
+        }
         String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
                 ? WardDiagnosis.pick(ctx.deptName, ctx.wardName,
                         ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name() : ctx.diagnosisName;
-        dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
-        dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
+        String dischargeDiagnosis = WardDiagnosis.dischargeName(diagnosisName);
+        String deathTime = LocalDateTime.now().minusMinutes(3).format(TS);
+        ObjectNode dis = http.mapper().createObjectNode();
+        dis.put("admissionId", ctx.admissionId);
+        dis.put("dischargeTime", deathTime);
+        dis.put("dischargeDoctorId", doctor.employeeId());
+        // 5 = 死亡（DischargeWayEnum），与 deathFlag=1 同时给：HIS 两个字段都校验，只给一个会被驳回
+        dis.put("dischargeWay", 5);
+        dis.put("deathFlag", 1);
+        dis.put("dischargeDiagnosis", dischargeDiagnosis);
+        dis.put("dischargeSummary", "住院期间病情进行性恶化，经积极抢救无效，于 " + deathTime
+                + " 临床死亡。死亡诊断：" + dischargeDiagnosis + "。已向家属告知并取得知情同意，遗体按规定处置。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
         if (d.bizCode() != 200) {
-            return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);
+            return StageResult.fail(STAGE_DISCHARGED, "办理死亡离院失败：" + d.message(), d);
         }
-        // 出院后结束在径记录，路径统计落到已完成（失败不阻断出院）
         try {
             PathwayPlan.finish(http, doctor, ctx.admissionId);
         } catch (Exception e) {
-            log.warn("[ward] 结束临床路径失败 admissionId={}: {}", ctx.admissionId, e.getMessage());
+            log.warn("[ward] 死亡离院后结束临床路径失败 admissionId={}: {}", ctx.admissionId, e.getMessage());
         }
         Map<String, Object> extra = new LinkedHashMap<>();
-        extra.put("billId", billId);
-        extra.putAll(payment);
-        return StageResult.pass(STAGE_DISCHARGED, "结算完成，已办理出院并释放床位", extra);
+        extra.put("billId", settled.billId());
+        extra.putAll(settled.payment());
+        extra.put("death", true);
+        extra.put("deathTime", deathTime);
+        extra.put("admissionId", ctx.admissionId);
+        extra.put("patientName", ctx.patientName);
+        extra.put("deptId", ctx.deptId);
+        extra.put("diagnosisName", diagnosisName);
+        extra.put("diagnosisCode", ctx.diagnosisCode);
+        return StageResult.pass(STAGE_DISCHARGED, "结算完成，已按死亡办理离院（死亡时间 " + deathTime + "）", extra);
     }
 
     /**

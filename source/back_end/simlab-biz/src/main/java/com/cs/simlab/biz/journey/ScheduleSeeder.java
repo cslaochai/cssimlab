@@ -275,10 +275,9 @@ public final class ScheduleSeeder {
         }
         List<Existing> occupied = listDay(reader, deptId, date);
         BizSimProperties.Journey cfg = props.getJourney();
-        // 先按正常门诊诊次找（上午/下午）；两个诊次被占满时，真实医院消化加号的最后一招是「加开午间/夜间门诊」：
-        // 诊室是硬的（HIS 校验一间诊室同一时段只能一名出诊医师），但诊室的空闲时段还空着。
-        Variant[] shifts = {new Variant(SHIFT_AM, "08:00", "12:00"), new Variant(SHIFT_PM, "14:00", "17:30"),
-                new Variant(0L, "12:00", "14:00"), new Variant(0L, "18:00", "20:00")};
+        // 只在标准门诊诊次里找：HIS 的排班时段与班别都由「班次字典」带出（缺 shiftId 直接 500
+        // 「请选择班次」），午间/夜间门诊要开得先在班次字典里建一条，不是这里塞时间能绕过去的。
+        Variant[] shifts = {new Variant(SHIFT_AM, "08:00", "12:00"), new Variant(SHIFT_PM, "14:00", "17:30")};
         for (Plan p : plans()) {
             if (p.deptId() != deptId || p.doctorId() <= 0) {
                 continue;

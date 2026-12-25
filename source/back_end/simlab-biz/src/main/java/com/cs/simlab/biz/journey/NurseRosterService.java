@@ -665,13 +665,18 @@ public final class NurseRosterService {
         Set<String> occupied = new LinkedHashSet<>();
         List<Cell> cells = new ArrayList<>();
         for (JsonNode c : data.path("cells")) {
-            occupied.add(c.path("employeeId").asText("") + "|" + c.path("scheduleDate").asText(""));
+            int status = c.path("scheduleStatus").asInt(0);
+            // 只把「已排上班」的格记为占用：旧班把人排成休息的格不占人，补位时可把这位护士排上班。
+            // 休息格仍进 cells 供基线避让（工时/连击），只是不挡选员。
+            if (status == 1) {
+                occupied.add(c.path("employeeId").asText("") + "|" + c.path("scheduleDate").asText(""));
+            }
             String ds = c.path("scheduleDate").asText("");
             if (ds.length() < 10) {
                 continue;
             }
             cells.add(new Cell(c.path("employeeId").asLong(0), LocalDate.parse(ds.substring(0, 10)),
-                    c.path("shiftId").asLong(0), c.path("scheduleStatus").asInt(0)));
+                    c.path("shiftId").asLong(0), status));
         }
         JsonNode sum = data.path("publishSummary");
         PublishSummary publish = new PublishSummary(
@@ -1060,33 +1065,43 @@ public final class NurseRosterService {
         String firstError = null;
         for (Map.Entry<LocalDate, List<Assignment>> e : plan.byDate().entrySet()) {
             LocalDate date = e.getKey();
-            Map<Long, List<Nurse>> byShift = new LinkedHashMap<>();
-            List<Nurse> rest = new ArrayList<>();
             for (Assignment a : e.getValue()) {
                 if (a.shift() == null) {
-                    rest.add(a.nurse());
+                    // 休息格不覆盖旧班：旧班把护士排成休息的格，补位只把缺额的人排上班，
+                    // 不把已在岗的人改成休息（覆盖成休会凭空制造缺员）。
+                    continue;
+                }
+                CallResult r = upsertCell(head, unit, date, a.shift().id(), a.nurse(), 1);
+                if (r.bizCode() == 200) {
+                    written++;
                 } else {
-                    byShift.computeIfAbsent(a.shift().id(), k -> new ArrayList<>()).add(a.nurse());
-                }
-            }
-            for (Map.Entry<Long, List<Nurse>> s : byShift.entrySet()) {
-                BatchResult br = batch(head, unit, date, 1, s.getKey(), s.getValue(), "仿真铺班");
-                written += br.created();
-                if (br.error() != null) {
                     failed++;
-                    firstError = firstError == null ? date + " " + br.error() : firstError;
-                }
-            }
-            if (!rest.isEmpty()) {
-                BatchResult br = batch(head, unit, date, 2, null, rest, "仿真铺班");
-                written += br.created();
-                if (br.error() != null) {
-                    failed++;
-                    firstError = firstError == null ? date + " " + br.error() : firstError;
+                    firstError = firstError == null ? date + " " + r.message() : firstError;
                 }
             }
         }
         return new WriteResult(written, failed, firstError);
+    }
+
+    /**
+     * 单格排班（覆盖语义）：已存在的格子带原事实 id 走更新，旧「休息」格可改成「上班」。
+     * 批量补位 {@link #batch} 对已有格一律跳过，旧班钉在休息上时补不进去，缺额日就靠这一格兜底。
+     */
+    private CallResult upsertCell(RoleSession head, Unit unit, LocalDate date, Long shiftId,
+                                  Nurse nurse, int status) {
+        ObjectNode body = mapper.createObjectNode();
+        body.put("unitType", unit.unitType());
+        body.put("wardId", unit.id());
+        body.put("employeeId", nurse.id());
+        body.put("scheduleDate", date.toString());
+        body.put("scheduleStatus", status);
+        if (shiftId != null) {
+            body.put("shiftId", shiftId);
+        } else {
+            body.putNull("shiftId");
+        }
+        body.put("remark", "仿真铺班");
+        return http.post("/nursing/schedule/upsert", head.token(), body.toString());
     }
 
     /**

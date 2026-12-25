@@ -470,7 +470,9 @@ public final class InpatientWardActor {
         if (!ctx.certReady) {
             return StageResult.skip(STAGE_ORDER_VERIFIED, "医嘱链未启用，校对跳过");
         }
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (nurse == null) {
             return StageResult.fail(STAGE_ORDER_VERIFIED, "找不到护士岗位", null);
         }
@@ -493,7 +495,9 @@ public final class InpatientWardActor {
 
     /** 入院护理评估五类量表（Braden / Morse / NRS / Caprini / 管路滑脱）。 */
     public StageResult assess(WardContext ctx) {
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (nurse == null) {
             return StageResult.fail(STAGE_ASSESSED, "找不到护士岗位", null);
         }
@@ -519,7 +523,9 @@ public final class InpatientWardActor {
 
     /** 首班护理文书：入院即时三测 + 白班护理记录。后续时点由在院巡视阶段补。 */
     public StageResult nursingFirstShift(WardContext ctx) {
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (nurse == null) {
             return StageResult.fail(STAGE_NURSING_RECORDED, "找不到护士岗位", null);
         }
@@ -542,7 +548,9 @@ public final class InpatientWardActor {
 
     /** 在院巡视：补下一批三测/护理记录（白班午后、小夜、大夜按入院时长轮次补）。 */
     public StageResult nursingRound(WardContext ctx, String currentStage, int roundIndex) {
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (nurse == null) {
             return StageResult.fail(currentStage, "找不到护士岗位", null);
         }
@@ -575,7 +583,9 @@ public final class InpatientWardActor {
         if (!ctx.certReady) {
             return StageResult.skip(STAGE_ORDERS_EXECUTED, "医嘱链未启用，执行计费跳过");
         }
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (nurse == null) {
             return StageResult.fail(STAGE_ORDERS_EXECUTED, "找不到护士岗位", null);
         }
@@ -647,7 +657,9 @@ public final class InpatientWardActor {
      */
     public StageResult prepareDischargeDocs(WardContext ctx) {
         RoleSession doctor = doctorOf(ctx);
-        RoleSession nurse = pool.one("nurse");
+        // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
+        // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
+        RoleSession nurse = pool.wardNurseFor(ctx.deptId);
         if (doctor == null) {
             return StageResult.fail(STAGE_DISCHARGE_READY, "找不到主管医生岗位", null);
         }
@@ -904,7 +916,12 @@ public final class InpatientWardActor {
      */
     public StageResult settleAndDischarge(WardContext ctx) {
         RoleSession cashier = pool.one("cashier");
-        RoleSession registrar = pool.one("nurse");
+        if (cashier == null) {
+            // 收费员(10015)与挂号台同岗：池里按 cashier 别名没登到时按挂号台口径再取一次
+            cashier = pool.registrar();
+        }
+        // 办出院登记的是本科护理岗（护士站办入出院），别科护士会被数据范围挡下
+        RoleSession registrar = pool.wardNurseFor(ctx.deptId);
         RoleSession doctor = doctorOf(ctx);
         if (cashier == null || registrar == null || doctor == null) {
             return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
@@ -1028,7 +1045,8 @@ public final class InpatientWardActor {
      */
     public StageResult deathDischarge(WardContext ctx) {
         RoleSession cashier = pool.one("cashier");
-        RoleSession registrar = pool.one("nurse");
+        // 办出院登记的是本科护理岗（护士站办入出院），别科护士会被数据范围挡下
+        RoleSession registrar = pool.wardNurseFor(ctx.deptId);
         RoleSession doctor = doctorOf(ctx);
         if (cashier == null || registrar == null || doctor == null) {
             return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
@@ -1442,9 +1460,18 @@ public final class InpatientWardActor {
             if (d != null) {
                 return d;
             }
+            // 上下文里有主管医师但池里没登：按工号补登本人。出院评估、病案签名 HIS 只认
+            // 患者主管医生或科主任，随机抓一位同院医生必然被「只有患者主管医生或科主任可以签」拒掉
+            d = pool.loginDoctorByEmployeeId(ctx.doctorId);
+            if (d != null) {
+                return d;
+            }
         }
-        RoleSession d = pool.one("doctor");
-        return d != null ? d : pool.one("respdoc");
+        RoleSession d = pool.loginDoctorForDept(ctx.deptId);
+        if (d != null) {
+            return d;
+        }
+        return pool.chiefFor(ctx.deptId);
     }
 
     // ── 量表项 ──────────────────────────────────────────────

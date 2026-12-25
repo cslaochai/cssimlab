@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.common.util.SimRand;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -196,6 +197,16 @@ public final class OpdDayBoard {
      * @param excluded 已经撞到约满的号段，别在本轮里反复撞
      */
     public SlotInfo pick(Long deptId, Set<Long> excluded) {
+        return pick(deptId, excluded, 0);
+    }
+
+    /**
+     * 带性别口径的取号：复诊患者性别已经定了，号源要挑收得下这个性别的科室
+     * （男患者挂进妇科，HIS 结诊时会按「妇科仅适用于女患者」把整份病历否掉）。
+     *
+     * @param gender 1-男 2-女；0 或其它值表示不限
+     */
+    public SlotInfo pick(Long deptId, Set<Long> excluded, int gender) {
         if (cells.isEmpty()) {
             return null;
         }
@@ -203,9 +214,9 @@ public final class OpdDayBoard {
         Set<Long> ex = excluded == null ? Set.of() : excluded;
         // 先按配额分配（每个班次都有保底号量），全到配额了再放开到 HIS 的号源上限：
         // 后者是「还有空号，别让患者白跑」，前者保证分布均匀，两者都用完才算真的没号。
-        Cell cell = choose(deptId, ex, now, true);
+        Cell cell = choose(deptId, ex, now, true, gender);
         if (cell == null) {
-            cell = choose(deptId, ex, now, false);
+            cell = choose(deptId, ex, now, false, gender);
         }
         if (cell == null) {
             return null;
@@ -230,11 +241,15 @@ public final class OpdDayBoard {
      * 只按缺口不加系数，早上还没开门时就会把下午的号先挂掉；
      * 只按时段不看缺口，热门科室会一直被挑中——两者都要。
      */
-    private Cell choose(Long deptId, Set<Long> excluded, int now, boolean softQuota) {
+    private Cell choose(Long deptId, Set<Long> excluded, int now, boolean softQuota, int gender) {
         List<Cell> candidates = new ArrayList<>();
         long total = 0;
         for (Cell c : cells) {
             if (deptId != null && c.unit.deptId() != deptId) {
+                continue;
+            }
+            // 性别口径：妇科/产科这类科室在 DeptProfile 里男占比为 0，直接跳过
+            if (gender > 0 && !DeptProfile.of(c.unit.deptName()).acceptsGender(gender)) {
                 continue;
             }
             int target = softQuota ? c.quota : c.cap;

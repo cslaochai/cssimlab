@@ -88,7 +88,7 @@ public class InpatientWardService {
     /** 当天已补过床日费的住院ID：内存去重，HIS 侧再按 sourceType+sourceId+itemCode 兜一层。 */
     private final Set<String> chargedToday = ConcurrentHashMap.newKeySet();
     /**
-     * 主诊断只有名称、字典也查不到编码的住院（急诊待查/急腹症这类不具体诊断）：不再纳管、不再重试，
+     * 纳管前明确诊断也没补上的住院（诊断名称在字典查不到、按科室确诊也写不进首页）：不再纳管、不再重试，
      * 等人工明确诊断。按 admissionId 记，进程内有效；重启后最多再撞一次就重新入列。
      */
     private final Set<Long> diagnosisBlocked = ConcurrentHashMap.newKeySet();
@@ -798,7 +798,7 @@ public class InpatientWardService {
         }
     }
 
-    /** 纳管前的主诊断体检：按科室取医生会话，能补就补病案首页主诊断，返回体检结论。 */
+    /** 纳管前的主诊断体检：按科室取医生会话，能补就补；诊断本身不具体时按落地科室确诊一个再补。 */
     private WardCaseCoding.MainDiagState ensureMainDiagnosis(RolePool pool, WardContext ctx) {
         RoleSession doctor = pool.loginDoctorForDept(ctx.deptId);
         if (doctor == null) {
@@ -807,8 +807,27 @@ public class InpatientWardService {
         if (doctor == null) {
             return WardCaseCoding.MainDiagState.UNKNOWN;
         }
-        return WardCaseCoding.fixMainDiagnosis(http, doctor, ctx.admissionId,
+        WardCaseCoding.MainDiagState state = WardCaseCoding.fixMainDiagnosis(http, doctor, ctx.admissionId,
                 ctx.diagnosisIcd(), ctx.diagnosisName);
+        if (state != WardCaseCoding.MainDiagState.MISSING) {
+            return state;
+        }
+        // 入院诊断本身就是不具体口径（急诊待查/发热待查/多发伤待排）：住院后经检查明确诊断是真实临床过程，
+        // 按落地病区科室取一条该科常见确诊病种补进首页。病名与编码取自 WardDiagnosis 成对维护的清单，
+        // 不按名称模糊猜码；补上才纳管，补不上仍交人工明确诊断。
+        WardDiagnosis.Case settled = WardDiagnosis.pick(ctx.deptName, ctx.wardName, ctx.ageDays, ctx.gender);
+        if (settled == null || settled.icd() == null || settled.icd().isBlank()) {
+            return state;
+        }
+        WardCaseCoding.MainDiagState retried = WardCaseCoding.fixMainDiagnosis(http, doctor, ctx.admissionId,
+                settled.icd(), settled.name());
+        if (retried == WardCaseCoding.MainDiagState.OK) {
+            log.info("纳管前明确诊断 admissionId={} 入院诊断=[{}] → 确诊={}({})",
+                    ctx.admissionId, ctx.diagnosisName, settled.name(), settled.icd());
+            ctx.diagnosisName = settled.name();
+            ctx.diagnosisCode = settled.icd();
+        }
+        return retried;
     }
 
     /** 用 HIS 在院列表的一行还原编排上下文（计划住院日/计划出院时刻按入院时间重新抽样）。 */

@@ -275,17 +275,30 @@ public final class MasterDataService {
         return nextSlot(java.util.Set.of());
     }
 
-    /** 带排除集的取号段：约满的号段记下来，别反复撞同一个。 */
+    /** 带头号的排除集取号段：约满的号段记下来，别反复撞同一个。 */
     public SlotInfo nextSlot(java.util.Set<Long> excludedSlotIds) {
+        return nextSlot(null, excludedSlotIds, 0);
+    }
+
+    /**
+     * 复诊取号段：按患者性别过滤科室（男患者不进妇科/产科），
+     * 性别未定时传 0 走不限口径。新患者不用这个口径——人的性别本来就是按号源科室造的。
+     */
+    public SlotInfo nextSlot(int gender) {
+        return nextSlot(null, java.util.Set.of(), gender);
+    }
+
+    /** 带排除集与性别口径的取号段。 */
+    public SlotInfo nextSlot(Long deptId, java.util.Set<Long> excludedSlotIds, int gender) {
         OpdDayBoard b = board;
         if (b != null) {
-            SlotInfo s = b.pick(null, excludedSlotIds);
+            SlotInfo s = b.pick(deptId, excludedSlotIds, gender);
             if (s != null) {
                 return s;
             }
             // 看板里还有号但这一步挑不到（全在同一批被排除的号段上）：交给兜底，不要直接判没号
         }
-        return pick(null, excludedSlotIds);
+        return pick(deptId, excludedSlotIds);
     }
 
     /**

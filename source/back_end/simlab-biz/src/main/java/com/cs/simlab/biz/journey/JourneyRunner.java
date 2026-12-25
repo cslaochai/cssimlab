@@ -114,7 +114,9 @@ public final class JourneyRunner {
         steps.clear();
         VisitSession s = new VisitSession();
 
-        SlotInfo slot = master.nextSlot();
+        // 复诊患者性别已经定了：号源按性别挑科室，男患者不会被挂进妇科/产科
+        // （新患者不用：人的性别本来就是按号源科室造的）
+        SlotInfo slot = reused == null ? master.nextSlot() : master.nextSlot(reused.gender());
         if (slot == null) {
             return fail(s, "号源", "当天没有可用号源（排班补号失败，检查 journey.dept-id / doctor-id / room-id）");
         }

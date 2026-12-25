@@ -342,6 +342,14 @@ public final class EmergencyActor {
         if (doctor == null) {
             return StageResult.fail(STAGE_WAITING, "缺急诊医生岗位账号（接诊要用 opd:emergencyDoctor:edit）", null);
         }
+        // 接诊前先确认这张单在 HIS 里还挂在候诊：候诊兜底巡查、上一次进程留下的单、手工操作都可能已经接过，
+        // 直接再发 status=2 只会撞「该患者已由 X 接诊，请勿重复接诊」，把已经在走的单记成失败
+        if (!stillWaiting(doctor, v.emergencyId)) {
+            v.stage = STAGE_ACCEPTED;
+            v.acceptedAt = LocalDateTime.now().format(TS);
+            v.lastActionAt = v.acceptedAt;
+            return StageResult.skip(STAGE_ACCEPTED, "该急诊单已在诊治中，跳过重复接诊");
+        }
         ObjectNode body = http.mapper().createObjectNode();
         body.put("id", v.emergencyId);
         body.put("status", 2);
@@ -357,6 +365,36 @@ public final class EmergencyActor {
     }
 
     // ── 四条出口 ───────────────────────────────────────────────
+
+    /**
+     * 这张急诊单在 HIS 里是否还是候诊（状态 1）。
+     *
+     * <p>查不到状态（HIS 不可达、列表为空）时按「仍候诊」放行：宁可让 HIS 用业务文案判一次，
+     * 也不能因为一次读失败把能接的单静默跳过。
+     */
+    private boolean stillWaiting(RoleSession doctor, long emergencyId) {
+        if (emergencyId <= 0) {
+            return true;
+        }
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("emergencyStatus", 1);
+        q.put("pageNum", 1);
+        q.put("pageSize", 200);
+        CallResult r = http.post("/emergency/list", doctor.token(), q.toString());
+        if (r.bizCode() != 200) {
+            return true;
+        }
+        JsonNode recs = r.data().path("records");
+        if (!recs.isArray()) {
+            return true;
+        }
+        for (JsonNode n : recs) {
+            if (n.path("id").asLong(0) == emergencyId) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /** 留观：必须分配病区与空闲床，占床后同一张床不会再被住院分床发出去。 */
     public StageResult observe(Visit v) {
@@ -697,13 +735,18 @@ public final class EmergencyActor {
         body.put("id", emergencyId);
         body.put("wardId", bed.path("wardId").asLong(0));
         body.put("bedId", bed.path("bedId").asLong(0));
-        body.put("diagnosis", diagnosis == null || diagnosis.isBlank() ? "急诊留观后收住院" : diagnosis);
+        // 入院诊断按落地病区的科室取：急诊预检结论（急诊待查、多发伤待排）只是分诊依据，
+        // 直接写进入院诊断，病案首页主诊断就成了不具体口径，出院预审按病种标准必然驳回
+        WardDiagnosis.Case admitDx = WardDiagnosis.pick(bed.path("deptName").asText(""),
+                bed.path("wardName").asText(""), ageYears * 365, gender);
+        body.put("diagnosis", admitDx.name());
         body.put("admitTime", backdatedAdmitTime(1, 3));
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(STAGE_OBSERVED, "留观超时转住院被拒：" + r.message(), r);
         }
-        log.info("[急诊仿真] 留观超时转住院 {} → {} {}", emergencyNo,
+        log.info("[急诊仿真] 留观超时转住院 {} （分诊 {}）→ {} {}", emergencyNo,
+                diagnosis == null ? "-" : diagnosis,
                 bed.path("wardName").asText(""), bed.path("bedNo").asText(""));
         return StageResult.pass(STAGE_ADMITTED,
                 "留观超时收住院：" + bed.path("wardName").asText("") + " " + bed.path("bedNo").asText(""), r);

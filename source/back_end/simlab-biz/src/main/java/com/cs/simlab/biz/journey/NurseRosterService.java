@@ -57,9 +57,8 @@ public final class NurseRosterService {
     private static final int UNIT_WARD = 1;
     private static final int UNIT_CLINIC = 2;
 
-    /** HIS 后端硬规则：岗后休息 16 小时、周工时 48 小时、连排夜班上限 2。 */
+    /** HIS 后端硬规则：岗后休息 16 小时、连排夜班上限 2。周工时后端仅告警不拦。 */
     private static final int MIN_REST_MINUTES = 16 * 60;
-    private static final int MAX_WEEK_MINUTES = 48 * 60;
     private static final int MAX_NIGHT_STREAK = 2;
 
     private final BizSimProperties props;
@@ -701,21 +700,42 @@ public final class NurseRosterService {
         for (Nurse n : m.nurses()) {
             NurseState st = new NurseState(n);
             Baseline b = baseline.get(n.id());
+            Seed seed = seeds == null ? null : seeds.get(n.id());
             if (b != null) {
+                // 本周已有班只贡献工时/已排天数；末班时刻与连击不取本周（含排在后面的未来班），否则周一会被「未来班」误判休息不足。
+                st.weekMinutes = b.weekMinutes();
+                st.assignedDays = b.assignedDays();
+            }
+            if (seed != null) {
+                st.lastEnd = seed.lastEnd();
+                st.lastNightDate = seed.lastNightDate();
+                st.nightStreak = seed.nightStreak();
+                st.lastShiftNight = seed.lastNightDate() != null;
+            } else if (b != null) {
                 st.lastEnd = b.lastEnd();
                 st.lastNightDate = b.lastNightDate();
                 st.nightStreak = b.nightStreak();
-                st.weekMinutes = b.weekMinutes();
-                st.assignedDays = b.assignedDays();
-            } else {
-                Seed seed = seeds == null ? null : seeds.get(n.id());
-                if (seed != null) {
-                    st.lastEnd = seed.lastEnd();
-                    st.lastNightDate = seed.lastNightDate();
-                    st.nightStreak = seed.nightStreak();
-                }
+                st.lastShiftNight = b.lastNightDate() != null;
             }
             states.put(n.id(), st);
+        }
+        enrichFromDb(states, m, weekStart);
+        for (String key : m.occupied()) {
+            int bar = key.indexOf('|');
+            long eid = Long.parseLong(key.substring(0, bar));
+            NurseState st = states.get(eid);
+            if (st != null) {
+                st.workedDays.add(LocalDate.parse(key.substring(bar + 1)));
+            }
+        }
+        // 已有在岗按「日|班次」归组：补员只补到定额为止，已满的班次不再叠加人，避免多轮跑批把夜班滚成超编。
+        Map<String, Set<Long>> onDutyByShift = new LinkedHashMap<>();
+        for (Cell c : m.cells()) {
+            if (c.status() != 1) {
+                continue;
+            }
+            onDutyByShift.computeIfAbsent(c.date() + "|" + c.shiftId(), k -> new LinkedHashSet<>())
+                    .add(c.employeeId());
         }
         List<Shift> ordered = new ArrayList<>(m.shifts());
         Map<String, Integer> need = effectivePosts(m, unit);
@@ -857,7 +877,9 @@ public final class NurseRosterService {
             LocalDate nightDate = null;
             int streak = 0;
             while (last != null && days.containsKey(last) && days.get(last).night()) {
-                nightDate = last;
+                if (nightDate == null) {
+                    nightDate = last;
+                }
                 streak++;
                 last = last.minusDays(1);
             }
@@ -891,32 +913,89 @@ public final class NurseRosterService {
         }
         Map<Long, Baseline> out = new LinkedHashMap<>();
         for (Map.Entry<Long, Map<LocalDate, Shift>> e : worked.entrySet()) {
-            LocalDateTime lastEnd = null;
             int minutes = 0;
             int days = 0;
-            LocalDate lastNight = null;
-            int streak = 0;
-            List<LocalDate> dates = new ArrayList<>(e.getValue().keySet());
-            dates.sort(LocalDate::compareTo);
-            for (LocalDate d : dates) {
-                Shift sh = e.getValue().get(d);
-                LocalDateTime end = LocalDateTime.of(d, sh.end());
-                if (!sh.end().isAfter(sh.start())) {
-                    end = end.plusDays(1);
-                }
-                if (lastEnd == null || end.isAfter(lastEnd)) {
-                    lastEnd = end;
-                }
-                minutes += sh.minutes();
+            // 末班时刻与夜班连击不取本周矩阵（含排在后面的未来班），由 enrichFromDb 按 weekStart
+            // 之前的历史班填；这里本周已有班只贡献工时与已排天数，避免未来班把 lastEnd 顶到开工后。
+            for (LocalDate d : e.getValue().keySet()) {
+                minutes += e.getValue().get(d).minutes();
                 days++;
-                if (sh.night()) {
-                    streak = lastNight != null && lastNight.equals(d.minusDays(1)) ? streak + 1 : 1;
-                    lastNight = d;
-                }
             }
-            out.put(e.getKey(), new Baseline(lastEnd, lastNight, streak, minutes, days));
+            out.put(e.getKey(), new Baseline(null, null, 0, minutes, days));
         }
         return out;
+    }
+
+    /**
+     * 用 his-db 只读回读员工近 14 天跨单元历史班，补齐 seed/baseline 看不到的岗后休息避让、
+     * 连夜判定与本周工时。库不可用时原样保留本单元基线，不阻断铺班。
+     */
+    private void enrichFromDb(Map<Long, NurseState> states, Matrix m, LocalDate weekStart) {
+        if (directory == null || !directory.available() || states.isEmpty()) {
+            log.info("[DBG-ENRICH] directory={} available={} states={} 跳过", directory != null, directory != null && directory.available(), states.size());
+            return;
+        }
+        Map<Long, List<HisDbDirectory.Slot>> hist = directory.recentSlots(
+                states.keySet(), weekStart.minusDays(14), weekStart.plusDays(6));
+        log.info("[DBG-ENRICH] 单元={} states={} hist={}", m.nurses().size(), states.size(), hist.size());
+        if (hist.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<Long, NurseState> e : states.entrySet()) {
+            List<HisDbDirectory.Slot> slots = hist.get(e.getKey());
+            if (slots == null || slots.isEmpty()) {
+                continue;
+            }
+            NurseState st = e.getValue();
+            int weekFromDb = 0;
+            LocalDate latestNight = null;
+            Set<LocalDate> nights = new LinkedHashSet<>();
+            LocalDateTime histLastEnd = null;
+            boolean histLastNight = false;
+            for (HisDbDirectory.Slot s : slots) {
+                st.workedDays.add(s.date());
+                // 本周班次只计入工时；末班时刻/夜班连击基线一律只取 weekStart 之前的历史班，
+                // 否则排在后面的未来班把 lastEnd 顶到开工日之后，周一选班被「未来班」误判休息不足。
+                if (!s.date().isBefore(weekStart)) {
+                    weekFromDb += s.minutes();
+                    continue;
+                }
+                if (s.night()) {
+                    nights.add(s.date());
+                    if (latestNight == null || s.date().isAfter(latestNight)) {
+                        latestNight = s.date();
+                    }
+                }
+                if (histLastEnd == null || s.endAt().isAfter(histLastEnd)) {
+                    histLastEnd = s.endAt();
+                    histLastNight = s.night();
+                }
+            }
+            // 末班结束时刻：历史班优先，基线兜底
+            LocalDateTime lastEnd = histLastEnd != null ? histLastEnd : st.lastEnd;
+            boolean lastNightShift = histLastEnd != null ? histLastNight : st.lastShiftNight;
+            if (weekFromDb > st.weekMinutes) {
+                st.weekMinutes = weekFromDb;
+            }
+            LocalDate lastNight = st.lastNightDate;
+            int streak = st.nightStreak;
+            if (latestNight != null) {
+                int s = 0;
+                LocalDate cur = latestNight;
+                while (nights.contains(cur)) {
+                    s++;
+                    cur = cur.minusDays(1);
+                }
+                if (lastNight == null || latestNight.isAfter(lastNight) || s > streak) {
+                    lastNight = latestNight;
+                    streak = s;
+                }
+            }
+            st.lastEnd = lastEnd;
+            st.lastShiftNight = lastNightShift;
+            st.lastNightDate = lastNight;
+            st.nightStreak = streak;
+        }
     }
 
     /**
@@ -962,18 +1041,37 @@ public final class NurseRosterService {
      * 看着像系统坏了。这里先保夜班各 1 人（夜班不能空），剩下的名额再分给白班类。
      */
     private Map<String, Integer> effectivePosts(Matrix m, Unit unit) {
-        // 门诊科室：只排白班类，不设夜班定额；定额取 clinicPosts，按人力不再二次缩放。
+        // 门诊科室：只排白班类，不设夜班定额。标准定额是满编（主1+白4=5），小科室在编 1~2 人照满编排
+        // 只会得到一整周缺口；这里按在编收口：主班仅 pool≥2 留 1，其余名额给白班，当天在岗不超 pool。
         if (unit.clinic()) {
             Map<String, Integer> clinicCfg = stripBracketKeys(props.getNurseRoster().getClinicPosts());
             Map<String, Integer> clinicNeed = new LinkedHashMap<>();
-            for (Shift s : m.shifts()) {
-                if (s.night()) {
-                    continue;
+            int pool = m.nurses().size();
+            if (pool <= 0) {
+                return clinicNeed;
+            }
+            int stdTotal = clinicCfg.values().stream().mapToInt(Integer::intValue).sum();
+            String leadName = clinicCfg.keySet().stream().filter(k -> k.contains("主班")).findFirst().orElse(null);
+            String whiteName = clinicCfg.keySet().stream().filter(k -> !k.contains("主班")).findFirst().orElse(null);
+            if (pool >= stdTotal) {
+                for (Shift s : m.shifts()) {
+                    if (s.night()) {
+                        continue;
+                    }
+                    Integer c = clinicCfg.get(s.name());
+                    if (c != null && c > 0) {
+                        clinicNeed.put(s.name(), c);
+                    }
                 }
-                Integer c = clinicCfg.get(s.name());
-                if (c != null && c > 0) {
-                    clinicNeed.put(s.name(), c);
-                }
+                return clinicNeed;
+            }
+            int lead = (leadName != null && pool >= 2) ? 1 : 0;
+            int white = Math.max(0, pool - lead);
+            if (lead > 0) {
+                clinicNeed.put(leadName, lead);
+            }
+            if (white > 0 && whiteName != null) {
+                clinicNeed.put(whiteName, white);
             }
             return clinicNeed;
         }
@@ -1023,21 +1121,28 @@ public final class NurseRosterService {
         return need;
     }
 
-    /** 同一天不重复、岗后 16h、周 48h、连排夜班 ≤2。 */
+    /** 同一天不重复、夜班后 16h、连排夜班 ≤2。白班→白班不套岗后休息（与后端 assertRestAfterNight 同口径）。 */
     private boolean canTake(NurseState st, Shift shift, LocalDate date) {
+        if (st.workedDays.contains(date)) {
+            return false;
+        }
         LocalDateTime start = LocalDateTime.of(date, shift.start());
-        if (st.lastEnd != null && Duration.between(st.lastEnd, start).toMinutes() < MIN_REST_MINUTES) {
+        if (st.lastShiftNight && st.lastEnd != null
+                && Duration.between(st.lastEnd, start).toMinutes() < MIN_REST_MINUTES) {
+            log.info("[DBG-CANTAKE] 拒(休息) {} {} 班={} lastEnd={} 距开工{}min",
+                    st.nurse.name(), date, shift.name(), st.lastEnd, Duration.between(st.lastEnd, start).toMinutes());
             return false;
         }
-        if (st.weekMinutes + shift.minutes() > MAX_WEEK_MINUTES) {
-            return false;
-        }
+        // 周工时：后端 max_week_hours=48h 仅告警留痕、不拦截保存；这里不硬拒，
+        // 均衡交给 better 排序优先工时低者，避免周末白班被自加的 48h 门槛挡死。
         if (shift.night()) {
             int streak = 0;
             if (st.lastNightDate != null && st.lastNightDate.equals(date.minusDays(1))) {
                 streak = st.nightStreak;
             }
             if (streak >= MAX_NIGHT_STREAK) {
+                log.info("[DBG-CANTAKE] 拒(连夜) {} {} 班={} lastNightDate={} streak={}",
+                        st.nurse.name(), date, shift.name(), st.lastNightDate, streak);
                 return false;
             }
         }
@@ -1395,7 +1500,7 @@ public final class NurseRosterService {
     record WriteResult(int written, int failed, String firstError) {
     }
 
-    /** 单人排班累计：工时、已排天数、上一班结束时间、夜班连排。 */
+    /** 单人排班累计：工时、已排天数、上一班结束时刻、上一班是否夜班、夜班连排。 */
     static final class NurseState {
         final Nurse nurse;
         /** 开周先手抖动：让各病区「谁先上夜班 / 谁先歇」错开，不然全院同一秒换挡。 */
@@ -1403,8 +1508,12 @@ public final class NurseRosterService {
         int weekMinutes;
         int assignedDays;
         LocalDateTime lastEnd;
+        /** 上一班是否夜班：后端只对夜班后接班判岗后休息，白班→白班不套 16h。 */
+        boolean lastShiftNight;
         LocalDate lastNightDate;
         int nightStreak;
+        /** 已在岗日期（本单元 occupied + db 跨单元已排班）；当天已有班就不再接第二班。 */
+        final Set<LocalDate> workedDays = new LinkedHashSet<>();
 
         NurseState(Nurse nurse) {
             this.nurse = nurse;
@@ -1419,8 +1528,10 @@ public final class NurseRosterService {
                 end = end.plusDays(1);
             }
             lastEnd = end;
+            lastShiftNight = shift.night();
             weekMinutes += shift.minutes();
             assignedDays++;
+            workedDays.add(date);
             if (shift.night()) {
                 if (lastNightDate != null && lastNightDate.equals(date.minusDays(1))) {
                     nightStreak++;

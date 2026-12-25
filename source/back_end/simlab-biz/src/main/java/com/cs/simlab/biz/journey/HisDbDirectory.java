@@ -9,7 +9,11 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -237,6 +241,64 @@ public final class HisDbDirectory {
         } catch (SQLException e) {
             log.warn("直读 HIS 取患者 {} 最近病历失败：{}", patientId, e.getMessage());
             return 0L;
+        }
+    }
+
+    /** 一位员工近段区间内的一条已发布班：日期、是否夜班、末班结束时刻、工时分钟。 */
+    public record Slot(LocalDate date, boolean night, LocalDateTime endAt, int minutes) {
+    }
+
+    /**
+     * 只读拉取指定员工在 [from, to] 区间内已生效的排班（跨单元全量），供仿真选员避让岗后休息与连夜。
+     * 排班仿真只能写接口；这里回读历史事实用于避让，不改库。
+     */
+    public Map<Long, List<Slot>> recentSlots(Collection<Long> empIds, LocalDate from, LocalDate to) {
+        Map<Long, List<Slot>> out = new LinkedHashMap<>();
+        if (!available() || empIds == null || empIds.isEmpty() || from == null || to == null) {
+            return out;
+        }
+        List<Long> ids = new ArrayList<>(empIds);
+        String in = ids.stream().map(i -> "?").collect(java.util.stream.Collectors.joining(","));
+        String sql = """
+                SELECT s.employee_id, s.schedule_date, sc.is_night, sc.start_time, sc.end_time,
+                       COALESCE(sc.duration_minutes, 0) minutes
+                FROM biz_schedule s JOIN biz_shift sc ON sc.id = s.shift_id
+                WHERE s.del_flag = 0 AND s.duty_status = 1 AND s.publish_status IN (2, 4) AND s.shift_id != '0'
+                  AND s.schedule_date BETWEEN ? AND ? AND s.employee_id IN (""" + in + ")";
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setObject(1, from.toString());
+            ps.setObject(2, to.toString());
+            for (int i = 0; i < ids.size(); i++) {
+                ps.setLong(i + 3, ids.get(i));
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long emp = rs.getLong("employee_id");
+                    LocalDate date = LocalDate.parse(rs.getString("schedule_date").substring(0, 10));
+                    boolean night = rs.getInt("is_night") == 1;
+                    LocalTime start = parseT(rs.getString("start_time"));
+                    LocalTime end = parseT(rs.getString("end_time"));
+                    LocalDateTime endAt = LocalDateTime.of(date, end);
+                    if (!end.isAfter(start)) {
+                        endAt = endAt.plusDays(1);
+                    }
+                    out.computeIfAbsent(emp, k -> new ArrayList<>())
+                            .add(new Slot(date, night, endAt, rs.getInt("minutes")));
+                }
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 取员工近段排班失败：{}", e.getMessage());
+            return out;
+        }
+        return out;
+    }
+
+    private static LocalTime parseT(String t) {
+        try {
+            return LocalTime.parse(t);
+        } catch (Exception e) {
+            return LocalTime.of(8, 0);
         }
     }
 

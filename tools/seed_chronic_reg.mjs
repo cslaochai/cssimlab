@@ -44,15 +44,18 @@ const conn = await mysql.createConnection({
 });
 const q = async (sql, params = []) => (await conn.query(sql, params))[0];
 
-function jwtForAdmin() {
+// 默认用 admin；传 --username gujufen --role-code 10027 时以医保结算员本人身份提交，
+// 备案经办人落「顾菊芬」而不是系统管理员。
+async function jwtFor(username, roleCode) {
   const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
   const header = b64({ alg: 'HS256', typ: 'JWT' });
+  const [u] = await q('SELECT id FROM sys_user WHERE user_name = ? LIMIT 1', [username]);
   const payload = b64({
-    userId: '1',
-    username: 'admin',
-    currentRole: '10012',
-    sub: 'admin',
+    userId: String(u?.id || '1'),
+    username,
+    currentRole: roleCode,
+    sub: username,
     iat: now,
     exp: now + 3600,
   });
@@ -61,7 +64,8 @@ function jwtForAdmin() {
   return `${data}.${sign}`;
 }
 
-const TOKEN = arg('token', process.env.HIS_TOKEN || jwtForAdmin());
+const TOKEN = arg('token', process.env.HIS_TOKEN)
+  || await jwtFor(arg('username', 'admin'), arg('role-code', '10012'));
 
 function icdPredicate(column, rawCode) {
   const code = String(rawCode || '').trim().toUpperCase();
@@ -197,13 +201,15 @@ function buildPayload(catalog, patient) {
   let validEnd = null;
 
   if (expiring) {
+    // 待续备样本：有效期快到期，备案日期在过去
     validEnd = addDays(new Date().toISOString().slice(0, 10), 10 + Math.floor(Math.random() * 21));
     validStart = addMonths(validEnd, -months);
     certifyDate = addDays(validStart, -Math.floor(Math.random() * 14));
     registerDate = validStart;
   } else {
-    certifyDate = daysAgo(30 + Math.floor(Math.random() * 335));
-    registerDate = addDays(certifyDate, Math.floor(Math.random() * 15));
+    // 当天窗口受理：今天备案、今天生效，诊断日期在前几天
+    certifyDate = daysAgo(Math.floor(Math.random() * 11));
+    registerDate = new Date().toISOString().slice(0, 10);
     validStart = registerDate;
     if (!longTerm) validEnd = addMonths(validStart, months);
   }

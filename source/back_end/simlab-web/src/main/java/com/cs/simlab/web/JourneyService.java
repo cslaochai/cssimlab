@@ -106,8 +106,29 @@ public class JourneyService {
     private volatile NurseRosterService nurseRoster;
     /** 全院总值班仿真；同样懒建，四条线各用各的归口账号。 */
     private volatile DutyRosterService dutyRoster;
-    /** 科室医生值班在岗仿真；懒建，写班走医务调配员、审核走管理员。 */
+    /** 科室医生值班在岗仿真；懒建，写班走科室排班员、审核走管理员。 */
     private volatile DutyDoctorRosterService dutyDoctorRoster;
+    /** 医技岗在岗仿真；懒建，结构同医生实例，岗位类别与角色码走 duty-tech 配置。 */
+    private volatile DutyDoctorRosterService dutyTechRoster;
+    /** 医技岗在岗排班：懒建，平时门诊链路一条医技在岗请求都不发。 */
+    public DutyDoctorRosterService dutyTechRoster() {
+        DutyDoctorRosterService s = this.dutyTechRoster;
+        if (s == null) {
+            synchronized (this) {
+                if (dutyTechRoster == null) {
+                    if (this.pool == null) {
+                        this.init(false);
+                    }
+                    JsonHttp http = new JsonHttp(props.getBaseUrl());
+                    dutyTechRoster = new DutyDoctorRosterService(props, http, props.getDutyTech());
+                    dutyTechRoster.setRuleReader(pool.one("admin"));
+                }
+                s = dutyTechRoster;
+            }
+        }
+        return s;
+    }
+
     /** 护理花名册补齐：给多病区科室按缺额补造护士档案 + 岗位 + 账号。懒建。 */
     private volatile NurseRosterTopUpService nurseRosterTopUp;
 
@@ -2163,7 +2184,7 @@ public class JourneyService {
                         this.init(false);
                     }
                     JsonHttp http = new JsonHttp(props.getBaseUrl());
-                    dutyDoctorRoster = new DutyDoctorRosterService(props, http);
+                    dutyDoctorRoster = new DutyDoctorRosterService(props, http, props.getDutyDoctor());
                     dutyDoctorRoster.setRuleReader(pool.one("admin"));
                 }
                 s = dutyDoctorRoster;

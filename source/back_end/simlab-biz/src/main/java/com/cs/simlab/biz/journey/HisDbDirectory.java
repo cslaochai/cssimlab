@@ -58,6 +58,12 @@ public final class HisDbDirectory {
         }
     }
 
+    /** 慢特病备案候选患者：真实住院诊断命中病种 ICD、且该病种当前没有有效备案。 */
+    public record ChronicCandidate(long patientId, String patientNo, String patientName,
+                                   String medicalInsuranceNo, String icdCode, String icdName,
+                                   long deptId, String deptName, String doctorName) {
+    }
+
     /** 带时间戳的查询结果：过期即重查，不做主动失效。 */
     private record Cached<T>(T value, long at) {
         boolean fresh() {
@@ -231,6 +237,95 @@ public final class HisDbDirectory {
         } catch (SQLException e) {
             log.warn("直读 HIS 取患者 {} 最近病历失败：{}", patientId, e.getMessage());
             return 0L;
+        }
+    }
+
+    /**
+     * 慢特病备案候选患者：按病种目录 ICD（支持 I10-I15 这种区间）去真实住院诊断里找，
+     * 排除该病种已有有效备案（或未过期）的人。
+     *
+     * <p>直读只用于「找谁符合条件」：写备案仍然由服务走 HIS 的 regUpsert 接口。
+     */
+    public List<ChronicCandidate> chronicCandidates(String icdCode, String diseaseCode, int limit) {
+        if (!available() || icdCode == null || icdCode.isBlank()
+                || diseaseCode == null || diseaseCode.isBlank()) {
+            return List.of();
+        }
+        String codeRaw = icdCode.trim().toUpperCase();
+        String predicate;
+        List<String> args = new ArrayList<>();
+        if (codeRaw.contains("-")) {
+            String[] parts = codeRaw.split("-", 2);
+            String start = parts[0].trim();
+            String end = parts[1].trim();
+            if (start.length() < 2 || end.length() < 2) {
+                return List.of();
+            }
+            char letter = end.charAt(0);
+            String num = end.substring(1);
+            String upper;
+            try {
+                upper = letter + String.format("%0" + num.length() + "d", Long.parseLong(num) + 1);
+            } catch (NumberFormatException e) {
+                return List.of();
+            }
+            predicate = "d.icd_code >= ? AND d.icd_code < ?";
+            args.add(start);
+            args.add(upper);
+        } else {
+            predicate = "d.icd_code LIKE ?";
+            args.add(codeRaw + "%");
+        }
+        args.add(diseaseCode);
+        int safeLimit = Math.max(1, Math.min(limit, 200));
+        String sql = """
+                SELECT p.id AS patient_id, p.patient_no, p.patient_name, p.medical_insurance_no,
+                       MAX(d.icd_code) AS icd_code, MAX(d.icd_name) AS icd_name,
+                       a.dept_id, MAX(dep.dept_name) AS dept_name,
+                       MAX(e.emp_name) AS doctor_name,
+                       MAX(COALESCE(a.discharge_time, a.admit_time)) AS last_visit_time
+                FROM biz_inpatient_diagnosis d
+                JOIN biz_admission a ON a.admission_id = d.admission_id
+                JOIN biz_patient p ON p.id = a.patient_id AND p.del_flag = 0
+                LEFT JOIN sys_department dep ON dep.id = a.dept_id AND dep.del_flag = 0
+                LEFT JOIN sys_employee e ON e.id = a.admit_doctor_id AND e.del_flag = 0
+                WHERE d.del_flag = 0
+                  AND a.dept_id IS NOT NULL
+                  AND %s
+                  AND NOT EXISTS (
+                    SELECT 1 FROM biz_yb_chronic_reg r
+                    WHERE r.del_flag = 0 AND r.patient_id = p.id AND r.disease_code = ?
+                      AND r.reg_status = 1 AND (r.valid_end IS NULL OR r.valid_end >= CURDATE())
+                  )
+                GROUP BY p.id, p.patient_no, p.patient_name, p.medical_insurance_no, a.dept_id
+                ORDER BY (p.medical_insurance_no IS NOT NULL AND p.medical_insurance_no <> '') DESC,
+                         last_visit_time DESC
+                LIMIT %d
+                """.formatted(predicate, safeLimit);
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < args.size(); i++) {
+                ps.setString(i + 1, args.get(i));
+            }
+            List<ChronicCandidate> out = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new ChronicCandidate(
+                            rs.getLong("patient_id"),
+                            rs.getString("patient_no"),
+                            rs.getString("patient_name"),
+                            rs.getString("medical_insurance_no"),
+                            rs.getString("icd_code"),
+                            rs.getString("icd_name"),
+                            rs.getLong("dept_id"),
+                            rs.getString("dept_name"),
+                            rs.getString("doctor_name")));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            log.warn("直读 HIS 找慢特病候选患者失败（{}）：{}", codeRaw, e.getMessage());
+            return List.of();
         }
     }
 

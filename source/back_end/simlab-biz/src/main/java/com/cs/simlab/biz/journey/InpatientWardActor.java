@@ -740,7 +740,9 @@ public final class InpatientWardActor {
             rec.put("admissionId", ctx.admissionId);
             rec.put("recordType", 7);
             rec.put("recordTitle", "出院记录");
-            rec.put("recordTime", now.format(TS));
+            // HIS InpatientRecordUpsertDTO.recordTime 未标 @JsonFormat，只认 ISO 的 T 分隔；
+            // 传空格格式会被 GlobalExceptionHandler 兜成「请求体格式不正确，无法解析」
+            rec.put("recordTime", now.format(ISO));
             rec.put("chiefComplaint", diagnosisName + "相关症状入院");
             rec.put("presentIllness", "患者因" + diagnosisName + "入院，入院后完善相关检查，予对症支持治疗。");
             rec.put("pastHistory", "既往体健，否认高血压、糖尿病等慢性病史");
@@ -920,11 +922,11 @@ public final class InpatientWardActor {
             // 收费员(10015)与挂号台同岗：池里按 cashier 别名没登到时按挂号台口径再取一次
             cashier = pool.registrar();
         }
-        // 办出院登记的是本科护理岗（护士站办入出院），别科护士会被数据范围挡下
-        RoleSession registrar = pool.wardNurseFor(ctx.deptId);
+        // 出院登记是医师开单动作：HIS /patient/inpatient/discharge 只放行 10013 医师 / 10019 急诊医师 / 10037 科主任
+        // （InpatientOpsRoleConst.DISCHARGE_EXPR），用护士岗 token 必被「没有权限访问」挡下，Service 里还按主管医师本人收一道
         RoleSession doctor = doctorOf(ctx);
-        if (cashier == null || registrar == null || doctor == null) {
-            return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
+        if (cashier == null || doctor == null) {
+            return StageResult.fail(STAGE_DISCHARGED, "缺收费员/医生岗位", null);
         }
         SettleOutcome settled = settleBeforeDischarge(ctx, cashier, doctor);
         if (!settled.ok()) {
@@ -949,7 +951,7 @@ public final class InpatientWardActor {
         String diagnosisName = ctx.resolvedDiagnosis().name();
         dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
         dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
-        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        CallResult d = http.post("/patient/inpatient/discharge", doctor.token(), dis.toString());
         if (d.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);
         }
@@ -1045,11 +1047,9 @@ public final class InpatientWardActor {
      */
     public StageResult deathDischarge(WardContext ctx) {
         RoleSession cashier = pool.one("cashier");
-        // 办出院登记的是本科护理岗（护士站办入出院），别科护士会被数据范围挡下
-        RoleSession registrar = pool.wardNurseFor(ctx.deptId);
         RoleSession doctor = doctorOf(ctx);
-        if (cashier == null || registrar == null || doctor == null) {
-            return StageResult.fail(STAGE_DISCHARGED, "缺收费员/护士/医生岗位", null);
+        if (cashier == null || doctor == null) {
+            return StageResult.fail(STAGE_DISCHARGED, "缺收费员/医生岗位", null);
         }
         SettleOutcome settled = settleBeforeDischarge(ctx, cashier, doctor);
         if (!settled.ok()) {
@@ -1068,7 +1068,7 @@ public final class InpatientWardActor {
         dis.put("dischargeDiagnosis", dischargeDiagnosis);
         dis.put("dischargeSummary", "住院期间病情进行性恶化，经积极抢救无效，于 " + deathTime
                 + " 临床死亡。死亡诊断：" + dischargeDiagnosis + "。已向家属告知并取得知情同意，遗体按规定处置。");
-        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        CallResult d = http.post("/patient/inpatient/discharge", doctor.token(), dis.toString());
         if (d.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGED, "办理死亡离院失败：" + d.message(), d);
         }
@@ -1457,21 +1457,28 @@ public final class InpatientWardActor {
     private RoleSession doctorOf(WardContext ctx) {
         if (ctx.doctorId > 0) {
             RoleSession d = pool.doctorByEmployeeId(ctx.doctorId);
-            if (d != null) {
+            if (ipdDoctor(d)) {
                 return d;
             }
             // 上下文里有主管医师但池里没登：按工号补登本人。出院评估、病案签名 HIS 只认
             // 患者主管医生或科主任，随机抓一位同院医生必然被「只有患者主管医生或科主任可以签」拒掉
             d = pool.loginDoctorByEmployeeId(ctx.doctorId);
-            if (d != null) {
+            if (ipdDoctor(d)) {
                 return d;
             }
         }
+        // 主管医师是急诊医师(10019)这类只持急诊权限码的：住院写动作全 403，
+        // 退回落地病区医师（真实医院入病区后本就是病区医师主管），再退科主任
         RoleSession d = pool.loginDoctorForDept(ctx.deptId);
-        if (d != null) {
+        if (ipdDoctor(d)) {
             return d;
         }
         return pool.chiefFor(ctx.deptId);
+    }
+
+    /** 住院写动作只认持 ipd:record:edit / ipd:order:add 的医师岗：医师 10013、科主任 10037。 */
+    private static boolean ipdDoctor(RoleSession s) {
+        return s != null && ("10013".equals(s.roleCode()) || "10037".equals(s.roleCode()));
     }
 
     // ── 量表项 ──────────────────────────────────────────────

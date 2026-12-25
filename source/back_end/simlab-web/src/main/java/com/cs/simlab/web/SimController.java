@@ -49,6 +49,7 @@ public class SimController {
     private final DaySurgeryService daySurgery;
     private final CheckupService checkup;
     private final TransferService transfer;
+    private final ChronicRegService chronicReg;
     private final BizSimProperties props;
     private final ObjectMapper objectMapper;
 
@@ -65,6 +66,7 @@ public class SimController {
                          DaySurgeryService daySurgery,
                          CheckupService checkup,
                          TransferService transfer,
+                         ChronicRegService chronicReg,
                          BizSimProperties props, ObjectMapper objectMapper) {
         this.engine = engine;
         this.journey = journey;
@@ -86,6 +88,7 @@ public class SimController {
         this.daySurgery = daySurgery;
         this.checkup = checkup;
         this.transfer = transfer;
+        this.chronicReg = chronicReg;
         this.props = props;
         this.objectMapper = objectMapper;
     }
@@ -259,6 +262,37 @@ public class SimController {
         try {
             out.put("code", 200);
             out.put("data", journey.dutyDoctorRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 医技岗在岗补铺：检验/检查/病理/超声/康复等医技科室按定额补医技在岗班（岗位出勤通道）。
+     *
+     * <p>异步：逐科逐周逐日写班并整周提交、审核发布，起完立刻返回，进度走 /duty-tech/status。
+     */
+    @PostMapping("/duty-tech/run")
+    public Map<String, Object> dutyTechRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(journey.dutyTechRoster().runAsync());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 医技在岗补铺进度与上一轮每科结果。 */
+    @GetMapping("/duty-tech/status")
+    public Map<String, Object> dutyTechStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.dutyTechRoster().status());
         } catch (Exception e) {
             out.put("code", 500);
             out.put("message", e.getMessage());
@@ -1288,5 +1322,24 @@ public class SimController {
         out.put("message", "已停止");
         out.put("data", engine.status());
         return out;
+    }
+
+    /** 慢特病备案运行态：今日已生成/累计/最近一批记录与失败原因。只读。 */
+    @GetMapping("/chronic-reg/status")
+    public Map<String, Object> chronicRegStatus() {
+        return chronicReg.status();
+    }
+
+    /** 立刻跑一轮慢特病备案（按日配额，未到配额才新增；联调/演示补一条用）。 */
+    @PostMapping("/chronic-reg/run")
+    public Map<String, Object> chronicRegRun() {
+        try {
+            return chronicReg.sweep();
+        } catch (Exception e) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+            return out;
+        }
     }
 }

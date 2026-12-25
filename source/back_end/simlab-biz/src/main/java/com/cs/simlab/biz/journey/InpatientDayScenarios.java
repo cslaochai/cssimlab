@@ -852,7 +852,8 @@ public final class InpatientDayScenarios {
         dis.put("dischargeDiagnosis", diagnosisName + "（好转）");
         dis.put("dischargeSummary", "住院 " + stayDays + " 天，予专科治疗及对症支持，症状好转，复查指标改善，"
                 + "符合出院标准，嘱门诊随访。");
-        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        // 出院只放行医师岗（DISCHARGE_EXPR：10013/10019/10037），护士会话会被「没有权限访问」挡下
+        CallResult d = http.post("/patient/inpatient/discharge", doctor.token(), dis.toString());
         Map<String, Object> dstep = step("办理出院（走 HIS 门闩校验）", "POST /patient/inpatient/discharge", d);
         dstep.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
         steps.add(dstep);
@@ -1212,7 +1213,8 @@ public final class InpatientDayScenarios {
         dis.put("deathFlag", 0);
         dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
         dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
-        CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
+        // 同 855：出院办理用医师会话
+        CallResult d = http.post("/patient/inpatient/discharge", doctor.token(), dis.toString());
         Map<String, Object> dst = step("办理出院（释放床位）", "POST /patient/inpatient/discharge", d);
         dst.put("bedReleased", d.bizCode() == 200 && isBedFree(registrar, wardId, bedId));
         steps.add(dst);

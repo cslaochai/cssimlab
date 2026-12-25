@@ -64,6 +64,14 @@ public final class JourneyRunner {
      */
     private final Set<String> noCertStaff = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+    /**
+     * 医生接诊串行锁：同一医生同一时刻只允许一个患者处在「叫号→问诊→结诊」段。
+     * key=员工ID；static 保证 reinit 重建 Runner 后仍互斥。虚拟线程下用 ReentrantLock，
+     * 不在候诊 dwell 期间持锁（候诊不占医生），结诊提交完成即释放（缴费/发药不占医生）。
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock> DOCTOR_CONSULT_LOCKS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
                          RolePool pool, MetricsRegistry metrics, MssInsuranceClient insurance) {
         this.props = props;
@@ -362,41 +370,56 @@ public final class JourneyRunner {
         if (doctor == null) {
             return fail(s, "接诊", "缺医生账号");
         }
-        ObjectNode callBody = http.mapper().createObjectNode();
-        callBody.put("queueId", s.queueId);
-        CallResult called = call("接诊", "/queue/callNext", doctor, callBody);
-        if (!ok(called)) {
-            return fail(s, "接诊", called.message());
-        }
-        s.stage = "接诊";
-
-        // 医生问诊：一个患者 8-12 分钟，病历和处方是在这之后才写完的
-        dwell("consult");
-
-        // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
-        // 处方按真实目录随机开：张数 0~2 张、每张 1~3 味、西药/中成药按科室倾斜。
-        // 以前全院共用一味维生素C片，HIS 里看着就像"所有人都没开处方"。
+        // 处方方案与检查开关只是本地准备（不推进接诊状态），放锁外算以缩短持锁时间；
+        // plans/doInspection 在结诊后的发药、检查段还要用，作用域必须覆盖整个方法。
         RoleSession admin = pool.one("admin");
         List<PrescriptionPlan> plans = planPrescriptions(admin, pharmacist, slot.deptName());
         // 产科、产前诊断不做常规胸片：放射线对胎儿，检查段整段跳过（不是失败）
         boolean doInspection = withInspection && profile.inspectionAllowed();
-        ObjectNode rec = recordBody(s, slot, plans, withLab, doInspection, profile, visit);
-        CallResult submitted = submitRecord(doctor, rec);
-        if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
-            // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
-            // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
-            // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
-            String forced = forceRestockAll(pharmacist, pool.one("warehouse"), plans);
-            if (forced == null) {
-                submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
-            } else {
-                log.warn("强补库存失败：{}", forced);
+
+        // 同一医生串行接诊：拿到该医生的接诊锁后才叫号，问诊+结诊完成才放行下一位。
+        // 锁等待发生在候诊 dwell 之后，相当于患者在诊室门口排队，不占用医生问诊时间。
+        java.util.concurrent.locks.ReentrantLock consultLock =
+                DOCTOR_CONSULT_LOCKS.computeIfAbsent(
+                        String.valueOf(doctor.employeeId()), k -> new java.util.concurrent.locks.ReentrantLock());
+        consultLock.lock();
+        try {
+            ObjectNode callBody = http.mapper().createObjectNode();
+            callBody.put("queueId", s.queueId);
+            CallResult called = call("接诊", "/queue/callNext", doctor, callBody);
+            if (!ok(called)) {
+                return fail(s, "接诊", called.message());
             }
+            s.stage = "接诊";
+
+            // 医生问诊：真实门诊一个患者约 10-20 分钟（journey.dwell-seconds.consult），
+            // 病历和处方是在这之后才写完的；持锁期间该医生不会叫下一位。
+            dwell("consult");
+
+            // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
+            // 处方按真实目录随机开：张数 0~2 张、每张 1~3 味、西药/中成药按科室倾斜。
+            // 以前全院共用一味维生素C片，HIS 里看着就像"所有人都没开处方"。
+            ObjectNode rec = recordBody(s, slot, plans, withLab, doInspection, profile, visit);
+            CallResult submitted = submitRecord(doctor, rec);
+            if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
+                // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
+                // 锁库只认在架有效批次），所以「列表看着够、一开方就不足」是常态。
+                // 这类失败不判死：强补一批再结一次，药房入库本身也是真实动作。
+                String forced = forceRestockAll(pharmacist, pool.one("warehouse"), plans);
+                if (forced == null) {
+                    submitted = call("结诊", "/medicalRecord/recordSubmitDirect", doctor, rec);
+                } else {
+                    log.warn("强补库存失败：{}", forced);
+                }
+            }
+            if (!ok(submitted)) {
+                return fail(s, "结诊", submitted.message());
+            }
+            s.recordId = parseLong(submitted.data().asText(""), 0);
+            s.stage = "结诊";
+        } finally {
+            consultLock.unlock();
         }
-        if (!ok(submitted)) {
-            return fail(s, "结诊", submitted.message());
-        }
-        s.recordId = parseLong(submitted.data().asText(""), 0);        s.stage = "结诊";
 
         // ⑧ 缴诊疗费
         if (!payEncounter(cashier, s.registId, 0, 2, insured)) {

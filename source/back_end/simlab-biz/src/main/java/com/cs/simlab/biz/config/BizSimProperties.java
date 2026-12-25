@@ -118,6 +118,9 @@ public class BizSimProperties {
     /** 科室医生值班在岗：急诊/住院科室按定额补医生在岗班（岗位出勤通道），消除人力缺口对照。 */
     private DutyDoctor dutyDoctor = new DutyDoctor();
 
+    /** 医技岗在岗：检验/检查/病理/超声/康复等医技科室按定额补医技在岗班（岗位出勤通道）。 */
+    private DutyDoctor dutyTech = new DutyDoctor();
+
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
@@ -231,6 +234,14 @@ public class BizSimProperties {
         this.dutyDoctor = dutyDoctor;
     }
 
+    public DutyDoctor getDutyTech() {
+        return dutyTech;
+    }
+
+    public void setDutyTech(DutyDoctor dutyTech) {
+        this.dutyTech = dutyTech;
+    }
+
     public DutyRoster getDutyRoster() {
         return dutyRoster;
     }
@@ -296,6 +307,17 @@ public class BizSimProperties {
 
     public void setTransfer(Transfer transfer) {
         this.transfer = transfer;
+    }
+
+    /** 门诊慢特病备案：医保经办按天滚动受理，每天少量几条，走 HIS 真实备案接口。 */
+    private ChronicReg chronicReg = new ChronicReg();
+
+    public ChronicReg getChronicReg() {
+        return chronicReg;
+    }
+
+    public void setChronicReg(ChronicReg chronicReg) {
+        this.chronicReg = chronicReg;
     }
 
     public Emergency getEmergency() {
@@ -2427,11 +2449,29 @@ public class BizSimProperties {
         /** 首次铺几周（含本周）。 */
         private int weeks = 2;
 
-        /** 写班账号：医务调配员(10045，data_scope=1 全院)，带 staff:schedule:add。 */
+        /** 写班账号：科室排班员(10038，data_scope=3 本科室)，带 staff:schedule:add。 */
         private String writerUsername = "tanxiangli";
 
         /** 审核账号：系统管理员(10012)，岗位排班审核全局豁免。 */
         private String auditorUsername = "admin";
+
+        /** 岗位类别（StaffTypeEnum）：1-医生 3-医技。 */
+        private int staffType = 1;
+
+        /** 池内角色码集合（按本科室岗位匹配）。 */
+        private List<String> roleCodes = new ArrayList<>(List.of("10013", "10019"));
+
+        /** 默认排班域：STAFF=岗位出勤(scope 1)，OPD=门诊/住院出勤(scope 3)，ER=急诊值班(scope 2)。 */
+        private String scope = "OPD";
+
+        /** 规则班次为 0（全班次共用）时兜底班次。 */
+        private long defaultShiftId = 896730000000000104L;
+
+        /** 是否排除窗口白班(106)：医生铺班排除，医技窗口坐班不排除。 */
+        private boolean excludeWindowShift = true;
+
+        /** 品种展示名（日志/消息用）。 */
+        private String kindName = "医生";
 
         /** 待补在岗的科室清单。医生从科室员工清单动态拉取，这里只配单元与班次定额。 */
         private List<Dept> depts = new ArrayList<>();
@@ -2474,6 +2514,54 @@ public class BizSimProperties {
 
         public void setAuditorUsername(String auditorUsername) {
             this.auditorUsername = auditorUsername;
+        }
+
+        public int getStaffType() {
+            return staffType;
+        }
+
+        public void setStaffType(int staffType) {
+            this.staffType = staffType;
+        }
+
+        public List<String> getRoleCodes() {
+            return roleCodes;
+        }
+
+        public void setRoleCodes(List<String> roleCodes) {
+            this.roleCodes = roleCodes;
+        }
+
+        public String getScope() {
+            return scope;
+        }
+
+        public void setScope(String scope) {
+            this.scope = scope;
+        }
+
+        public long getDefaultShiftId() {
+            return defaultShiftId;
+        }
+
+        public void setDefaultShiftId(long defaultShiftId) {
+            this.defaultShiftId = defaultShiftId;
+        }
+
+        public boolean isExcludeWindowShift() {
+            return excludeWindowShift;
+        }
+
+        public void setExcludeWindowShift(boolean excludeWindowShift) {
+            this.excludeWindowShift = excludeWindowShift;
+        }
+
+        public String getKindName() {
+            return kindName;
+        }
+
+        public void setKindName(String kindName) {
+            this.kindName = kindName;
         }
 
         public List<Dept> getDepts() {
@@ -3210,6 +3298,56 @@ public class BizSimProperties {
      * 转入科室医师名下——HIS 按科室数据范围卡人，不能拿管理员或别科医生顶上。
      * 按天滚动造数：每天补够日配额，单张单子走完「发起 → 等人工耗时 → 接收/撤销」。
      */
+    /**
+     * 门诊慢特病备案：医保经办按天滚动受理，每天少量几条，走 HIS 真实备案接口。
+     *
+     * <p>慢特病备案是窗口按天受理的业务，不是一次铺满全量：每天补够日配额，
+     * 从真实住院诊断里按病种 ICD 找未备案患者，由医保结算员岗位（10027）提交。
+     */
+    public static class ChronicReg {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 巡检间隔（分钟）：默认 3 小时一轮，配合每天 3 条 ≈ 分散在白天办理。 */
+        private int tickMinutes = 180;
+        /** 首轮延后（秒）：等岗位池登录完。 */
+        private int firstDelaySeconds = 90;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每天最多备案几条（自然日重置）。 */
+        private int maxPerDay = 3;
+        /** 单轮最多新备案几条（滚动补量）。 */
+        private int maxNewPerRound = 1;
+        /** 有期限的备案里「临近到期、待续备」占比（给续备提醒造样本）。 */
+        private double expiringRate = 0.20;
+        /** 默认有期限的病种里按长期备案的比例。 */
+        private double longRate = 0.15;
+        /** 会话最长空闲（分钟）：超过先重登再提交。 */
+        private int tokenRefreshMinutes = 20;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxPerDay() { return maxPerDay; }
+        public void setMaxPerDay(int maxPerDay) { this.maxPerDay = maxPerDay; }
+        public int getMaxNewPerRound() { return maxNewPerRound; }
+        public void setMaxNewPerRound(int maxNewPerRound) { this.maxNewPerRound = maxNewPerRound; }
+        public double getExpiringRate() { return expiringRate; }
+        public void setExpiringRate(double expiringRate) { this.expiringRate = expiringRate; }
+        public double getLongRate() { return longRate; }
+        public void setLongRate(double longRate) { this.longRate = longRate; }
+        public int getTokenRefreshMinutes() { return tokenRefreshMinutes; }
+        public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
+    }
+
     public static class Transfer {
         /** 总开关：关掉就不再发起、也不再处理待接收转科单。 */
         private boolean enabled = true;

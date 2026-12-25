@@ -64,6 +64,7 @@ public class BizAutoStarter implements ApplicationRunner {
         startNurseRoster();
         startDutyRoster();
         startDutyDoctor();
+        startDutyTech();
         startOperationTheatre();
         startPayFlow();
         startSettlement();
@@ -227,7 +228,7 @@ public class BizAutoStarter implements ApplicationRunner {
      * 科室医生值班在岗补铺。
      *
      * <p>跟护理排班同构：按本周 + 未来周给急诊/住院科室补医生在岗班，幂等（已有在岗行跳过）。
-     * 写班走医务调配员(10045)，整周审核发布走管理员(10012)。
+     * 写班走科室排班员(10038)，整周审核发布走管理员(10012)。
      * 关掉：{@code cs-sim.duty-doctor.auto=false}。
      */
     private void startDutyDoctor() {
@@ -245,6 +246,31 @@ public class BizAutoStarter implements ApplicationRunner {
                 }
             } catch (Exception e) {
                 log.warn("医生值班在岗巡检未成功：{}", e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 医技岗在岗补铺。
+     *
+     * <p>与医生在岗同构：按本周 + 未来周给检验/检查/病理/超声/康复等医技科室补医技在岗班，幂等。
+     * 关掉：{@code cs-sim.duty-tech.auto=false}。
+     */
+    private void startDutyTech() {
+        BizSimProperties.DutyDoctor cfg = props.getDutyTech();
+        if (!cfg.isEnabled() || !cfg.isAuto()) {
+            return;
+        }
+        ticker.registerFixed("duty-tech", 120, 60 * 60, () -> {
+            try {
+                Map<String, Object> r = journey.dutyTechRoster().runAsync();
+                if (r.get("code") instanceof Integer code && code == 200) {
+                    log.info("医技在岗巡检已触发（本周 + 未来周）");
+                } else {
+                    log.info("医技在岗巡检跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("医技在岗巡检未成功：{}", e.getMessage());
             }
         });
     }

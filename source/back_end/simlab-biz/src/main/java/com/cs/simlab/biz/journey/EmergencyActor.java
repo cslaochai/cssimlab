@@ -451,6 +451,9 @@ public final class EmergencyActor {
         // 入院时间回填：急诊患者是「先留观、再收住院」，登记这一刻并不是入院那一刻。
         // 不回填的话住院天数恒为 0~1 天，床日费、平均住院日、出院统计全是对不上的。
         body.put("admitTime", backdatedAdmitTime(1, 3));
+        // 主治医师按落地病区取：急诊医师(10019)在 HIS 没授 ipd:record:edit / ipd:order:add，
+        // 他当主管的话出院预审、评估签名必被 403「没有权限访问」挡下；真实医院也是入病区后由病区医师接管
+        attachWardDoctor(body, bed);
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(v.stage, "转住院被拒：" + r.message(), r);
@@ -741,6 +744,7 @@ public final class EmergencyActor {
                 bed.path("wardName").asText(""), ageYears * 365, gender);
         body.put("diagnosis", admitDx.name());
         body.put("admitTime", backdatedAdmitTime(1, 3));
+        attachWardDoctor(body, bed);
         CallResult r = http.post("/emergency/admit", doctor.token(), body.toString());
         if (r.bizCode() != 200) {
             return StageResult.fail(STAGE_OBSERVED, "留观超时转住院被拒：" + r.message(), r);
@@ -761,6 +765,24 @@ public final class EmergencyActor {
     private RoleSession doctorOf(Visit v) {
         RoleSession mine = pool.erDoctorByEmployeeId(v.doctorId);
         return mine != null ? mine : pool.oneForDept("erdoctor", v.deptId);
+    }
+
+    /**
+     * 入院登记补「主治医师」= 落地病区医师工号。
+     *
+     * <p>不传时 HIS 会把当前登录的急诊医师设成主管；急诊医师只持急诊权限码，
+     * 患者住进病区后所有住院写动作（出院预审草稿、出院评估签名、文书保存）都会 403。
+     * 取不到病区医师就留空，让 HIS 走它自己的兜底，不硬塞一个错的人。
+     */
+    private void attachWardDoctor(ObjectNode body, JsonNode bed) {
+        long deptId = bed.path("deptId").asLong(0);
+        if (pool == null || deptId <= 0) {
+            return;
+        }
+        RoleSession wardDoctor = pool.loginDoctorForDept(deptId);
+        if (wardDoctor != null && wardDoctor.employeeId() > 0) {
+            body.put("admitDoctorId", wardDoctor.employeeId());
+        }
     }
 
     // ── 选床 ───────────────────────────────────────────────────

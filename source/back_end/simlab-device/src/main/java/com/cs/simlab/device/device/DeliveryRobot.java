@@ -24,9 +24,13 @@ import java.util.concurrent.ScheduledExecutorService;
  */
 public class DeliveryRobot extends DeviceRuntime {
 
-    /** 楼层节点：药库在 B1（-1），病区楼层以 HIS 下行单据为准。 */
-    private static final int BASE_FLOOR = -1;
-    private static final String BASE_LABEL = "B1";
+    /**
+     * 起点楼层：HIS 站点名自带楼层前缀（「1F 检验科标本接收窗」「B1 药房」），解析不出按一层。
+     * <p>
+     * 以前写死「B1 药房」：单据是从 1F 检验科/洗涤中心/静配中心取货，车上却显示在 B1 装药，
+     * 乘梯时长也按 B1 到病区算，看板上的位置与里程全对不上真实站点。
+     */
+    private static final int DEFAULT_FLOOR = 1;
 
     /** 段长（米）：药房→梯厅、梯厅→轿厢、出梯→走廊、走廊→护士站。1 m/s 巡航，段时长由此推出。 */
     private static final double[] LEG_METERS = {60, 15, 15, 45};
@@ -58,6 +62,9 @@ public class DeliveryRobot extends DeviceRuntime {
     private static final String[] SIGNERS = {"12F 护士站 王丽", "12F 护士站 陈曦", "12F 护士站 刘芳"};
 
     private final String homeArea;
+    /** 充电桩楼层与站名：取 HIS 台账 location（「1F 住院药房充电桩」→ 1F / 住院药房）。 */
+    private final int homeFloor;
+    private final String homeStation;
     private int node;
     private double battery = 85;
     /** 本次充电开始时刻，用于"充了多久"的事件文案与退出条件。 */
@@ -86,6 +93,9 @@ public class DeliveryRobot extends DeviceRuntime {
     private String boxNo;
     private String signer;
     private int destFloor;
+    /** 本单取货楼层与收货站名：路线、乘梯时长、里程都按这张单自己的起止点算。 */
+    private int fromFloor = DEFAULT_FLOOR;
+    private String toStationLabel;
     private String priority;
     private String[] route;
     private long taskStartAt;
@@ -108,16 +118,69 @@ public class DeliveryRobot extends DeviceRuntime {
                          String homeArea, long intervalMs) throws MqttException {
         super(props, scheduler, "robot", id, intervalMs);
         this.homeArea = homeArea;
+        this.homeFloor = floorOf(homeArea);
+        this.homeStation = stationOf(homeArea);
         this.node = 0;
-        this.route = routeOf(6);
+        // 待命只有一条腿：停在桩上，哪也不去
+        this.route = new String[]{homeLabel()};
         // 上电电量按设备号固定分配（76~92），不要用随机数：
         // 每次重启都随机的话，看板上同一台车的电量会平白跳上去，看起来像"自己充了电"又没充电记录
         this.battery = 76 + Math.floorMod(id.hashCode(), 17);
         declarePower("battery_dock", "电池·回桩充电");
     }
 
-    private static String[] routeOf(int floor) {
-        return new String[]{BASE_LABEL + " 药房", BASE_LABEL + " 电梯厅", "1 号电梯", floor + "F 走廊", floor + "F 护士站"};
+    /** 充电桩位置：楼层前缀 + 站名，如「1F 住院药房」。 */
+    private String homeLabel() {
+        return floorLabel(homeFloor, homeStation);
+    }
+
+    /** 配送路线：取货点 → 电梯厅 → 轿厢 → 目标楼层走廊 → 收货护士站。 */
+    private static String[] routeOf(int fromFloor, String fromStation, int toFloor, String toStation) {
+        return new String[]{floorLabel(fromFloor, fromStation), floorLabel(fromFloor, "电梯厅"),
+                "1 号电梯", floorLabel(toFloor, "走廊"), floorLabel(toFloor, toStation)};
+    }
+
+    /** 楼层标签：-1 记 B1，1 记 1F；文本已经带了前缀就不重复加。 */
+    private static String floorLabel(int floor, String text) {
+        String prefix = floor < 0 ? "B" + Math.abs(floor) : floor + "F";
+        if (text == null || text.isBlank()) {
+            return prefix;
+        }
+        String body = text.trim();
+        return body.startsWith(prefix) ? body : prefix + " " + body;
+    }
+
+    /** 站点名解析楼层：「1F 检验科标本接收窗」→ 1，「B1 药房」→ -1，认不出按一层。 */
+    private static int floorOf(String label) {
+        if (label == null || label.isBlank()) {
+            return DEFAULT_FLOOR;
+        }
+        String s = label.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)(?:^|\\s)([Bb])?(\\d{1,2})\\s*F").matcher(s);
+        if (m.find()) {
+            int n = Integer.parseInt(m.group(2));
+            return m.group(1) == null ? n : -n;
+        }
+        // 有些站点名只写「B1 药房」，楼层后缀 F 省略
+        java.util.regex.Matcher basement = java.util.regex.Pattern
+                .compile("(?i)^([Bb])(\\d{1,2})(?:\\s|$)").matcher(s);
+        if (basement.find()) {
+            return -Integer.parseInt(basement.group(2));
+        }
+        return DEFAULT_FLOOR;
+    }
+
+    /** 站点名去掉楼层前缀与"充电桩/待命点"尾巴：「1F 住院药房充电桩」→ 住院药房。 */
+    private static String stationOf(String label) {
+        if (label == null || label.isBlank()) {
+            return "住院药房";
+        }
+        String s = label.trim()
+                .replaceAll("^(?:[Bb])?\\d{1,2}F\\s*", "")
+                .replaceAll("(充电桩|充电位|待命点|停靠点|充电站)$", "")
+                .trim();
+        return s.isBlank() ? "住院药房" : s;
     }
 
     @Override
@@ -127,7 +190,8 @@ public class DeliveryRobot extends DeviceRuntime {
 
     @Override
     public String locationLabel() {
-        return homeArea;
+        // 落库/事件带的"在哪"就是此刻所在节点：待命时是充电桩，配送中是这条腿的站点
+        return route[Math.max(0, Math.min(node, route.length - 1))];
     }
 
     @Override
@@ -182,7 +246,7 @@ public class DeliveryRobot extends DeviceRuntime {
                     break;
                 }
                 if (node == 2) {
-                    // 梯口排队 + 乘梯：B1 到 12F 光坐梯就要两分钟，被占着还得再等
+                    // 梯口排队 + 乘梯：从取货楼层到病区，光坐梯就要一两分钟，被占着还得再等
                     elevatorQueueMs = elevatorQueueMs();
                     elevatorRideMs = elevatorRideMs();
                     elevatorStartAt = now;
@@ -190,14 +254,14 @@ public class DeliveryRobot extends DeviceRuntime {
                     taskState = "WAITING_ELEVATOR";
                     Map<String, Object> extra = new LinkedHashMap<>();
                     extra.put("orderNo", orderNo);
-                    extra.put("fromFloor", BASE_LABEL);
+                    extra.put("fromFloor", floorLabel(fromFloor, null));
                     extra.put("toFloor", destFloor + "F");
                     extra.put("queueSec", elevatorQueueMs / 1000);
                     extra.put("rideSec", elevatorRideMs / 1000);
                     extra.put("expectWaitSec", (elevatorQueueMs + elevatorRideMs) / 1000);
                     publishEvent("ELEVATOR_WAIT", String.format(
                             "任务单 %s：1 号电梯排队 %d 秒，乘梯 %s→%dF 约 %d 秒，本趟配送顺延 %d 秒",
-                            orderNo, elevatorQueueMs / 1000, BASE_LABEL, destFloor,
+                            orderNo, elevatorQueueMs / 1000, floorLabel(fromFloor, null), destFloor,
                             elevatorRideMs / 1000, (elevatorQueueMs + elevatorRideMs) / 1000), 1, extra);
                     break;
                 }
@@ -218,7 +282,7 @@ public class DeliveryRobot extends DeviceRuntime {
                             : elevatorQueueMs + elevatorRideMs;
                     node = Math.min(node + 1, route.length - 1);
                     // 出梯这一跳要把垂直里程（每层 6 米）和"梯厅→走廊"那段一起记上
-                    advance(METERS_PER_FLOOR * (destFloor - BASE_FLOOR) + LEG_METERS[2]);
+                    advance(METERS_PER_FLOOR * Math.abs(destFloor - fromFloor) + LEG_METERS[2]);
                     taskState = "DELIVERING";
                     nextHopAt = now + hopMs(node);
                 }
@@ -250,7 +314,8 @@ public class DeliveryRobot extends DeviceRuntime {
                         boxesOnboard = 0;
                         boxCount = 0;
                         tripLoadKg = 0;
-                        route = routeOf(6);
+                        // 回桩：位置回到自己的充电桩，路线收回成一条腿
+                        route = new String[]{homeLabel()};
                     }
                 }
             }
@@ -325,7 +390,11 @@ public class DeliveryRobot extends DeviceRuntime {
                            String toStation, String dispatcher) {
         this.goods = picked;
         this.destFloor = floor;
-        this.route = routeOf(floor);
+        // 起点楼层与站名一律按 HIS 单据：单据从 1F 检验科/洗涤中心/静配中心取货，就从那一层装车，
+        // 不能所有单都从 B1 药房出发——那样位置、乘梯时长、里程全对不上实际站点
+        this.fromFloor = floorOf(fromStation);
+        this.toStationLabel = stationOf(toStation);
+        this.route = routeOf(fromFloor, stationOf(fromStation), floor, toStationLabel);
         this.orderNo = orderNo;
         this.boxNo = "BX-" + orderNo.replaceAll("^[A-Z]+", "");
         this.signer = signer;
@@ -369,6 +438,8 @@ public class DeliveryRobot extends DeviceRuntime {
         long totalSec = Math.max(1, (now - taskStartAt) / 1000);
         double meters = round1(odometer - odometerAtStart);
         taskState = "RETURNING";
+        // 返程路线：签收的护士站原路下楼，回自己那台充电桩待命（不是回取货站点）
+        this.route = routeOf(destFloor, toStationLabel, homeFloor, homeStation);
         node = route.length - 1;
         nextHopAt = now + hopMs(node);
         loadKg = 0;
@@ -418,6 +489,8 @@ public class DeliveryRobot extends DeviceRuntime {
         cp.put("boxNo", boxNo);
         cp.put("signer", signer);
         cp.put("destFloor", destFloor);
+        cp.put("fromFloor", fromFloor);
+        cp.put("toStationLabel", toStationLabel);
         cp.put("priority", priority);
         cp.put("boxCount", boxCount);
         cp.put("boxesOnboard", boxesOnboard);
@@ -492,6 +565,9 @@ public class DeliveryRobot extends DeviceRuntime {
             this.boxNo = str(cp.get("boxNo"));
             this.signer = str(cp.get("signer"));
             this.destFloor = intOf(cp.get("destFloor"), 6);
+            // 老检查点没有起点楼层：按路线里的电梯厅那一条腿反推，推不出按默认一层
+            this.fromFloor = intOf(cp.get("fromFloor"), floorOf(route.length > 1 ? route[1] : null));
+            this.toStationLabel = str(cp.get("toStationLabel"));
             this.priority = str(cp.get("priority"));
             this.boxCount = intOf(cp.get("boxCount"), 1);
             this.boxesOnboard = intOf(cp.get("boxesOnboard"), 0);
@@ -589,7 +665,8 @@ public class DeliveryRobot extends DeviceRuntime {
             boxCount = 0;
             tripLoadKg = 0;
             node = 0;
-            route = routeOf(6);
+            // 回桩补能：位置就是自己的充电桩
+            route = new String[]{homeLabel()};
         }
     }
 
@@ -619,9 +696,9 @@ public class DeliveryRobot extends DeviceRuntime {
         return 180_000 + rnd.nextInt(121) * 1000L;
     }
 
-    /** 乘梯本身：B1 到 12F 十三层，20 秒启停 + 每层 8 秒 ≈ 2 分 4 秒。 */
+    /** 乘梯本身：20 秒启停 + 每层 8 秒，楼层差按本单起点到收货楼层算（1F→12F 十一次停靠约 1 分 48 秒）。 */
     private long elevatorRideMs() {
-        long floors = destFloor - BASE_FLOOR;
+        long floors = Math.abs(destFloor - fromFloor);
         return (ELEVATOR_BASE_SEC + ELEVATOR_SEC_PER_FLOOR * floors) * 1000L;
     }
 

@@ -125,8 +125,10 @@ public final class InpatientWardActor {
         public int roundIndex;
         /** 上一次尝试时间（TS），用于失败冷却。 */
         public String lastAttemptAt = "";
-        /** 连续对账/推进失败次数，超阈值由状态机兜底收尾。 */
+        /** 连续阶段推进失败次数，用于失败冷却。对账成功不能清它，否则冷却永远不触发、同一句报错每轮刷一遍。 */
         public int failStreak;
+        /** 连续回读 HIS 查无此住院单的轮次（对账失联专用，达阈值兜底收尾），与推进失败分开记账。 */
+        public int notFoundStreak;
         public String note = "";
 
         public LocalDateTime admitAt() {
@@ -151,6 +153,26 @@ public final class InpatientWardActor {
             long d = ChronoUnit.DAYS.between(at.toLocalDate(), LocalDate.now()) + 1;
             return (int) Math.max(1, d);
         }
+
+        /**
+         * 本次住院主诊断（名称 + 编码成对）。
+         *
+         * <p>存量的入院单常是「有名称、没编码」：名称必须沿用 HIS 上的原值，编码留空由调用方按名称
+         * 反查 ICD-10 字典——绝不能按科室随机换一个病种码，否则「腰椎间盘突出症」配上一串肺炎编码，
+         * DRG 入组与病案质控当场穿帮。
+         */
+        public WardDiagnosis.Case resolvedDiagnosis() {
+            if (diagnosisName != null && !diagnosisName.isBlank()) {
+                return new WardDiagnosis.Case(diagnosisName,
+                        diagnosisCode == null ? "" : diagnosisCode, 0, 120 * 365, 0);
+            }
+            return WardDiagnosis.pick(deptName, wardName, ageDays < 0 ? 30 * 365 : ageDays, gender);
+        }
+
+        /** 主诊断编码；有名称无编码时返回空串（交给按名称反查字典，不在这里编一个别的病种码）。 */
+        public String diagnosisIcd() {
+            return resolvedDiagnosis().icd();
+        }
     }
 
     /** 入院结果：成功带上下文，失败带原因。 */
@@ -174,6 +196,16 @@ public final class InpatientWardActor {
             return new StageResult(false, false, stage, message,
                     r == null ? null : r.httpStatus(), r == null ? null : r.bizCode(),
                     r == null ? 0L : r.elapsedMs(), Map.of());
+        }
+
+        /**
+         * 数据缺口导致本阶段无法继续（如主诊断只有名称、字典也查不到码）：由状态机收尾挂起，
+         * 不再每轮重试。{@code extra.blocked=true} 是调用方唯一判据，不按报错文案识别。
+         */
+        public static StageResult blocked(String stage, String message, CallResult r) {
+            return new StageResult(false, false, stage, message,
+                    r == null ? null : r.httpStatus(), r == null ? null : r.bizCode(),
+                    r == null ? 0L : r.elapsedMs(), Map.of("blocked", Boolean.TRUE));
         }
     }
 
@@ -323,6 +355,15 @@ public final class InpatientWardActor {
         RoleSession doctor = doctorOf(ctx);
         if (doctor == null) {
             return StageResult.fail(STAGE_ORDER_WRITTEN, "找不到主管医生岗位", null);
+        }
+        // 入院当口就把首页主诊断编上码：出院预审按编码查病种标准，只有名称没编码一律驳回，
+        // 拖到出院前 12 小时才补，缺码账会随新入院一直涨，出院也容易卡在最后一步。
+        // 这里只补不改：补不动（名称在字典查不到码）不拦开医嘱，出院前那趟还会再试一次。
+        WardCaseCoding.MainDiagState diagState = WardCaseCoding.fixMainDiagnosis(
+                http, doctor, ctx.admissionId, ctx.diagnosisCode, ctx.resolvedDiagnosis().name());
+        if (diagState == WardCaseCoding.MainDiagState.MISSING) {
+            log.info("[case-coding] 入院主诊断补码失败，待临床明确 admissionId={} 诊断={}",
+                    ctx.admissionId, ctx.resolvedDiagnosis().name());
         }
         LocalDateTime admitAt = ctx.admitAt();
 
@@ -612,36 +653,45 @@ public final class InpatientWardActor {
         }
         LocalDateTime now = LocalDateTime.now().withNano(0);
         int stayDays = ctx.stayDays();
-        String diagnosisName = diagnosisOf(ctx);
+        // 名称与编码成对取一次：存量「有名称没编码」的病例由 fixMainDiagnosis 按名称反查字典补码，
+        // 不能分别各取一次（病区诊断表是随机抽样的，两次取会得到两个不同病种）
+        WardDiagnosis.Case dx = ctx.resolvedDiagnosis();
+        String diagnosisName = dx.name();
 
         // ① 出院预审：HIS 按标准项逐条判定（草稿不入库，只做预判）
-        CallResult draft = http.post("/patient/inpatient/discharge/assessment/draft?admissionId=" + ctx.admissionId,
-                doctor.token(), "{}");
+        //    被拒先自己体检并补数据再预审：预审按主诊断编码查病种标准，编码缺失时 HIS 一律驳回，
+        //    所以判据是「首页主诊断有没有编码」，不看报错文案（文案随版本改，仿真不能被它牵着走）。
+        //    恢复期缺三测就补正常体温；补不动的把 HIS 的原话原样返回，不在仿真侧硬放行。
+        CallResult draft = fetchDraft(ctx, doctor);
+        if (draft.bizCode() != 200) {
+            WardCaseCoding.MainDiagState st = WardCaseCoding.fixMainDiagnosis(
+                    http, doctor, ctx.admissionId, dx.icd(), diagnosisName);
+            if (st == WardCaseCoding.MainDiagState.OK) {
+                draft = fetchDraft(ctx, doctor);
+            } else if (st == WardCaseCoding.MainDiagState.MISSING) {
+                // 补不动只剩一种情形：诊断本身不具体（急诊待查/急腹症/多发伤待排这类）。
+                // 真实临床也得先确诊才能出院，仿真更不能用假编码硬放行——挂起等人工明确诊断。
+                return StageResult.blocked(STAGE_DISCHARGE_READY,
+                        "主诊断缺编码且按名称补不到，需明确诊断后再出院：" + draft.message(), draft);
+            }
+            // UNKNOWN（首页读不到：HIS 不可达/无权限）按普通失败留痕，下一轮再试，不能据此挂起
+        }
         if (draft.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGE_READY, "出院预审失败：" + draft.message(), draft);
         }
-        JsonNode data = draft.data();
-        ArrayNode confirmed = http.mapper().createArrayNode();
-        List<String> unmet = new ArrayList<>();
-        int metCount = 0;
-        for (JsonNode it : data.path("items")) {
-            ObjectNode copy = it.deepCopy();
-            if (!copy.has("met") || copy.path("met").isNull()) {
-                copy.put("met", true);
-                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+        Confirm confirm = confirmOf(draft.data());
+        if (!confirm.unmet().isEmpty() && writeRecoveryVitals(ctx, nurse, draft.data())) {
+            draft = fetchDraft(ctx, doctor);
+            if (draft.bizCode() == 200) {
+                confirm = confirmOf(draft.data());
             }
-            if (copy.path("met").asBoolean(false)) {
-                metCount++;
-            }
-            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
-                unmet.add(copy.path("name").asText(""));
-            }
-            confirmed.add(copy);
         }
-        if (!unmet.isEmpty()) {
+        if (!confirm.unmet().isEmpty()) {
             return StageResult.fail(STAGE_DISCHARGE_READY,
-                    "出院预审未通过，HIS 不放行：" + String.join("、", unmet), null);
+                    "出院预审未通过，HIS 不放行：" + String.join("、", confirm.unmet()), null);
         }
+        ArrayNode confirmed = confirm.items();
+        int metCount = confirm.metCount();
 
         // ② 出院评估：医生签名（HIS 要求签名串与登录医师姓名一致，且只有主管医生能签）
         ObjectNode save = http.mapper().createObjectNode();
@@ -684,7 +734,7 @@ public final class InpatientWardActor {
             rec.put("pastHistory", "既往体健，否认高血压、糖尿病等慢性病史");
             rec.put("allergyHistory", "否认药物及食物过敏史");
             rec.put("diagnosisName", WardDiagnosis.dischargeName(diagnosisName));
-            rec.put("diagnosisCode", ctx.diagnosisCode);
+            rec.put("diagnosisCode", dx.icd());
             rec.put("courseNote", "住院 " + stayDays + " 天，予抗感染及对症支持治疗，症状好转，体温正常，复查指标改善，符合出院标准。");
             rec.put("treatmentPlan", "出院医嘱：注意休息，清淡饮食；按时服药；不适随诊，1 周后门诊复查。");
             rec.put("remark", "仿真：按临床路径出院前书写");
@@ -719,12 +769,133 @@ public final class InpatientWardActor {
                 "出院预审通过（达标 " + metCount + "/" + confirmed.size() + " 项），出院评估已签，出院记录已签", extra);
     }
 
-    private static String diagnosisOf(WardContext ctx) {
-        if (ctx.diagnosisName != null && !ctx.diagnosisName.isBlank()) {
-            return ctx.diagnosisName;
+    private CallResult fetchDraft(WardContext ctx, RoleSession doctor) {
+        return http.post("/patient/inpatient/discharge/assessment/draft?admissionId=" + ctx.admissionId,
+                doctor.token(), "{}");
+    }
+
+    /** 出院预审结果：医生确认后的逐项 JSON + 未通过的必需项（空 = 可以签）。 */
+    private record Confirm(ArrayNode items, List<String> unmet, int metCount) {
+    }
+
+    /**
+     * 把 HIS 的预审结果变成「医生已确认」的逐项 JSON。
+     *
+     * <p>人工项（met=null）按临床确认置达标并留痕；系统判定的未达标项一律不篡改 ——
+     * 那是 HIS 按体温/疗程/给药途径算出来的真实结论，改它等于伪造临床记录。
+     */
+    private Confirm confirmOf(JsonNode data) {
+        ArrayNode items = http.mapper().createArrayNode();
+        List<String> unmet = new ArrayList<>();
+        int metCount = 0;
+        for (JsonNode it : data.path("items")) {
+            ObjectNode copy = it.deepCopy();
+            if (!copy.has("met") || copy.path("met").isNull()) {
+                copy.put("met", true);
+                copy.put("evidence", copy.path("evidence").asText("") + "；医生临床确认");
+            }
+            if (copy.path("met").asBoolean(false)) {
+                metCount++;
+            }
+            if (copy.path("isRequired").asInt(0) == 1 && !copy.path("met").asBoolean(false)) {
+                unmet.add(copy.path("name").asText(""));
+            }
+            items.add(copy);
         }
-        return WardDiagnosis.pick(ctx.deptName, ctx.wardName,
-                ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name();
+        return new Confirm(items, unmet, metCount);
+    }
+
+    /**
+     * 恢复期三测补齐：出院标准里「体温连续 N 天正常」是系统判定项，入院当天的发热记录会让它永远不达标，
+     * 而真实病程是病情好转后体温回落 —— 这里按标准项的 days 补最近 N 天的正常体温，只补「当天没有正常记录
+     * 且当天没发热」的日子，发热的日子留着不动（改了就是编造体温）。
+     *
+     * <p>只在全部卡点都是体温项时才补：还有别的未达标项时，补体温也签不了，别白写文书。
+     *
+     * @return true = 至少补了一条，值得再预审一次
+     */
+    private boolean writeRecoveryVitals(WardContext ctx, RoleSession nurse, JsonNode draft) {
+        if (nurse == null || draft == null) {
+            return false;
+        }
+        int days = 0;
+        for (JsonNode it : draft.path("items")) {
+            boolean required = it.path("isRequired").asInt(0) == 1;
+            boolean met = it.path("met").isBoolean() && it.path("met").asBoolean();
+            if (!required || met) {
+                continue;
+            }
+            if (!it.path("name").asText("").contains("体温")) {
+                return false;
+            }
+            days = Math.max(days, thresholdDays(it.path("threshold")));
+        }
+        if (days <= 0) {
+            return false;
+        }
+
+        LocalDate today = LocalDate.now();
+        LocalDateTime admitAt = ctx.admitAt();
+        LocalDate admitDay = admitAt == null ? today : admitAt.toLocalDate();
+        LocalDate begin = today.minusDays(days - 1);
+        CallResult sheet = http.get("/patient/inpatient/nursing/tempSheet?admissionId=" + ctx.admissionId
+                + "&beginDate=" + begin.format(DATE) + "&endDate=" + today.format(DATE), nurse.token());
+        if (sheet.bizCode() != 200) {
+            return false;
+        }
+        Map<String, double[]> byDay = new LinkedHashMap<>();   // 日期 → [最高体温, 最低体温]
+        for (JsonNode p : sheet.data().path("points")) {
+            if (!p.path("temperature").isNumber()) {
+                continue;
+            }
+            double t = p.path("temperature").asDouble();
+            double[] agg = byDay.computeIfAbsent(p.path("measureDate").asText(""),
+                    k -> new double[]{Double.MIN_VALUE, Double.MAX_VALUE});
+            agg[0] = Math.max(agg[0], t);
+            agg[1] = Math.min(agg[1], t);
+        }
+
+        int wrote = 0;
+        for (int i = days - 1; i >= 0; i--) {
+            LocalDate day = today.minusDays(i);
+            if (day.isBefore(admitDay)) {
+                continue;
+            }
+            double[] agg = byDay.get(day.format(DATE));
+            if (agg != null) {
+                // 已有正常体温不用重写；最高体温超 37.3 说明这天确实发过烧，不能编造正常记录
+                boolean hasNormal = agg[1] >= 36.0 && agg[1] <= 37.3;
+                boolean hadFever = agg[0] > 37.3;
+                if (hasNormal || hadFever) {
+                    continue;
+                }
+            }
+            for (int hour : new int[]{8, 16}) {
+                LocalDateTime at = day.atTime(hour, 0);
+                if (at.isAfter(LocalDateTime.now())) {
+                    continue;
+                }
+                wrote += temp(nurse, ctx, at, shiftOf(at), 36.4 + (i % 3) * 0.1, 78, 18, 118, 76, 98);
+            }
+        }
+        ctx.recordCount += wrote;
+        return wrote > 0;
+    }
+
+    /** 标准项 threshold_json 里的天数（体温类 days / 疗程类 days），取不到按 0 处理。 */
+    private int thresholdDays(JsonNode threshold) {
+        if (threshold == null || threshold.isMissingNode() || threshold.isNull()) {
+            return 0;
+        }
+        JsonNode node = threshold;
+        if (threshold.isTextual()) {
+            try {
+                node = http.mapper().readTree(threshold.asText(""));
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+        return node == null ? 0 : node.path("days").asInt(0);
     }
 
     /**
@@ -758,9 +929,7 @@ public final class InpatientWardActor {
         dis.put("dischargeWay", 1);
         dis.put("deathFlag", 0);
         // 老上下文可能没有诊断（上线前已入院的），按当前病区科室补一条，避免出院写成「待查」
-        String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
-                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName,
-                        ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name() : ctx.diagnosisName;
+        String diagnosisName = ctx.resolvedDiagnosis().name();
         dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
         dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", registrar.token(), dis.toString());
@@ -787,7 +956,7 @@ public final class InpatientWardActor {
         // 病案首页只写主诊断等于废首页：CC/MCC 只从其他诊断判，缺了它订单只进基础组、清单报盘也没有 CC/MCC 段。
         // 结算前补齐（首页在院期间可改，归档后不可改），失败只留痕不阻断出院。
         WardCaseCoding.writeQuietly(http, doctor, ctx.admissionId,
-                WardCaseCoding.plan(ctx.diagnosisCode, ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays),
+                WardCaseCoding.plan(ctx.resolvedDiagnosis().icd(), ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays),
                 ctx.admitAt());
         ObjectNode settle = http.mapper().createObjectNode();
         settle.put("admissionId", ctx.admissionId);
@@ -868,9 +1037,7 @@ public final class InpatientWardActor {
         if (!settled.ok()) {
             return settled.fail();
         }
-        String diagnosisName = ctx.diagnosisName == null || ctx.diagnosisName.isBlank()
-                ? WardDiagnosis.pick(ctx.deptName, ctx.wardName,
-                        ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender).name() : ctx.diagnosisName;
+        String diagnosisName = ctx.resolvedDiagnosis().name();
         String dischargeDiagnosis = WardDiagnosis.dischargeName(diagnosisName);
         String deathTime = LocalDateTime.now().minusMinutes(3).format(TS);
         ObjectNode dis = http.mapper().createObjectNode();

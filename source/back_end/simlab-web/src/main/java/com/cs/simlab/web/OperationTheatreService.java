@@ -982,8 +982,10 @@ public class OperationTheatreService {
         // 跨天遗留的待排期单不在今天的台次里，直接再申请会被拒（重复申请）。
         JsonNode existing = unfinishedSameApply(token, admission.path("admissionId").asLong(), t.name());
         long applyId;
+        long applyDeptId;
         if (existing != null) {
             applyId = existing.path("id").asLong();
+            applyDeptId = existing.path("applyDeptId").asLong(0);
             int status = existing.path("operationStatus").asInt(0);
             if (status >= 1) {
                 // 已排期/已核对完成：旧台还挂着，不再重复开单，也不再动它（要改期先在 HIS 处理）
@@ -1018,6 +1020,8 @@ public class OperationTheatreService {
             if (applyId <= 0) {
                 throw new IllegalStateException("申请已被受理但回读不到申请单");
             }
+            JsonNode fresh = unfinishedSameApply(token, admission.path("admissionId").asLong(), t.name());
+            applyDeptId = fresh == null ? 0 : fresh.path("applyDeptId").asLong(0);
         }
 
         // ⑥ 排台前先按 HIS 的候选口径换人：配置里写死的主刀常常不够级（三级医生做四级台），
@@ -1085,8 +1089,8 @@ public class OperationTheatreService {
             throw new IllegalStateException("排台被拒：" + lastScheduleMsg);
         }
 
-        // ③ 医务科审批：排台只是占位（OCCUPIED），审批通过才能定版
-        approveApply(applyId);
+        // ③ 审批：排台只是占位（OCCUPIED），审批通过才能定版
+        approveApply(applyId, applyDeptId, t.level());
 
         // ④ 排台定版：未定版的占位单不能做术前核对（HIS 定版才允许核对；定版同样只授手术室调度）
         confirmSchedule(dispatchToken(token), applyId);
@@ -1155,14 +1159,35 @@ public class OperationTheatreService {
         }
     }
 
-    /** 医务科审批通过（approvalLevel=2）：1~4 级台次都走医务科，四级手术本来就是必须到这一级。 */
-    private void approveApply(long applyId) {
+    /**
+     * 审批两级走完：一级闸是**本科室**科主任核准（一~三级到此即终审），二级闸只有四级手术才送医务科复核。
+     *
+     * <p>HIS 的闸门口径（{@code OperationApplyServiceImpl#approve}）：科室级签字只认申请科室科主任，
+     * 跨科直接 403；医务科对一~三级单一律拒「科主任核准即终审」。原来一~三级也拿医务科账号去签，
+     * 每台都被拒在审批这步、定版与术前核对全走不下去，屏上就是「到点了还挂在待开始」。
+     */
+    private void approveApply(long applyId, long applyDeptId, int level) {
+        if (applyDeptId <= 0) {
+            throw new IllegalStateException("审批被拒：读不到申请科室，定不了科室级审批人");
+        }
+        RoleSession chief = pool().chiefFor(applyDeptId);
+        if (chief == null) {
+            throw new IllegalStateException("审批被拒：科室 " + applyDeptId + " 的在岗科主任（10037）取不到");
+        }
+        approveOnce(chief.token(), applyId, 1, "SIM 仿真：科主任核准");
+        if (level >= 4) {
+            // 四级手术先科室评估、再医务管理部门复核，顺序不能倒
+            approveOnce(tokenOf("approver"), applyId, 2, "SIM 仿真：医务科复核通过");
+        }
+    }
+
+    private void approveOnce(String token, long applyId, int approvalLevel, String opinion) {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("applyId", applyId);
-        body.put("approvalLevel", 2);
+        body.put("approvalLevel", approvalLevel);
         body.put("approveResult", 1);
-        body.put("opinion", "SIM 仿真：医务科审批通过");
-        CallResult r = http.post("/patient/inpatient/operationApply/approve", tokenOf("approver"), body.toString());
+        body.put("opinion", opinion);
+        CallResult r = http.post("/patient/inpatient/operationApply/approve", token, body.toString());
         if (r.bizCode() != 200 && !String.valueOf(r.message()).contains("已通过")) {
             throw new IllegalStateException("审批被拒：" + r.message());
         }
@@ -1197,11 +1222,15 @@ public class OperationTheatreService {
     private boolean promoteScheduled(String token, long applyId, JsonNode row) {
         try {
             int approval = row.path("approvalStatus").asInt(0);
+            int level = row.path("operationLevel").asInt(1);
             if (approval == 3) {
                 return false; // 已驳回：得申请人改单重提，仿真不代做
             }
             if (approval == 0) {
-                approveApply(applyId);
+                approveApply(applyId, row.path("applyDeptId").asLong(0), level);
+            } else if (approval == 1 && level >= 4) {
+                // 科主任已核准、四级还差医务科复核：补上二级闸，否则永远定不了版
+                approveApply(applyId, row.path("applyDeptId").asLong(0), level);
             }
             if (row.path("scheduleStage").asInt(0) == 1) {
                 confirmSchedule(dispatchToken(token), applyId);

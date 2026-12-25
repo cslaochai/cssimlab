@@ -395,7 +395,9 @@ public class RobotDispatchDemandService {
         }
 
         boolean hasRoom(BizSimProperties.RobotDispatch cfg) {
-            int f = Math.max(1, fleet);
+            // 车队规模读不到时别按 1 台车算：水位会瞬间压到 2 单，10 台车全在桩上干等。
+            // 冷启动/HIS 抖动都读得到 0，这时按 8 台兜底，宁可多造几单让车跑起来。
+            int f = fleet > 0 ? fleet : 8;
             // 待调度队列目标：车队的 40%，最少 3 单，保证车回桩后 10 秒内就能接到下一趟
             int pendingTarget = Math.max(3, (int) Math.round(f * 0.4));
             // 执行中总数上限沿用 backlogRatio（车队 × 1.5），超了才真断供
@@ -408,7 +410,11 @@ public class RobotDispatchDemandService {
     private Board loadBoard() {
         ensureLogin();
         int fleet = fleetSize();
-        lastFleetSize = fleet;
+        // 读失败（HIS 抖动/403）不能把车队规模覆盖成 0：水位会按 1 台车收口，整队车就不再派单。
+        // 只有真读到车才更新，读不到沿用上一次成功值。
+        if (fleet > 0) {
+            lastFleetSize = fleet;
+        }
         int pending = countByStatus(1);
         int assigned = countByStatus(2);
         int delivering = countByStatus(3);
@@ -418,7 +424,7 @@ public class RobotDispatchDemandService {
         int busy = assigned + delivering;
         lastPending = pending;
         lastInFlight = pending + busy;
-        return new Board(pending, busy, fleet);
+        return new Board(pending, busy, lastFleetSize);
     }
 
     /**

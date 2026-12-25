@@ -3,6 +3,7 @@ package com.cs.simlab.persist;
 import com.cs.simlab.common.util.SimRand;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.cs.simlab.persist.entity.SimDeviceEvent;
 import com.cs.simlab.persist.entity.SimDeviceProfile;
 import com.cs.simlab.persist.entity.SimDeviceSnapshot;
@@ -75,6 +76,9 @@ public class SimPersistService {
 
     /** 发起实例；幂等键命中在途实例时直接返回已有实例，避免重复申请。 */
     public Long startInstance(InstanceCreate create) {
+        if (create == null || create.idempotencyKey() == null || create.idempotencyKey().isBlank()) {
+            return null;
+        }
         try {
             SimRunInstance existing = instanceMapper.selectOne(
                     new QueryWrapper<SimRunInstance>()
@@ -84,29 +88,124 @@ public class SimPersistService {
             if (existing != null) {
                 return existing.getId();
             }
-
-            SimRunInstance inst = new SimRunInstance();
-            inst.setRunNo(genRunNo(create.bizType()));
-            inst.setBizType(create.bizType());
-            inst.setTitle(safe(create.title()));
-            inst.setPatientId(create.patientId());
-            inst.setPatientName(create.patientName());
-            inst.setDeptId(create.deptId());
-            inst.setDeptName(create.deptName());
-            inst.setDoctorName(create.doctorName());
-            inst.setRefNo(create.refNo());
-            inst.setStatus("RUNNING");
-            inst.setStage(safe(create.stage()));
-            inst.setNextAction(safe(create.nextAction()));
-            inst.setIdempotencyKey(create.idempotencyKey());
-            inst.setDetailJson(create.detailJson());
-            inst.setStartTime(LocalDateTime.now());
-            instanceMapper.insert(inst);
-            return inst.getId();
+            return insertNewInstance(create);
         } catch (Exception e) {
-            log.warn("[simlab-persist] 实例落库失败（不影响仿真）: {}", e.getMessage());
+            if (isDuplicateIdempotencyKey(e)) {
+                log.warn("[simlab-persist] 幂等键已存在，放弃重复创建: {}", create.idempotencyKey());
+            } else {
+                log.warn("[simlab-persist] 实例落库失败（不影响仿真）: {}", e.getMessage());
+            }
             return null;
         }
+    }
+
+    /**
+     * 按业务当前状态补纳实例：在途直接复用；同一业务单已有终态留痕、但业务侧仍需继续推进时，
+     * 重开原实例而不是插入第二行。
+     *
+     * <p>典型场景：住院单在 HIS 仍为在院，但仿真实例曾因重启超时/对账异常进入 INTERRUPTED、
+     * ABORTED 等终态。幂等键是 {@code 业务类型:患者ID:住院ID}，唯一键不允许再 insert，
+     * 因此补纳必须把原行恢复为 RUNNING；历史环节仍保留在 sim_run_step。
+     */
+    public Long adoptInstance(InstanceCreate create) {
+        if (create == null || create.idempotencyKey() == null || create.idempotencyKey().isBlank()) {
+            return null;
+        }
+        String key = create.idempotencyKey();
+        try {
+            SimRunInstance existing = findByIdempotencyKey(key);
+            if (existing == null) {
+                return insertNewInstance(create);
+            }
+            if ("RUNNING".equals(existing.getStatus())) {
+                return existing.getId();
+            }
+            return reopenTerminalInstance(existing, create);
+        } catch (Exception e) {
+            // 多线程/多实例并发补纳时，check-then-insert 仍可能撞唯一键；回查赢家后再决定是否重开。
+            if (isDuplicateIdempotencyKey(e)) {
+                try {
+                    SimRunInstance winner = findByIdempotencyKey(key);
+                    if (winner != null) {
+                        if ("RUNNING".equals(winner.getStatus())) {
+                            return winner.getId();
+                        }
+                        return reopenTerminalInstance(winner, create);
+                    }
+                } catch (Exception retryEx) {
+                    log.warn("[simlab-persist] 幂等冲突后回查/重开失败 {}: {}", key, retryEx.getMessage());
+                    return null;
+                }
+            }
+            log.warn("[simlab-persist] 补纳实例落库失败（不影响仿真）: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private Long insertNewInstance(InstanceCreate create) {
+        SimRunInstance inst = new SimRunInstance();
+        inst.setRunNo(genRunNo(create.bizType()));
+        inst.setBizType(create.bizType());
+        inst.setTitle(safe(create.title()));
+        inst.setPatientId(create.patientId());
+        inst.setPatientName(create.patientName());
+        inst.setDeptId(create.deptId());
+        inst.setDeptName(create.deptName());
+        inst.setDoctorName(create.doctorName());
+        inst.setRefNo(create.refNo());
+        inst.setStatus("RUNNING");
+        inst.setStage(safe(create.stage()));
+        inst.setNextAction(safe(create.nextAction()));
+        inst.setIdempotencyKey(create.idempotencyKey());
+        inst.setDetailJson(create.detailJson());
+        inst.setStartTime(LocalDateTime.now());
+        instanceMapper.insert(inst);
+        return inst.getId();
+    }
+
+    private SimRunInstance findByIdempotencyKey(String idempotencyKey) {
+        return instanceMapper.selectOne(
+                new QueryWrapper<SimRunInstance>()
+                        .eq("idempotency_key", idempotencyKey)
+                        .last("limit 1"));
+    }
+
+    private Long reopenTerminalInstance(SimRunInstance old, InstanceCreate create) {
+        LocalDateTime now = LocalDateTime.now();
+        LambdaUpdateWrapper<SimRunInstance> update = new LambdaUpdateWrapper<SimRunInstance>()
+                .eq(SimRunInstance::getId, old.getId())
+                .set(SimRunInstance::getTitle, safe(create.title()))
+                .set(SimRunInstance::getPatientId, create.patientId())
+                .set(SimRunInstance::getPatientName, create.patientName())
+                .set(SimRunInstance::getDeptId, create.deptId())
+                .set(SimRunInstance::getDeptName, create.deptName())
+                .set(SimRunInstance::getDoctorName, create.doctorName())
+                .set(SimRunInstance::getRefNo, create.refNo())
+                .set(SimRunInstance::getStatus, "RUNNING")
+                .set(SimRunInstance::getStage, safe(create.stage()))
+                .set(SimRunInstance::getNextAction, safe(create.nextAction()))
+                .set(SimRunInstance::getDetailJson, create.detailJson())
+                .set(SimRunInstance::getFailReason, null)
+                .set(SimRunInstance::getEndTime, null)
+                .set(SimRunInstance::getUpdateTime, now);
+        instanceMapper.update(null, update);
+
+        addStep(old.getId(), new StepRecord(
+                "REOPEN", "SIM", null, null, null, true, 0L,
+                "业务侧仍需继续推进，重新纳管并恢复在途状态"));
+        return old.getId();
+    }
+
+    private boolean isDuplicateIdempotencyKey(Throwable e) {
+        StringBuilder message = new StringBuilder();
+        Throwable current = e;
+        while (current != null) {
+            if (current.getMessage() != null) {
+                message.append(current.getMessage()).append('|');
+            }
+            current = current.getCause();
+        }
+        return message.toString().contains("uk_sim_instance_idem");
     }
 
     /** 结束实例：成功/中断/取消等终态。 */

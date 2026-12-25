@@ -1,0 +1,1154 @@
+[
+ {
+  "code": "34.0401",
+  "name": "胸腔闭式引流术",
+  "level": 1,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "38.9302",
+  "name": "颈内静脉穿刺中心静脉置管术",
+  "level": 1,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019,19580020,19580060",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "64.0x00",
+  "name": "包皮环切术",
+  "level": 1,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017,19580027",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "83.3101",
+  "name": "腱鞘囊肿切除术",
+  "level": 1,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.0400x011",
+  "name": "皮肤和皮下组织切开引流术",
+  "level": 1,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.2201",
+  "name": "皮肤伤口切除性清创术",
+  "level": 1,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018,19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.2300x005",
+  "name": "拔甲术",
+  "level": 1,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.3x03",
+  "name": "皮下组织病损切除术",
+  "level": 1,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.5900x006",
+  "name": "皮肤缝合术",
+  "level": 1,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "DS005",
+  "name": "体表肿物切除术",
+  "level": 1,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS011",
+  "name": "腋臭根治术",
+  "level": 1,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS014",
+  "name": "腱鞘囊肿切除术",
+  "level": 1,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS015",
+  "name": "拔甲术",
+  "level": 1,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS017",
+  "name": "头皮肿物切除术",
+  "level": 1,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS018",
+  "name": "胸腔闭式引流术",
+  "level": 1,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS027",
+  "name": "体表色素痣切除术",
+  "level": 1,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS032",
+  "name": "体表淋巴结活检术",
+  "level": 1,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS041",
+  "name": "小儿包皮环切术",
+  "level": 1,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS050",
+  "name": "舌系带矫正术",
+  "level": 1,
+  "deptId": "19580032",
+  "deptName": "口腔科",
+  "deptScope": "19580032",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS051",
+  "name": "皮肤肿物切除术",
+  "level": 1,
+  "deptId": "19580033",
+  "deptName": "皮肤科",
+  "deptScope": "19580033",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS052",
+  "name": "皮肤活检术",
+  "level": 1,
+  "deptId": "19580033",
+  "deptName": "皮肤科",
+  "deptScope": "19580033",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS053",
+  "name": "腋臭微创清除术",
+  "level": 1,
+  "deptId": "19580033",
+  "deptName": "皮肤科",
+  "deptScope": "19580033",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "37.0x00x002",
+  "name": "心包穿刺引流术",
+  "level": 2,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "38.5902",
+  "name": "大隐静脉曲张结扎术",
+  "level": 2,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "38.5903",
+  "name": "大隐静脉曲张剥脱术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "39.2700x001",
+  "name": "为肾透析的动静脉造瘘术",
+  "level": 2,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "47.0101",
+  "name": "G15已完成无访视（拟施）",
+  "level": 2,
+  "deptId": "2",
+  "deptName": null,
+  "deptScope": "2,19580013",
+  "src": "历史手术申请归集"
+ },
+ {
+  "code": "47.0901",
+  "name": "阑尾切除术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013,19580027",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "49.0100x004",
+  "name": "肛周脓肿切开引流术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "49.4500x002",
+  "name": "混合痔外剥内扎治疗",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "49.4900x003",
+  "name": "吻合器痔上黏膜环切术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "49.7301",
+  "name": "肛瘘挂线术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "51.9800x012",
+  "name": "经皮肝穿刺胆管引流术",
+  "level": 2,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "53.0202",
+  "name": "单侧腹股沟斜疝疝囊高位结扎术",
+  "level": 2,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "53.0501",
+  "name": "单侧腹股沟疝无张力修补术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "54.1100",
+  "name": "开腹探查术",
+  "level": 2,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "57.3200x001",
+  "name": "膀胱镜检查",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "61.4904",
+  "name": "睾丸鞘膜翻转术",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "62.5x00",
+  "name": "睾丸固定术",
+  "level": 2,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "78.5301",
+  "name": "桡骨内固定术",
+  "level": 2,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "85.1200x001",
+  "name": "乳腺活检术",
+  "level": 2,
+  "deptId": "19580087",
+  "deptName": "甲乳外科",
+  "deptScope": "19580087",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "85.2301",
+  "name": "乳腺部分切除术",
+  "level": 2,
+  "deptId": "19580087",
+  "deptName": "甲乳外科",
+  "deptScope": "19580087",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.0401",
+  "name": "创面封闭式负压引流术（VSD)",
+  "level": 2,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.9301",
+  "name": "皮肤扩张器植入术",
+  "level": 2,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "DS001",
+  "name": "腹股沟疝修补术（无张力）",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS004",
+  "name": "乳腺良性肿物切除术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS006",
+  "name": "包皮环切术",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS007",
+  "name": "宫腔镜检查+诊刮术",
+  "level": 2,
+  "deptId": "19580022",
+  "deptName": "妇科",
+  "deptScope": "19580022",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS009",
+  "name": "腹腔镜阑尾切除术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS010",
+  "name": "阑尾切除术",
+  "level": 2,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS013",
+  "name": "桡骨远端骨折闭合复位内固定术",
+  "level": 2,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS016",
+  "name": "拇外翻矫形术",
+  "level": 2,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS019",
+  "name": "胸腔镜下胸膜活检术",
+  "level": 2,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS022",
+  "name": "精索静脉高位结扎术",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS023",
+  "name": "睾丸鞘膜翻转术",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS024",
+  "name": "膀胱镜检查+活检术",
+  "level": 2,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS026",
+  "name": "皮肤软组织扩张器置入术",
+  "level": 2,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS028",
+  "name": "大隐静脉曲张腔内激光闭合术",
+  "level": 2,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS030",
+  "name": "经皮肝穿刺胆道引流术",
+  "level": 2,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS031",
+  "name": "乳腺肿物麦默通旋切活检术",
+  "level": 2,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS033",
+  "name": "输液港置入术",
+  "level": 2,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS035",
+  "name": "乳腺区段切除+冰冻活检术",
+  "level": 2,
+  "deptId": "19580087",
+  "deptName": "甲乳外科",
+  "deptScope": "19580087",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS036",
+  "name": "痔上黏膜环切钉合术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS037",
+  "name": "混合痔外剥内扎术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS038",
+  "name": "肛瘘切开挂线术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS039",
+  "name": "肛周脓肿切开引流术",
+  "level": 2,
+  "deptId": "19580088",
+  "deptName": "肛肠外科",
+  "deptScope": "19580088",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS040",
+  "name": "小儿疝囊高位结扎术",
+  "level": 2,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS042",
+  "name": "隐睾下降固定术",
+  "level": 2,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS043",
+  "name": "小儿鞘膜积液手术",
+  "level": 2,
+  "deptId": "19580027",
+  "deptName": "小儿外科",
+  "deptScope": "19580027",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS044",
+  "name": "翼状胬肉切除+自体结膜移植术",
+  "level": 2,
+  "deptId": "19580030",
+  "deptName": "眼科",
+  "deptScope": "19580030",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS045",
+  "name": "玻璃体腔注药术",
+  "level": 2,
+  "deptId": "19580030",
+  "deptName": "眼科",
+  "deptScope": "19580030",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS046",
+  "name": "睑内翻矫正术",
+  "level": 2,
+  "deptId": "19580030",
+  "deptName": "眼科",
+  "deptScope": "19580030",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS047",
+  "name": "斜视矫正术",
+  "level": 2,
+  "deptId": "19580030",
+  "deptName": "眼科",
+  "deptScope": "19580030",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS048",
+  "name": "阻生牙拔除术",
+  "level": 2,
+  "deptId": "19580032",
+  "deptName": "口腔科",
+  "deptScope": "19580032",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS049",
+  "name": "颌面部小肿物切除术",
+  "level": 2,
+  "deptId": "19580032",
+  "deptName": "口腔科",
+  "deptScope": "19580032",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS055",
+  "name": "宫颈LEEP锥切术",
+  "level": 2,
+  "deptId": "19580022",
+  "deptName": "妇科",
+  "deptScope": "19580022",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS056",
+  "name": "外阴肿物切除术",
+  "level": 2,
+  "deptId": "19580022",
+  "deptName": "妇科",
+  "deptScope": "19580022",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS057",
+  "name": "输卵管通液术",
+  "level": 2,
+  "deptId": "19580022",
+  "deptName": "妇科",
+  "deptScope": "19580022",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSL16T01",
+  "name": "L16验证术式-24h",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSL16T02",
+  "name": "L16验证术式-停用",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32046586",
+  "name": "UI验证术式 UI1790332046586",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32135306",
+  "name": "UI验证术式 UI1790332135306",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32425136",
+  "name": "UI验证术式 UI1790332425136",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32551014",
+  "name": "UI验证术式 UI1790332551014",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32687990",
+  "name": "UI验证术式 UI1790332687990",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU32887253",
+  "name": "UI验证术式 UI1790332887253",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU33067594",
+  "name": "UI验证术式 UI1790333067594",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU33207464",
+  "name": "UI验证术式 UI1790333207464",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DSU33563096",
+  "name": "UI验证术式 UI1790333563096",
+  "level": 2,
+  "deptId": null,
+  "deptName": null,
+  "deptScope": "",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "LT0002",
+  "name": "腹腔镜下胆囊切除术",
+  "level": 2,
+  "deptId": "19580004",
+  "deptName": "消化内科",
+  "deptScope": "19580004,19580086",
+  "src": "历史手术申请归集"
+ },
+ {
+  "code": "01.3108",
+  "name": "硬脑膜下钻孔引流术",
+  "level": 3,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "02.3400x002",
+  "name": "脑室-腹腔分流术",
+  "level": 3,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "06.3100",
+  "name": "甲状腺病损切除术",
+  "level": 3,
+  "deptId": "19580087",
+  "deptName": "甲乳外科",
+  "deptScope": "19580087",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "06.3900x004",
+  "name": "单侧甲状腺次全切除术",
+  "level": 3,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "32.2002",
+  "name": "胸腔镜下肺大疱切除术",
+  "level": 3,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "38.7x04",
+  "name": "下腔静脉滤器置入术",
+  "level": 3,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "50.0x03",
+  "name": "腹腔镜下肝囊肿开窗引流术",
+  "level": 3,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "51.2300",
+  "name": "腹腔镜下胆囊切除术",
+  "level": 3,
+  "deptId": "19580013",
+  "deptName": "普通外科",
+  "deptScope": "19580013,19580020",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "55.0106",
+  "name": "腹腔镜下肾囊肿去顶术",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "56.0x00x003",
+  "name": "经尿道输尿管镜输尿管取石术",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "60.2902",
+  "name": "经尿道前列腺切除术（TURP）",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "79.3501",
+  "name": "股骨骨折切开复位内固定术",
+  "level": 3,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "80.5109",
+  "name": "腰椎髓核切除术",
+  "level": 3,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "80.6x03",
+  "name": "膝半月板部分切除术",
+  "level": 3,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.3x01",
+  "name": "皮肤瘢痕切除术",
+  "level": 3,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "86.6902",
+  "name": "中厚皮片移植术",
+  "level": 3,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "DS002",
+  "name": "腹腔镜胆囊切除术",
+  "level": 3,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS003",
+  "name": "白内障超声乳化+人工晶体植入术",
+  "level": 3,
+  "deptId": "19580030",
+  "deptName": "眼科",
+  "deptScope": "19580030",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS008",
+  "name": "输尿管镜碎石术",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS012",
+  "name": "关节镜下膝关节清理术",
+  "level": 3,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS020",
+  "name": "输尿管镜碎石取石术",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS021",
+  "name": "经尿道前列腺电切术",
+  "level": 3,
+  "deptId": "19580017",
+  "deptName": "泌尿外科",
+  "deptScope": "19580017",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS025",
+  "name": "瘢痕切除+局部皮瓣转移术",
+  "level": 3,
+  "deptId": "19580018",
+  "deptName": "烧伤整形外科",
+  "deptScope": "19580018",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS029",
+  "name": "肝囊肿开窗引流术",
+  "level": 3,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS034",
+  "name": "甲状腺腺叶切除术",
+  "level": 3,
+  "deptId": "19580087",
+  "deptName": "甲乳外科",
+  "deptScope": "19580087",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "DS054",
+  "name": "腹腔镜卵巢囊肿剥除术",
+  "level": 3,
+  "deptId": "19580022",
+  "deptName": "妇科",
+  "deptScope": "19580022",
+  "src": "日间手术准入目录"
+ },
+ {
+  "code": "00.6600",
+  "name": "经皮冠状动脉介入治疗（PCI）",
+  "level": 4,
+  "deptId": "19580005",
+  "deptName": "心血管内科",
+  "deptScope": "19580005",
+  "src": "历史手术申请归集"
+ },
+ {
+  "code": "01.2408",
+  "name": "颅内血肿清除术",
+  "level": 4,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "03.0900x010",
+  "name": "椎管减压术",
+  "level": 4,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "36.1300",
+  "name": "三根冠状动脉的(主动脉)冠状动脉旁路移植",
+  "level": 4,
+  "deptId": "19580016",
+  "deptName": "心胸外科",
+  "deptScope": "19580016",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "39.5000x031",
+  "name": "下肢动脉球囊扩张成形术",
+  "level": 4,
+  "deptId": "19580019",
+  "deptName": "血管外科",
+  "deptScope": "19580019",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "39.5100",
+  "name": "钳夹动脉瘤",
+  "level": 4,
+  "deptId": "19580015",
+  "deptName": "神经外科",
+  "deptScope": "19580015",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "43.9900x004",
+  "name": "根治性胃切除术",
+  "level": 4,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "45.7300x007",
+  "name": "右半结肠切除术",
+  "level": 4,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "48.6900x007",
+  "name": "直肠根治术",
+  "level": 4,
+  "deptId": "19580060",
+  "deptName": "肿瘤外科",
+  "deptScope": "19580060",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "50.2205",
+  "name": "腹腔镜下肝部分切除术",
+  "level": 4,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "51.4100x001",
+  "name": "胆总管切开取石术",
+  "level": 4,
+  "deptId": "19580020",
+  "deptName": "肝胆外科",
+  "deptScope": "19580020",
+  "src": "仿真术式目录"
+ },
+ {
+  "code": "81.5100",
+  "name": "全髋关节置换",
+  "level": 4,
+  "deptId": "19580014",
+  "deptName": "骨科",
+  "deptScope": "19580014",
+  "src": "仿真术式目录"
+ }
+]

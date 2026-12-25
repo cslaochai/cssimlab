@@ -28,7 +28,7 @@ public class BizAutoStarter implements ApplicationRunner {
     private static final Logger log = LoggerFactory.getLogger(BizAutoStarter.class);
 
     /** 自动启动失败的退避梯度（秒）：HIS 停机越久，越没必要一分钟试一次。 */
-    private static final int[] BACKOFF_SECONDS = {60, 120, 300, 600};
+    private static final int[] BACKOFF_SECONDS = {30, 60, 120, 180};
 
     /** 本轮已经试过几次：只用于选退避档位和抑制日志。 */
     private final java.util.concurrent.atomic.AtomicInteger startFailures =
@@ -86,8 +86,9 @@ public class BizAutoStarter implements ApplicationRunner {
         }
         SimProfile profile = new SimProfile(props.getAutoMode(), props.getDefaultTps(),
                 props.getAutoConcurrency(), props.getAutoMinutes());
-        // 谁没起来就退避重试：60 → 120 → 300 → 600 秒封顶。
-        // 原来固定 60 秒，HIS 停机半小时就是 30 轮 WARN、每轮四条，日志里真正的问题全被淹了。
+        // 谁没起来就退避重试：30 → 60 → 120 → 180 秒封顶。
+        // 上限压到 3 分钟：HIS 重启完这一分钟车队还是空的，看板上就是"机器人全死在桩上"——
+        // 封顶 10 分钟等于每次 HIS 重启都白等十分钟。
         ticker.registerAdaptive("auto-start", 0, 60, () -> {
             int round = startFailures.incrementAndGet();
             boolean verbose = round <= 3;

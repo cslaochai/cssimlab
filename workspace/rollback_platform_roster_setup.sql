@@ -14,3 +14,21 @@ UPDATE biz_staff_plan_rule SET min_staff=2  WHERE id=896750000000000126;  -- 手
 UPDATE biz_staff_plan_rule SET min_staff=1  WHERE id=896750000000000127;  -- 麻醉 医师值班白班 原 1
 UPDATE biz_staff_plan_rule SET min_staff=1  WHERE id=896750000000000067;  -- 麻醉 护理白班 原 1
 UPDATE biz_staff_plan_rule SET del_flag=0    WHERE id=896750000000000137;  -- 门诊西药房 药房夜班 恢复启用
+
+-- ===== A 方案：门诊收费处 / 门诊导诊台 拆分（回滚）=====
+-- 1) 撤掉两个窗口子节点的排班明细与规则
+DELETE FROM biz_schedule WHERE create_by='ai-roster-setup' AND org_id IN (19580116,19580117) AND schedule_date BETWEEN '2026-12-21' AND '2027-01-03';
+DELETE FROM biz_staff_plan_rule WHERE id IN (896750000000000163, 896750000000000164);
+-- 2) 人员迁回原科室
+UPDATE sys_employee_post SET dept_id=19580079 WHERE id IN (897002436, 897002437, 897002438);                    -- 收费员 → 财务部
+UPDATE sys_employee_post SET dept_id=19580096 WHERE id IN (897002426, 8999000000000200042, 8999000000000200043, 8999000000000200044); -- 导诊 → 门诊部
+UPDATE sys_employee_post SET dept_id=19580096 WHERE id=9223122300000000014;                                     -- 许霜 排班员 → 门诊部
+-- 3) 恢复被撤的两个行政排班员岗位（张清汐 财务部 / 张敏晴 客服中心）
+INSERT INTO sys_employee_post (id, employee_id, dept_id, role_id, is_primary, effective_date, grant_source, create_by, create_time)
+VALUES (9223122300000000018, 8999000000000100065, 19580079, 28, 0, CURDATE(), 1, 'ai-roster-setup', NOW()),
+       (9223122300000000013, 8900000000000070001, 19580095, 28, 0, CURDATE(), 1, 'ai-roster-setup', NOW());
+-- 4) 删掉为收费处新增的排班员岗位与两个窗口节点本身
+DELETE FROM sys_employee_post WHERE id='9223122300000000024';
+DELETE FROM sys_department WHERE id IN (19580116,19580117);
+-- 5) 恢复财务部/门诊部/客户服务中心此前停用的窗口规则
+UPDATE biz_staff_plan_rule SET del_flag=0 WHERE id IN (896750000000000146,896750000000000147,896750000000000152,896750000000000153);

@@ -1,0 +1,11 @@
+import { createRequire } from "module"
+const require = createRequire("C:/Users/10431/.workbuddy/binaries/node/workspace/package.json")
+const mysql = require("E:/work_source/his_cslk/cslk/workspace/node_modules/mysql2/promise")
+const db = await mysql.createConnection({ host: "192.168.88.132", port: 3306, user: "xz_feng", password: "Feng123456!", database: "hn_biz_his", supportBigNumbers: true, bigNumberStrings: true })
+const [lv] = await db.query(`SELECT operation_level, COUNT(DISTINCT planned_operation_code) codes FROM biz_operation_apply WHERE planned_operation_code<>'' GROUP BY operation_level ORDER BY operation_level`)
+console.log("各等级术式码种类：", JSON.stringify(lv))
+const [cov] = await db.query(`SELECT a.employee_name, a.tech_level, (SELECT COUNT(DISTINCT p.planned_operation_code) FROM biz_operation_apply p WHERE p.surgeon_id=a.employee_id AND p.operation_level=a.tech_level AND p.planned_operation_code<>'') done_same_level, (SELECT COUNT(DISTINCT p.planned_operation_code) FROM biz_operation_apply p WHERE p.surgeon_id=a.employee_id AND p.planned_operation_code<>'') done_all FROM sys_employee_tech_auth a WHERE a.auth_status=2 AND a.auth_category=1 AND a.tech_level>=3 ORDER BY a.tech_level DESC, done_all DESC`)
+console.log("三级/四级术者历史覆盖（前 25）：")
+for (const r of cov.slice(0,25)) console.log("  " + r.employee_name + " L" + r.tech_level + " 同级术式 " + r.done_same_level + " 全部术式 " + r.done_all)
+console.log("合计 " + cov.length + " 人，其中同级历史为 0 的：" + cov.filter(r=>Number(r.done_same_level)===0).length + " 人，全部历史为 0 的：" + cov.filter(r=>Number(r.done_all)===0).length + " 人")
+await db.end()

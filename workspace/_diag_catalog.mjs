@@ -1,0 +1,13 @@
+import { createRequire } from "module"
+const require = createRequire("C:/Users/10431/.workbuddy/binaries/node/workspace/package.json")
+const mysql = require("E:/work_source/his_cslk/cslk/workspace/node_modules/mysql2/promise")
+const db = await mysql.createConnection({ host: "192.168.88.132", port: 3306, user: "xz_feng", password: "Feng123456!", database: "hn_biz_his", supportBigNumbers: true, bigNumberStrings: true })
+const [a] = await db.query(`SELECT COUNT(*) c, SUM(planned_operation_code IS NULL OR planned_operation_code='') noCode FROM biz_operation_apply`)
+console.log("申请单 有编码/总数：", JSON.stringify(a))
+const [s] = await db.query(`SELECT DISTINCT planned_operation_code, planned_operation_name, operation_level FROM biz_operation_apply WHERE planned_operation_code<>'' LIMIT 8`)
+console.log("样例：", JSON.stringify(s))
+const [d] = await db.query("SHOW TABLES LIKE '%day_surgery%'")
+console.log("日间手术表：", d.map(r=>Object.values(r)[0]).join(", "))
+const [it] = await db.query("SELECT item_code, item_name, operation_level FROM biz_day_surgery_item LIMIT 5")
+console.log("日间术式目录样例：", JSON.stringify(it))
+await db.end()

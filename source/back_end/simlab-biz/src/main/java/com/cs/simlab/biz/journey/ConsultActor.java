@@ -64,9 +64,15 @@ public final class ConsultActor {
         return http.get(path, token);
     }
 
-    /** 申请科室医师提交会诊申请（类别 1-普通，HIS 侧入口钉死；科内/科间/全院由 consultType 区分）。 */
+    /**
+     * 申请科室医师提交会诊申请（类别 1-普通，HIS 侧入口钉死；科内/科间/全院由 consultType 区分）。
+     *
+     * @param doctorId 指定会诊医师（员工ID，0=不指定由会诊科室认领）。
+     *                 <p>科内会诊在 HIS 侧已强制指定本科上级医师：不指定会被拒，
+     *                 指定了也只发给该医师，不再全科广播。
+     */
     public Act apply(String token, long admissionId, long toDeptId, int consultType, int isUrgent,
-                     String reason, String remark) {
+                     String reason, String remark, long doctorId) {
         ObjectNode b = OM.createObjectNode();
         b.put("admissionId", admissionId);
         b.put("toDeptId", toDeptId);
@@ -74,6 +80,9 @@ public final class ConsultActor {
         b.put("consultCategory", 1);
         b.put("isUrgent", isUrgent);
         b.put("reason", reason);
+        if (doctorId > 0) {
+            b.put("doctorId", doctorId);
+        }
         if (remark != null && !remark.isBlank()) {
             b.put("remark", remark);
         }

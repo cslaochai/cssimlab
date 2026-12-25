@@ -219,14 +219,15 @@ public class ConsultService {
                     continue;
                 }
                 // 到点了才登：这张单真轮到本科室处理，先确认会话是新的（拿这位医生账号重登），再动单
-                if (!loginIfStale(pool, doc)) {
+                DeptDoctor handler = handlerOf(pool, n, doc);
+                if (!loginIfStale(pool, handler)) {
                     continue;
                 }
-                Act a = actor.finish(doc.token(), id, conclusionOf(n), null);
+                Act a = actor.finish(handler.token(), id, conclusionOf(n), null);
                 if (!a.ok() && expired(a)) {
                     // 会话恰好在列表和动作之间过期：重登后拿新 token 再走一次
-                    if (loginIfStale(pool, doc, true)) {
-                        a = actor.finish(doc.token(), id, conclusionOf(n), null);
+                    if (loginIfStale(pool, handler, true)) {
+                        a = actor.finish(handler.token(), id, conclusionOf(n), null);
                     }
                 }
                 record(actions, a, n, "普通会诊出结论");
@@ -262,13 +263,14 @@ public class ConsultService {
                 if (cooled("CONSULT_ACCEPT@" + id)) {
                     continue;
                 }
-                if (!loginIfStale(pool, doc)) {
+                DeptDoctor handler = handlerOf(pool, n, doc);
+                if (!loginIfStale(pool, handler)) {
                     continue;
                 }
-                Act a = actor.accept(doc.token(), id, "已接诊，查体并查阅相关检查后给出会诊意见");
+                Act a = actor.accept(handler.token(), id, "已接诊，查体并查阅相关检查后给出会诊意见");
                 if (!a.ok() && expired(a)) {
-                    if (loginIfStale(pool, doc, true)) {
-                        a = actor.accept(doc.token(), id, "已接诊，查体并查阅相关检查后给出会诊意见");
+                    if (loginIfStale(pool, handler, true)) {
+                        a = actor.accept(handler.token(), id, "已接诊，查体并查阅相关检查后给出会诊意见");
                     }
                 }
                 record(actions, a, n, "受邀科室接诊会诊");
@@ -392,9 +394,17 @@ public class ConsultService {
                 double scopeRoll = rnd.nextDouble();
                 int scope;
                 long toDeptId;
+                long designatedDoctorId = 0;
                 if (scopeRoll < Math.max(0.0, c.getInDeptRatio())) {
+                    // 科内会诊在 HIS 侧必须指定本科上级医师、且不能指定申请人本人：
+                    // 这里请科主任，接诊也由科主任本人做。拿不到科主任就本轮不发。
                     scope = SCOPE_IN_DEPT;
                     toDeptId = fromDeptId;
+                    RoleSession chief = pool.chiefFor(fromDeptId);
+                    if (chief == null || chief.employeeId() == fromDoc.employeeId()) {
+                        continue;
+                    }
+                    designatedDoctorId = chief.employeeId();
                 } else {
                     scope = scopeRoll < Math.max(0.0, c.getInDeptRatio()) + Math.max(0.0, c.getWholeHospitalRatio())
                             ? SCOPE_WHOLE_HOSPITAL : 2;
@@ -422,10 +432,12 @@ public class ConsultService {
 
                 attempts++;
                 RoleSession doc = pool.reloginOrSelf(fromDoc, c.getTokenRefreshMinutes());
-                Act a = actor.apply(doc.token(), admissionId, toDeptId, scope, urgent ? 1 : 0, reason, remark);
+                Act a = actor.apply(doc.token(), admissionId, toDeptId, scope, urgent ? 1 : 0, reason, remark,
+                        designatedDoctorId);
                 if (!a.ok() && expired(a)) {
                     doc = pool.reloginOrSelf(doc, 0);
-                    a = actor.apply(doc.token(), admissionId, toDeptId, scope, urgent ? 1 : 0, reason, remark);
+                    a = actor.apply(doc.token(), admissionId, toDeptId, scope, urgent ? 1 : 0, reason, remark,
+                            designatedDoctorId);
                 }
                 String no = a.ok() ? a.data().asText("") : "";
                 String scopeText = scope == SCOPE_IN_DEPT ? "科内会诊" : scope == SCOPE_WHOLE_HOSPITAL ? "全院会诊" : "科间会诊";
@@ -600,6 +612,34 @@ public class ConsultService {
         return s == null ? null : new DeptDoctor(s);
     }
 
+    /**
+     * 这张单该由谁接：申请时指定了会诊医师（且不是申请人本人）就用那位医师的会话，
+     * 其余仍按受邀科室医师会话。
+     *
+     * <p>科内会诊指定的是本科科主任——HIS 侧「不能接诊本人发起的会诊」，
+     * 拿科室里随便一位顶上既不合制度，也会被 HIS 拒。
+     */
+    private DeptDoctor handlerOf(RolePool pool, JsonNode n, DeptDoctor fallback) {
+        long designated = n.path("doctorId").asLong(0);
+        long applicant = n.path("applyDoctorId").asLong(0);
+        if (designated > 0 && designated != applicant) {
+            // 申请时指定了会诊医师（科内会诊必走这条）：HIS 只认这一位接诊，
+            // 池里没有就按工号补登（科主任/上级医师通常不在日常出诊池里）；补不到就本轮跳过，
+            // 绝不能拿同科室其他人代接 —— 那样 HIS 侧会拒，单子只会一直挂着
+            RoleSession s = pool.doctorByEmployeeId(designated);
+            if (s == null) {
+                s = pool.loginDoctorByEmployeeId(designated);
+            }
+            if (s != null) {
+                return new DeptDoctor(s);
+            }
+            log.warn("会诊 {} 指定的会诊医师 {} 补登失败，本轮跳过（不代接）",
+                    n.path("consultationNo").asText(""), designated);
+            return null;
+        }
+        return fallback;
+    }
+
     /** 全量扫描结果：按受邀科室分好的两张单；不可用时两张都是 null，调用方退回按科室轮询。 */
     private static final class Scan {
         private final Map<Long, List<JsonNode>> acceptedByDept;
@@ -673,6 +713,9 @@ public class ConsultService {
      * @param force true = 不看新旧，直接重登（401 重试用）
      */
     private boolean loginIfStale(RolePool pool, DeptDoctor doc, boolean force) {
+        if (doc == null) {
+            return false;
+        }
         RoleSession fresh = pool.reloginOrSelf(doc.session, force ? 0 : cfg().getTokenRefreshMinutes());
         if (fresh == null) {
             return false;

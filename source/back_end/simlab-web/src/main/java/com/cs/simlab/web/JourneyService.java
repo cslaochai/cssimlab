@@ -268,10 +268,6 @@ public class JourneyService {
         java.time.LocalDate monday = today.minusDays(today.getDayOfWeek().getValue() - 1L);
         java.util.Map<Long, Integer> units = master.deptUnitCounts();
         com.cs.simlab.biz.journey.TriageSeeder seeder = new com.cs.simlab.biz.journey.TriageSeeder(props, http);
-        com.cs.simlab.biz.journey.RoleSession auditor = directorSession();
-        if (auditor == null) {
-            log.warn("没有可用的护理部主任账号：门诊补班只能提交，审核发布会停在待审核（当班表读不到）");
-        }
         int budget = Math.max(0, props.getJourney().getOpdNurseRosterMaxDepts());
         int checked = 0;
         int weekFull = 0;
@@ -299,6 +295,7 @@ public class JourneyService {
                 continue;
             }
             try {
+                com.cs.simlab.biz.journey.RoleSession auditor = nurseRoster().auditSession(deptId);
                 com.cs.simlab.biz.journey.TriageSeeder.WeekResult r =
                         seeder.seedWeek(head, auditor, deptId, monday);
                 if (r.filledDays().isEmpty()) {
@@ -331,21 +328,6 @@ public class JourneyService {
                 checked, weekFull, seededDepts, seededDays, noHeadNurse);
     }
 
-    /** 审核发布用的护理部主任会话（10039，全院数据范围）；没配账号返回 null。 */
-    private com.cs.simlab.biz.journey.RoleSession directorSession() {
-        String acc = props.getNurseRoster() == null ? null : props.getNurseRoster().getDirector();
-        if (acc == null || acc.isBlank()) {
-            return null;
-        }
-        try {
-            com.cs.simlab.biz.auth.Session s = auth.login(acc, props.getPassword());
-            return new com.cs.simlab.biz.journey.RoleSession("base", s.token(), s.roleCode(), s.deptId(), 0L, acc);
-        } catch (Exception e) {
-            log.warn("护理部主任 {} 登录失败：{}", acc, e.getMessage());
-            return null;
-        }
-    }
-
     /**
      * 开诊前核对并补齐「今天这个科能不能真的接一个病人走完全程」。
      *
@@ -365,7 +347,6 @@ public class JourneyService {
         if (props.getJourney().isReadinessSeedClinic()) {
             com.cs.simlab.biz.journey.TriageSeeder seeder =
                     new com.cs.simlab.biz.journey.TriageSeeder(props, http);
-            com.cs.simlab.biz.journey.RoleSession auditor = directorSession();
             int budget = seeder.maxDepts();
             int seeded = 0;
             for (BizSimProperties.Journey.Dept d : rosterDepts) {
@@ -377,6 +358,7 @@ public class JourneyService {
                     continue;
                 }
                 try {
+                    com.cs.simlab.biz.journey.RoleSession auditor = nurseRoster().auditSession(deptId);
                     com.cs.simlab.biz.journey.TriageSeeder.Result r =
                             seeder.seed(pool.headNurseFor(deptId), auditor, deptId, today);
                     if (r.ok() && r.employeeId() > 0) {

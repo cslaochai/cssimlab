@@ -67,11 +67,61 @@ public class PatientMonitor extends DeviceRuntime {
         }
     }
 
+    /**
+     * 患者分型：床旁监护仪是"一张床一个病人"，不是"一台设备一个样"。
+     * <p>
+     * 按床位号固定取一种分型——同一张床每次重启还是同一个病人类型，但十二台 ICU 监护仪
+     * 不再全是 75/98/120 的样板读数：机械通气的呼吸率是机控的 14 次、感染性休克是心率 110
+     * 血压 94/54、慢阻肺基线血氧就只到 90%、心衰那台长期房颤不齐。
+     */
+    private enum Profile {
+        VENTILATED("机械通气（镇静）", 68, 96, 112, 62, 14, 36.9, Rhythm.SINUS, RespPattern.NORMAL),
+        SEPTIC_SHOCK("感染性休克（升压药维持）", 108, 94, 94, 54, 24, 38.4, Rhythm.SINUS, RespPattern.TACHYPNEA),
+        HEART_FAILURE("心衰·房颤", 104, 93, 112, 70, 20, 36.8, Rhythm.AFIB, RespPattern.NORMAL),
+        POST_OP("术后复苏", 82, 97, 126, 74, 17, 36.5, Rhythm.SINUS, RespPattern.NORMAL),
+        COPD("慢阻肺·II 型呼衰", 92, 90, 118, 68, 25, 37.2, Rhythm.SINUS, RespPattern.TACHYPNEA),
+        STROKE("脑卒中（意识障碍）", 76, 96, 142, 82, 19, 36.9, Rhythm.SINUS, RespPattern.NORMAL),
+        CARDIAC_ISCHEMIA("急性心梗（PCI 后）", 80, 96, 106, 64, 17, 36.7, Rhythm.SINUS, RespPattern.NORMAL),
+        WARD("病房监护（病情平稳）", 78, 97, 122, 76, 16, 36.6, Rhythm.SINUS, RespPattern.NORMAL);
+
+        private final String label;
+        private final double hr;
+        private final double spo2;
+        private final double sbp;
+        private final double dbp;
+        private final double rr;
+        private final double temp;
+        private final Rhythm rhythm;
+        private final RespPattern respPattern;
+
+        Profile(String label, double hr, double spo2, double sbp, double dbp, double rr, double temp,
+                Rhythm rhythm, RespPattern respPattern) {
+            this.label = label;
+            this.hr = hr;
+            this.spo2 = spo2;
+            this.sbp = sbp;
+            this.dbp = dbp;
+            this.rr = rr;
+            this.temp = temp;
+            this.rhythm = rhythm;
+            this.respPattern = respPattern;
+        }
+
+        /** 按床位号固定分型：床号哈希取模，换床才换"病人"。 */
+        static Profile of(String key) {
+            Profile[] all = values();
+            int idx = Math.floorMod(key == null ? 0 : key.hashCode(), all.length);
+            return all[idx];
+        }
+    }
+
     private final String bed;
     private final String ward;
     private final String patientNo;
     /** 台账床号（与 location 分开存：bed 里可能是"消化内科一病区 14床"整串位置）。 */
     private final String bedNo;
+    /** 这位病人属于哪一型（按床号固定，决定基础体征与基础心律）。 */
+    private final Profile profile;
     /** 空床门禁：床上没有在院患者时监护仪停机，不产生任何患者体征/波形。 */
     private final BedOccupancyProvider occupancy;
     private volatile boolean standby;
@@ -130,15 +180,10 @@ public class PatientMonitor extends DeviceRuntime {
         this.waveEnabled = props.isMonitorWaveEnabled();
         this.waveIntervalMs = props.getMonitorWaveIntervalMs();
         this.wave = new VitalWaveformSim(props.getSeed(), id);
-
-        // 每个患者的基础体征略有差异，不是一堆 72/97/120 的样板病人
-        this.heartRate = 68 + rnd.nextDouble(0, 20);
-        this.spo2 = 96 + rnd.nextDouble(0, 2);
-        this.sbp = 108 + rnd.nextDouble(0, 26);
-        this.dbp = 68 + rnd.nextDouble(0, 14);
-        this.respRate = 15 + rnd.nextDouble(0, 3);
-        this.tempC = 36.4 + rnd.nextDouble(0, 0.5);
-        resetTargets();
+        // 这位"床上的病人"是什么病：病区 + 床号一起定，基础体征、基础心律都从这里来。
+        // 只按床号算的话，消化 101-1、呼吸 101-1、ICU 101-1 会撞成同一个"病人"。
+        this.profile = Profile.of(ward + "|" + (bedNo != null && !bedNo.isBlank() ? bedNo : bed));
+        seedFromProfile();
 
         // 波形走独立高频任务：数值遥测仍是 5 秒一拍，曲线按 waveIntervalMs 成批推 /wave 主题。
         // 设备未连上时 publish 内部静默跳过，不会把任务搞挂。
@@ -147,12 +192,26 @@ public class PatientMonitor extends DeviceRuntime {
         }
     }
 
+    /** 上电/接新病人：读数落在本分型的基础值附近，不是一堆 72/97/120 的样板病人。 */
+    private void seedFromProfile() {
+        this.heartRate = profile.hr + rnd.nextDouble(-4, 4);
+        this.spo2 = profile.spo2 + rnd.nextDouble(-1, 1);
+        this.sbp = profile.sbp + rnd.nextDouble(-6, 6);
+        this.dbp = profile.dbp + rnd.nextDouble(-4, 4);
+        this.respRate = profile.rr + rnd.nextDouble(-1, 1);
+        this.tempC = profile.temp + rnd.nextDouble(-0.2, 0.2);
+        this.rhythm = profile.rhythm;
+        this.respPattern = profile.respPattern;
+        resetTargets();
+    }
+
     @Override
     protected Map<String, Object> statusExtra() {
         Map<String, Object> m = new LinkedHashMap<>(super.statusExtra());
         m.put("bed", bed);
         m.put("ward", ward);
         m.put("patientNo", patientNo);
+        m.put("profile", profile.label);
         m.put("capability", "readonly");
         return m;
     }
@@ -176,8 +235,9 @@ public class PatientMonitor extends DeviceRuntime {
         if (condition != null && now > conditionUntil) {
             condition = null;
             resetTargets();
-            rhythm = Rhythm.SINUS;
-            respPattern = RespPattern.NORMAL;
+            // 回到这位病人的基础心律：房颤那台不会因为一次报警结束就变成窦性
+            rhythm = profile.rhythm;
+            respPattern = profile.respPattern;
         }
         // 平稳期才有机会发生下一次异常
         if (condition == null && chance(abnormalProb)) {
@@ -256,15 +316,8 @@ public class PatientMonitor extends DeviceRuntime {
         alarming = false;
         alarmCode = null;
         alarmLevel = 0;
-        heartRate = 68 + rnd.nextDouble(0, 20);
-        spo2 = 96 + rnd.nextDouble(0, 2);
-        sbp = 108 + rnd.nextDouble(0, 26);
-        dbp = 68 + rnd.nextDouble(0, 14);
-        respRate = 15 + rnd.nextDouble(0, 3);
-        tempC = 36.4 + rnd.nextDouble(0, 0.5);
-        rhythm = Rhythm.SINUS;
-        respPattern = RespPattern.NORMAL;
-        resetTargets();
+        // 新病人还是这张床的那一型：读数从这一型的基础值重新开始
+        seedFromProfile();
         log.info("{} 床位 {} 已分配在院患者，监护仪恢复采集", id, bed);
     }
 
@@ -412,26 +465,30 @@ public class PatientMonitor extends DeviceRuntime {
         publishEvent(condition.name(), condition.label() + "：" + detail, condition.level());
     }
 
-    /** 撤警条件：所有指标都回到可接受区间，避免在报警线上来回跳。 */
+    /** 撤警条件：所有指标都回到"这位病人自己的"平稳区间，避免在报警线上来回跳。 */
     private boolean backToNormal() {
-        return heartRate >= 50 && heartRate <= 120
-                && spo2 >= 93
-                && sbp >= 90 && sbp <= 160
-                && dbp >= 55 && dbp <= 100
-                && respRate >= 10 && respRate <= 26
-                && tempC >= 36.0 && tempC <= 37.5;
+        // 不能用全院统一 50~120/93/90~160：慢阻肺那台基线血氧就 90%、感染性休克基线血压 94/54，
+        // 按统一口径它永远"没回到正常"，报警撤不掉，看板上就一直挂着急危值。
+        return Math.abs(heartRate - profile.hr) <= 16
+                && Math.abs(spo2 - profile.spo2) <= 4
+                && Math.abs(sbp - profile.sbp) <= 18
+                && Math.abs(dbp - profile.dbp) <= 12
+                && Math.abs(respRate - profile.rr) <= 6
+                && tempC >= 36.0 && tempC <= 37.8;
     }
 
     private static double clamp(double v, double min, double max) {
         return Math.max(min, Math.min(max, v));
     }
 
-    private void resetTargets() {        targetHr = 74;
-        targetSpo2 = 97;
-        targetSbp = 120;
-        targetDbp = 76;
-        targetRr = 16;
-        targetTemp = 36.7;
+    /** 平稳期目标值 = 这位病人自己的基础值（±一点点抖动），不是全院统一的 74/97/120。 */
+    private void resetTargets() {
+        targetHr = profile.hr + rnd.nextDouble(-3, 3);
+        targetSpo2 = profile.spo2 + rnd.nextDouble(-1, 1);
+        targetSbp = profile.sbp + rnd.nextDouble(-4, 4);
+        targetDbp = profile.dbp + rnd.nextDouble(-3, 3);
+        targetRr = profile.rr + rnd.nextDouble(-1, 1);
+        targetTemp = profile.temp + rnd.nextDouble(-0.2, 0.2);
     }
 
     /** 波形批次：把本批 ECG/RESP/PLETH 采样推到独立 /wave 主题；数值遥测仍走 5 秒一拍。 */

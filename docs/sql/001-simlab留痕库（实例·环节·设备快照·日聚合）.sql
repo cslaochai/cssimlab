@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS `sim_run_instance` (
     `status`           VARCHAR(16)  NOT NULL DEFAULT 'RUNNING' COMMENT '状态：RUNNING在途/SUCCESS成功/ABORTED/CANCELLED/INTERRUPTED重启遗留',
     `stage`            VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '当前/最后环节',
     `next_action`      VARCHAR(32)  NULL COMMENT '下一步待办：待换水/待巡视/待拔针/待缴费等',
-    `idempotency_key`  VARCHAR(128) NOT NULL COMMENT '幂等键：发起前查重，在途不重复申请',
+    `idempotency_key`  VARCHAR(128) NOT NULL COMMENT '业务幂等键：同一业务单唯一；在途复用，HIS仍在院的终态住院单补纳时重开原行',
     `total_sec`        INT          NULL COMMENT '全程用时(秒)',
     `fail_reason`      VARCHAR(500) NULL COMMENT '中断/失败原因',
     `detail_json`      TEXT         NULL COMMENT '关联 HIS 主键与上下文快照 JSON',

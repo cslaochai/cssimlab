@@ -13,6 +13,7 @@ import com.cs.simlab.biz.journey.RolePool;
 import com.cs.simlab.biz.journey.RoleSession;
 import com.cs.simlab.biz.journey.WardCaseCoding;
 import com.cs.simlab.biz.journey.WardDayCharge;
+import com.cs.simlab.biz.journey.WardDiagnosis;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.cs.simlab.persist.SimPersistService;
@@ -86,6 +87,11 @@ public class InpatientWardService {
 
     /** 当天已补过床日费的住院ID：内存去重，HIS 侧再按 sourceType+sourceId+itemCode 兜一层。 */
     private final Set<String> chargedToday = ConcurrentHashMap.newKeySet();
+    /**
+     * 主诊断只有名称、字典也查不到编码的住院（急诊待查/急腹症这类不具体诊断）：不再纳管、不再重试，
+     * 等人工明确诊断。按 admissionId 记，进程内有效；重启后最多再撞一次就重新入列。
+     */
+    private final Set<Long> diagnosisBlocked = ConcurrentHashMap.newKeySet();
     private volatile String chargedDay = "";
     private final AtomicInteger chargePageCursor = new AtomicInteger(1);
     /** 最近一轮床日计费汇总。 */
@@ -136,7 +142,7 @@ public class InpatientWardService {
                     break;
                 }
                 WardContext ctx = outcome.ctx();
-                Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_ADMITTED, "待开立医嘱");
+                Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_ADMITTED, "待开立医嘱", false);
                 if (instanceId != null) {
                     SimRunInstance created = persist.getInstance(instanceId);
                     if (created != null) {
@@ -381,17 +387,17 @@ public class InpatientWardService {
                 return;
             }
             case NOT_FOUND -> {
-                ctx.failStreak++;
+                ctx.notFoundStreak++;
                 persist.updateProgress(inst.getId(), inst.getStage(), "回读 HIS 未查到住院单", ctxJson(ctx));
-                if (ctx.failStreak >= cfg.getMaxNotFoundRounds()) {
+                if (ctx.notFoundStreak >= cfg.getMaxNotFoundRounds()) {
                     persist.reconcileStatus(inst.getId(), "ABORTED", inst.getStage(),
-                            "连续 " + ctx.failStreak + " 轮回读 HIS 查无此住院单，兜底收尾");
+                            "连续 " + ctx.notFoundStreak + " 轮回读 HIS 查无此住院单，兜底收尾");
                     failed.increment();
                     actions.add(action(inst.getStage(), ctx.patientName, ctx.bedNo, false,
-                            "对账失联，兜底收尾（" + ctx.failStreak + " 轮未查到）", null, null));
+                            "对账失联，兜底收尾（" + ctx.notFoundStreak + " 轮未查到）", null, null));
                 } else {
                     actions.add(action(inst.getStage(), ctx.patientName, ctx.bedNo, false,
-                            "回读 HIS 未查到住院单（第 " + ctx.failStreak + " 次）", null, null));
+                            "回读 HIS 未查到住院单（第 " + ctx.notFoundStreak + " 次）", null, null));
                 }
                 return;
             }
@@ -400,16 +406,20 @@ public class InpatientWardService {
                         "HIS 状态回读失败，本轮跳过", null, null));
                 return;
             }
-            case IN_HOSPITAL -> ctx.failStreak = 0;
+            // 对账在院只清「失联计数」：推进失败计数留给冷却用，清了冷却就永远不触发
+            case IN_HOSPITAL -> ctx.notFoundStreak = 0;
         }
 
-        // 失败冷却：冷却期内不重复撞同一个报错。
+        // 失败冷却：冷却期内不重复撞同一个报错。连续失败按倍数退避（封顶 2 小时）——
+        // 数据缺口这类补不动的失败，固定冷却会让同一句话每轮刷一遍，把 HIS 日志和留痕台账都糊掉。
         LocalDateTime lastAttempt = parseTs(ctx.lastAttemptAt);
-        if (lastAttempt != null && ctx.failStreak > 0
-                && Duration.between(lastAttempt, LocalDateTime.now()).toMinutes() < cfg.getCooldownMinutes()) {
-            actions.add(action(inst.getStage(), ctx.patientName, ctx.bedNo, true,
-                    "失败冷却中，本轮跳过", null, null));
-            return;
+        if (lastAttempt != null && ctx.failStreak > 0) {
+            long cooldown = Math.min((long) cfg.getCooldownMinutes() * Math.max(1, ctx.failStreak), 120L);
+            if (Duration.between(lastAttempt, LocalDateTime.now()).toMinutes() < cooldown) {
+                actions.add(action(inst.getStage(), ctx.patientName, ctx.bedNo, true,
+                        "失败冷却中，本轮跳过", null, null));
+                return;
+            }
         }
 
         // 阶段间隔：不到最小间隔本轮停在原阶段。
@@ -483,8 +493,19 @@ public class InpatientWardService {
             failed.increment();
             actions.add(action(stage, ctx.patientName, ctx.bedNo, false, res.message(),
                     res.bizCode(), res.httpStatus()));
+            // 数据缺口（主诊断只有名称、字典也查不到码）：收尾挂起并拉黑这条住院，
+            // 否则每一轮巡检都会重试同一个人、把同一条驳回刷满日志，且永远出不了院。
+            if (res.extra() != null && Boolean.TRUE.equals(res.extra().get("blocked"))) {
+                diagnosisBlocked.add(ctx.admissionId);
+                persist.finishInstance(inst.getId(), "ABORTED", res.stage(), res.message(), null, ctxJson(ctx));
+                actions.add(action(stage, ctx.patientName, ctx.bedNo, false,
+                        "已挂起，待明确诊断后再出院", res.bizCode(), res.httpStatus()));
+            }
             return;
         }
+
+        // 推进成功即解除失败冷却（判据与失败计数成对，别让上一次的失败一直挂着冷却）
+        ctx.failStreak = 0;
 
         if (InpatientWardActor.STAGE_DISCHARGED.equals(res.stage())) {
             // 出院是终态：收尾实例并计当日聚合。
@@ -733,14 +754,28 @@ public class InpatientWardService {
                 }
                 long admissionId = n.path("admissionId").asLong(0);
                 long patientId = n.path("patientId").asLong(0);
-                if (admissionId <= 0 || patientId <= 0 || covered.contains(admissionId)) {
+                if (admissionId <= 0 || patientId <= 0 || covered.contains(admissionId)
+                        || diagnosisBlocked.contains(admissionId)) {
                     continue;
                 }
                 try {
                     WardContext ctx = ctxFromHisRow(n);
+                    // 纳管前先体检主诊断：出院预审按主诊断编码查病种标准，只有名称、补不到码的病例
+                    // 一进状态机就会被驳回，还会每轮重试刷屏。能补的在这里补完再纳管。
+                    WardCaseCoding.MainDiagState diag = ensureMainDiagnosis(pool, ctx);
+                    if (diag == WardCaseCoding.MainDiagState.UNKNOWN) {
+                        // 读不到首页（HIS 不可达/无权限）：本轮先不纳管，别把「读不到」当成「没有诊断」
+                        continue;
+                    }
+                    if (diag == WardCaseCoding.MainDiagState.MISSING) {
+                        diagnosisBlocked.add(admissionId);
+                        log.info("纳管跳过：主诊断只有名称且补不到 ICD 编码 admissionId={} patient={} 诊断={}",
+                                admissionId, ctx.patientName, ctx.diagnosisName);
+                        continue;
+                    }
                     String next = "在院观察：住院第 " + ctx.stayDays() + " 天 / 计划 " + ctx.plannedLosDays
                             + " 天，拟 " + ctx.plannedDischargeAt + " 出院";
-                    Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_BILLED, next);
+                    Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_BILLED, next, true);
                     if (instanceId == null) {
                         continue;
                     }
@@ -763,6 +798,19 @@ public class InpatientWardService {
         }
     }
 
+    /** 纳管前的主诊断体检：按科室取医生会话，能补就补病案首页主诊断，返回体检结论。 */
+    private WardCaseCoding.MainDiagState ensureMainDiagnosis(RolePool pool, WardContext ctx) {
+        RoleSession doctor = pool.loginDoctorForDept(ctx.deptId);
+        if (doctor == null) {
+            doctor = pool.one("doctor");
+        }
+        if (doctor == null) {
+            return WardCaseCoding.MainDiagState.UNKNOWN;
+        }
+        return WardCaseCoding.fixMainDiagnosis(http, doctor, ctx.admissionId,
+                ctx.diagnosisIcd(), ctx.diagnosisName);
+    }
+
     /** 用 HIS 在院列表的一行还原编排上下文（计划住院日/计划出院时刻按入院时间重新抽样）。 */
     private WardContext ctxFromHisRow(JsonNode n) {
         WardContext ctx = new WardContext();
@@ -782,7 +830,22 @@ public class InpatientWardService {
         int age = n.path("age").asInt(0);
         ctx.ageDays = age > 0 ? age * 365 : -1;
         ctx.diagnosisName = n.path("diagnosis").asText("");
+        if (ctx.diagnosisName.isBlank()) {
+            ctx.diagnosisName = n.path("admitDiagnosisName").asText("");
+        }
         ctx.diagnosisCode = n.path("diagnosisCode").asText("");
+        if (ctx.diagnosisCode.isBlank()) {
+            ctx.diagnosisCode = n.path("admitDiagnosisCode").asText("");
+        }
+        if (ctx.diagnosisName.isBlank() && ctx.diagnosisCode.isBlank()) {
+            // 入院单连诊断名称都没有：按收治科室/年龄/性别补一条成对的（名称与编码同时给）
+            WardDiagnosis.Case fallback = WardDiagnosis.pick(ctx.deptName, ctx.wardName,
+                    ctx.ageDays < 0 ? 30 * 365 : ctx.ageDays, ctx.gender);
+            ctx.diagnosisName = fallback.name();
+            ctx.diagnosisCode = fallback.icd();
+        }
+        // 有名称无编码不在这里补：编码按名称反查 ICD-10 字典（WardCaseCoding#fixMainDiagnosis），
+        // 按科室随机补一个会给「腰椎间盘突出症」配上肺炎编码，DRG 分组与病案质控当场穿帮
         String ins = n.path("insuranceType").asText("");
         ctx.insured = ins != null && !ins.isBlank() && !"0".equals(ins) && !"自费".equals(ins);
         ctx.insuranceType = ins;
@@ -804,16 +867,17 @@ public class InpatientWardService {
 
     // ── 留痕与看板 ──────────────────────────────────────────
 
-    private Long persistContext(WardContext ctx, String stage, String nextAction) {
+    private Long persistContext(WardContext ctx, String stage, String nextAction, boolean adopt) {
         if (persist == null) {
             return null;
         }
         try {
             String idem = BIZ + ":" + ctx.patientId + ":" + ctx.admissionId;
-            return persist.startInstance(new SimPersistService.InstanceCreate(
+            SimPersistService.InstanceCreate create = new SimPersistService.InstanceCreate(
                     BIZ, ctx.patientName, ctx.patientId, ctx.patientName,
                     ctx.deptId, ctx.wardName, ctx.doctorName, String.valueOf(ctx.admissionId),
-                    stage, nextAction, idem, ctxJson(ctx)));
+                    stage, nextAction, idem, ctxJson(ctx));
+            return adopt ? persist.adoptInstance(create) : persist.startInstance(create);
         } catch (Exception e) {
             log.warn("[simlab-persist] 住院实例落库失败: {}", e.getMessage());
             return null;

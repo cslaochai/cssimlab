@@ -239,6 +239,155 @@ public final class WardCaseCoding {
         return save(http, doctor, admissionId, data, plan, admitAtOf(data));
     }
 
+    /** 主诊断体检结论：OK=有可用编码；MISSING=没有主诊断或编码为空；UNKNOWN=读不到（HIS 不可达/无权限），不能据此下结论。 */
+    public enum MainDiagState { OK, MISSING, UNKNOWN }
+
+    /**
+     * 按诊断名称在 ICD-10 字典里解析出编码。
+     *
+     * <p>升级前入院的存量上下文只记了诊断名称，入院单与病案首页都只有名称、没有编码，
+     * 而出院预审按编码查病种标准，于是一律驳回。名称反查字典按「同名精确命中 → 贯标码优先」取一条；
+     * 编码粒度的差异（如「急性阑尾炎」K35 与 K35.9）不在这里猜，取 selectList 已按相关性排好序的第一条。
+     *
+     * @return 唯一可用编码；查不到返回空串（调用方不得拿名称硬造一个码）
+     */
+    public static String resolveIcdCode(JsonHttp http, RoleSession doctor, String name) {
+        if (doctor == null || name == null || name.isBlank()) {
+            return "";
+        }
+        String kw = java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
+        CallResult r = http.get("/system/icd10/selectList?keyword=" + kw + "&limit=50", doctor.token());
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return "";
+        }
+        List<String> std = new ArrayList<>();
+        List<String> legacy = new ArrayList<>();
+        for (JsonNode n : r.data()) {
+            if (!name.equals(n.path("icdName").asText(""))) {
+                continue;
+            }
+            String code = n.path("icdCode").asText("");
+            if (code.isBlank()) {
+                continue;
+            }
+            if (n.path("codeStd").asInt(0) == 1) {
+                std.add(code);
+            } else {
+                legacy.add(code);
+            }
+        }
+        // 医保贯标码优先：DRG 分组与清单报盘只认贯标码，历史缩写码同义但可能不在目录里判成 NONE
+        if (!std.isEmpty()) {
+            return std.get(0);
+        }
+        return legacy.isEmpty() ? "" : legacy.get(0);
+    }
+
+    /** 主诊断体检（只读）：读病案首页，看有没有 diag_type=1 且编码非空的主诊断。 */
+    public static MainDiagState checkMainDiagnosis(JsonHttp http, RoleSession doctor, long admissionId) {
+        if (doctor == null || admissionId <= 0) {
+            return MainDiagState.UNKNOWN;
+        }
+        CallResult d = http.get("/patient/inpatient/detail?admissionId=" + admissionId, doctor.token());
+        if (d.bizCode() != 200 || d.data() == null) {
+            return MainDiagState.UNKNOWN;
+        }
+        for (JsonNode n : d.data().path("diagnoses")) {
+            if (n.path("diagType").asInt(0) == 1 && !n.path("icdCode").asText("").isBlank()) {
+                return MainDiagState.OK;
+            }
+        }
+        return MainDiagState.MISSING;
+    }
+
+    /**
+     * 补齐主诊断编码，返回体检结论。
+     *
+     * <p>能补就补（名称反查字典 → 写病案首页），补不动是「诊断本身不具体」（急诊待查、急腹症、
+     * 多发伤待排这类），返回 MISSING 交人工明确诊断，不能拿一个不存在的码硬放行出院。
+     */
+    public static MainDiagState fixMainDiagnosis(JsonHttp http, RoleSession doctor, long admissionId,
+                                                 String mainCode, String mainName) {
+        MainDiagState state = checkMainDiagnosis(http, doctor, admissionId);
+        if (state != MainDiagState.MISSING) {
+            return state;
+        }
+        if (!repairMainDiagnosis(http, doctor, admissionId, mainCode, mainName)) {
+            return MainDiagState.MISSING;
+        }
+        return checkMainDiagnosis(http, doctor, admissionId) == MainDiagState.OK
+                ? MainDiagState.OK : MainDiagState.UNKNOWN;
+    }
+
+    /**
+     * 补录病案首页主要诊断。
+     *
+     * <p>出院预审按主要诊断查病种标准，主诊断既不在入院记录、也不在诊断明细时，HIS 只能驳回，
+     * 患者就永远出不了院。这里用仿真上下文里的诊断把首页主诊断补上（首页整表保存会连诊断明细
+     * 一起写），已存在的其他诊断原样带上，不动手术段。
+     *
+     * <p>主诊断编码给空时按名称反查 ICD-10 字典补齐，仍查不到才认输。
+     *
+     * @param mainCode 主诊断 ICD；为空时按 mainName 反查字典，再退回首页已有的主诊断码
+     * @return true = 补上并保存成功（调用方据此重试预审）
+     */
+    public static boolean repairMainDiagnosis(JsonHttp http, RoleSession doctor, long admissionId,
+                                              String mainCode, String mainName) {
+        if (doctor == null || admissionId <= 0) {
+            return false;
+        }
+        CallResult d = http.get("/patient/inpatient/detail?admissionId=" + admissionId, doctor.token());
+        if (d.bizCode() != 200 || d.data() == null) {
+            return false;
+        }
+        JsonNode data = d.data();
+        for (JsonNode n : data.path("diagnoses")) {
+            if (n.path("diagType").asInt(0) == 1 && !n.path("icdCode").asText("").isBlank()) {
+                // 已有主诊断，驳回原因不在这里，别乱改首页
+                return false;
+            }
+        }
+        String name = mainName != null && !mainName.isBlank()
+                ? mainName : data.path("summary").path("mainDiagnosisName").asText("");
+        String code = mainCode != null && !mainCode.isBlank() ? mainCode : "";
+        if (code.isBlank()) {
+            // 老上下文只带名称：按名称反查字典补编码，查不到再退回首页已存的码
+            code = resolveIcdCode(http, doctor, name);
+        }
+        if (code.isBlank()) {
+            code = data.path("summary").path("mainDiagnosisCode").asText("");
+        }
+        if (code.isBlank()) {
+            return false;
+        }
+
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("admissionId", admissionId);
+        ArrayNode diags = body.putArray("diagnoses");
+        ObjectNode main = diags.addObject();
+        main.put("diagType", 1);
+        main.put("icdCode", code);
+        main.put("icdName", name);
+        main.put("admitCondition", 1);
+        for (JsonNode n : data.path("diagnoses")) {
+            if (n.path("diagType").asInt(0) == 1 || n.path("icdCode").asText("").isBlank()) {
+                continue;
+            }
+            ObjectNode row = diags.addObject();
+            row.put("diagType", 2);
+            row.put("icdCode", n.path("icdCode").asText(""));
+            row.put("icdName", n.path("icdName").asText(""));
+            int cond = n.path("admitCondition").asInt(0);
+            row.put("admitCondition", cond > 0 ? cond : 1);
+        }
+        CallResult w = http.post("/patient/inpatient/summary/save", doctor.token(), body.toString());
+        if (w.bizCode() != 200) {
+            log.info("[case-coding] 补录主诊断被拒 admissionId={}：{}", admissionId, w.message());
+            return false;
+        }
+        return true;
+    }
+
     /** 入院时间取首页的入院时刻，取不到退回三天前（手术日期要落在住院期内）。 */
     private static LocalDateTime admitAtOf(JsonNode data) {
         String text = data.path("admission").path("admitTime").asText("");

@@ -414,23 +414,58 @@ public final class NurseRosterService {
                 out.put(group.get(0).id(), pool);
                 continue;
             }
-            int perBranch = 2;
-            int main = pool.size() - perBranch * (group.size() - 1);
-            if (main < perBranch) {
+            int n = group.size();
+            int minBranch = 2; // 每病区保底 2 人，够前夜/后夜轮换
+            if (pool.size() <= minBranch * n) {
                 // 人不够铺满每个病区：只保住能排夜班的那些，剩下的记空
-                int capacity = Math.max(1, pool.size() / perBranch);
-                for (int i = 0; i < group.size(); i++) {
+                int capacity = Math.max(1, pool.size() / minBranch);
+                for (int i = 0; i < n; i++) {
                     if (i < capacity) {
-                        out.put(group.get(i).id(), new ArrayList<>(pool.subList(i * perBranch, Math.min(pool.size(), (i + 1) * perBranch))));
+                        out.put(group.get(i).id(), new ArrayList<>(pool.subList(i * minBranch, Math.min(pool.size(), (i + 1) * minBranch))));
                     }
                 }
                 continue;
             }
-            out.put(group.get(0).id(), new ArrayList<>(pool.subList(0, main)));
-            int cursor = main;
-            for (int i = 1; i < group.size(); i++) {
-                out.put(group.get(i).id(), new ArrayList<>(pool.subList(cursor, cursor + perBranch)));
-                cursor += perBranch;
+            // 按各病区在院患者数占比分摊护理人力：先留保底夜班，剩余按工作量比例切；
+            // 在院全空时均分。责任护士分管床位数有上限，人随患者走，不把人力都压到主病区。
+            int[] alloc = new int[n];
+            for (int i = 0; i < n; i++) {
+                alloc[i] = minBranch;
+            }
+            int remainder = pool.size() - minBranch * n;
+            int totalOcc = group.stream().mapToInt(Unit::occupiedBeds).sum();
+            if (totalOcc > 0) {
+                double[] raw = new double[n];
+                int floorSum = 0;
+                for (int i = 0; i < n; i++) {
+                    raw[i] = remainder * (double) group.get(i).occupiedBeds() / totalOcc;
+                    alloc[i] += (int) Math.floor(raw[i]);
+                    floorSum += (int) Math.floor(raw[i]);
+                }
+                int left = remainder - floorSum;
+                // 最大余数法：小数部分大者先补 1，把零头分完
+                Integer[] order = new Integer[n];
+                for (int i = 0; i < n; i++) {
+                    order[i] = i;
+                }
+                java.util.Arrays.sort(order, (a, b) -> Double.compare(raw[b] - Math.floor(raw[b]), raw[a] - Math.floor(raw[a])));
+                for (int k = 0; k < left; k++) {
+                    alloc[order[k]] += 1;
+                }
+            } else {
+                int base = remainder / n;
+                for (int i = 0; i < n; i++) {
+                    alloc[i] += base;
+                }
+                for (int k = 0; k < remainder % n; k++) {
+                    alloc[k] += 1;
+                }
+            }
+            int cursor = 0;
+            for (int i = 0; i < n; i++) {
+                int end = Math.min(pool.size(), cursor + alloc[i]);
+                out.put(group.get(i).id(), new ArrayList<>(pool.subList(cursor, end)));
+                cursor = end;
             }
         }
         return out;
@@ -517,19 +552,26 @@ public final class NurseRosterService {
 
     /** 铺班会话：有本科室护士长用护士长；护士长岗失效/缺失时降级护理调配员(10044，全院数据范围)兜底，单个科室不可用不阻塞整轮。 */
     private RoleSession rosterSession(Unit u) {
-        String head = props.getNurseRoster().getHeadNurses().get(String.valueOf(u.deptId()));
+        long deptId = u.deptId();
+        String head = props.getNurseRoster().getHeadNurses().get(String.valueOf(deptId));
+        // 配置是人事快照：人调岗/换科室后快照会指到不持护士长岗的账号；库在读得通时先核对，不符就弃用配置、按目录重取
+        if (head != null && !head.isBlank() && directory != null && directory.available()
+                && !directory.accountInDeptRole(head, ROLE_HEAD_NURSE, deptId)) {
+            log.warn("科室 {} 配置护士长 {} 不在岗/岗位不符，按 HIS 库重取", deptId, head);
+            head = null;
+        }
         if (head == null || head.isBlank()) {
             // 配置里没有这个科室：按 10021 + dept_id 问 HIS 库要一位在岗护士长（库里也没有就不硬顶）
-            head = directory == null ? null : directory.findUsername(ROLE_HEAD_NURSE, u.deptId(), null);
+            head = directory == null ? null : directory.findUsername(ROLE_HEAD_NURSE, deptId, null);
             if (head != null && !head.isBlank()) {
-                log.info("科室 {} 配置里没有护士长账号，按 HIS 库取到 {}", u.deptId(), head);
+                log.info("科室 {} 配置里没有护士长账号，按 HIS 库取到 {}", deptId, head);
             }
         }
         if (head != null) {
             try {
-                return session(ROLE_HEAD_NURSE, head, u.deptId());
+                return session(ROLE_HEAD_NURSE, head, deptId);
             } catch (Exception e) {
-                log.warn("科室 {} 护士长 {} 岗位不可用（{}），降级护理调配员兜底", u.deptId(), head, e.getMessage());
+                log.warn("科室 {} 护士长 {} 岗位不可用（{}），降级护理调配员兜底", deptId, head, e.getMessage());
             }
         }
         return session(ROLE_DISPATCHER, props.getNurseRoster().getDispatcher(), 0);
@@ -557,18 +599,18 @@ public final class NurseRosterService {
                 week.put("nurses", m.nurses().size());
                 week.put("shifts", m.shifts().size());
                 PublishSummary pub = m.publish();
-                if (pub.total() > 0 && pub.draft() == 0 && pub.pending() == 0) {
-                    // 这周早已提交并发布：不动它，也不去猜「缺了几个班」
-                    week.put("status", "本周已有 " + pub.published() + " 行生效，未改动");
-                    carry = seedsOf(m, start.plusWeeks(1));
-                    continue;
-                }
                 if (carry == null) {
                     // 本周的上一周是本轮第一周时，先把上周最后一班读回来，别让周一撞「连排夜班 / 岗后 16h」
                     carry = seedsOf(loadMatrix(head, unit, start.minusWeeks(1), allowed), start);
                 }
                 Plan plan = solve(m, unit, start, carry);
                 carry = plan.tail();
+                // 定额已被已发布班占满（没新排班、也没有缺口）才跳过；已发布但缺额的周只补空格，不覆盖已有班。
+                boolean alreadyFull = plan.assigned() == 0 && plan.gaps().isEmpty();
+                if (alreadyFull && pub.draft() == 0 && pub.pending() == 0) {
+                    week.put("status", "本周已满编（" + pub.published() + " 行生效），未改动");
+                    continue;
+                }
                 week.put("planned", plan.assigned());
                 week.put("gaps", plan.gaps());
                 WriteResult wr = write(head, unit, start, plan);
@@ -1170,6 +1212,18 @@ public final class NurseRosterService {
             cur = parent;
         }
         return null;
+    }
+
+    /** 门诊补班审核会话：片区审核人优先，未配片区时退护理部主任；都没有则返回 null。 */
+    public RoleSession auditSession(long deptId) {
+        String account = auditorFor(deptId);
+        if (account == null || account.isBlank()) {
+            account = props.getNurseRoster().getDirector();
+        }
+        if (account == null || account.isBlank()) {
+            return null;
+        }
+        return session("base", account, -1);
     }
 
     /** 护理部主岗位科室：从 /auth/postList 找 10039 的岗位，找不到退回登录默认科室。 */

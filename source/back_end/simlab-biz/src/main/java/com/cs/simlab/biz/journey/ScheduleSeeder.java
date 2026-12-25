@@ -166,6 +166,9 @@ public final class ScheduleSeeder {
                         long roomId, String roomName) {
     }
 
+    /** 门诊医生岗位类别；/schedule/list 不传会把护理等纯出勤行一起返回。 */
+    private static final int STAFF_TYPE_DOCTOR = 1;
+
     /** 门诊班次主键（biz_shift）：上午 08:00-12:00、下午 14:00-17:30、全天 08:00-17:00。 */
     private static final long SHIFT_AM = 890000000000000001L;
     private static final long SHIFT_PM = 890000000000000002L;
@@ -665,6 +668,7 @@ public final class ScheduleSeeder {
         }
         ObjectNode q = http.mapper().createObjectNode();
         q.put("deptId", deptId);
+        q.put("staffType", STAFF_TYPE_DOCTOR);
         q.put("startDate", date.toString());
         q.put("endDate", date.toString());
         CallResult r = http.post("/schedule/list", cand.token(), q.toString());
@@ -673,7 +677,12 @@ public final class ScheduleSeeder {
         }
         List<Existing> out = new ArrayList<>();
         for (JsonNode n : r.data()) {
-            out.add(new Existing(n.path("id").asLong(), n.path("doctorId").asLong(),
+            long id = n.path("id").asLong();
+            // 纯出勤/休息行只有 staffScheduleId，没有门诊号源主键，不能走门诊提交审核。
+            if (id <= 0) {
+                continue;
+            }
+            out.add(new Existing(id, n.path("doctorId").asLong(),
                     n.path("roomId").asLong(), n.path("startTime").asText("00:00"),
                     n.path("endTime").asText("23:59"), n.path("publishStatus").asInt(0)));
         }
@@ -838,6 +847,9 @@ public final class ScheduleSeeder {
     }
 
     private void submitAndPublish(long deptId, RoleSession scheduler, RoleSession outpatient, long scheduleId) {
+        if (scheduleId <= 0) {
+            return;
+        }
         CallResult submit = postAsWriters(deptId, writers(deptId, scheduler), "/schedule/submit?scheduleId=" + scheduleId, "{}");
         if (submit.bizCode() != 200) {
             // 已经是待审核/已发布时提交会拒，这不是错误
@@ -895,6 +907,7 @@ public final class ScheduleSeeder {
     private Found findScheduleAs(RoleSession reader, long deptId, LocalDate date, long doctorId) {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("deptId", deptId);
+        q.put("staffType", STAFF_TYPE_DOCTOR);
         q.put("startDate", date.toString());
         q.put("endDate", date.toString());
         if (doctorId > 0) {
@@ -909,6 +922,9 @@ public final class ScheduleSeeder {
         for (JsonNode n : r.data()) {
             long id = n.path("id").asLong();
             long doc = n.path("doctorId").asLong();
+            if (id <= 0) {
+                continue;
+            }
             if (doctorId > 0 ? doc == doctorId : doc == props.getJourney().getDoctorId()) {
                 if (id > hit.id()) {
                     hit = new Found(id, n.path("publishStatus").asInt(0), n.path("totalSource").asInt(0),

@@ -49,7 +49,7 @@ public class SimRunInstance {
     /** 下一步待办：待换水/待巡视/待拔针/待缴费等 */
     private String nextAction;
 
-    /** 幂等键：发起前查重，在途不重复申请 */
+    /** 业务幂等键：同一业务单唯一；在途复用，住院补纳可重开终态行 */
     private String idempotencyKey;
 
     /** 全程用时(秒) */

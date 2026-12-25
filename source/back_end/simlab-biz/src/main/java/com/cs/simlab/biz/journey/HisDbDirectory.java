@@ -154,6 +154,19 @@ public final class HisDbDirectory {
         return names.contains(userName);
     }
 
+    /** 该账号此刻是否在指定科室持指定角色在岗（校验 yml 配置快照没指到错岗/离职的人）。 */
+    public boolean accountInDeptRole(String userName, String roleCode, Long deptId) {
+        if (!available() || userName == null || userName.isBlank()) {
+            return false;
+        }
+        for (Person p : peopleOfRole(roleCode, deptId)) {
+            if (userName.equals(p.userName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 全院在岗人员 + 岗位 + 账号（一次查询，给人员目录/补登用）。 */
     public List<Person> snapshot() {
         if (!available()) {

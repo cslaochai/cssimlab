@@ -2159,6 +2159,9 @@ public class JourneyService {
         if (s == null) {
             synchronized (this) {
                 if (dutyDoctorRoster == null) {
+                    if (this.pool == null) {
+                        this.init(false);
+                    }
                     JsonHttp http = new JsonHttp(props.getBaseUrl());
                     dutyDoctorRoster = new DutyDoctorRosterService(props, http);
                     dutyDoctorRoster.setRuleReader(pool.one("admin"));

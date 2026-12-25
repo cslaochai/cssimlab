@@ -921,12 +921,12 @@ cs-sim:
   # 给门诊花名册没覆盖到的急诊、住院科室补医生在岗班，走岗位出勤通道
   # （/system/staffSchedule/staffScheduleUpsert），不挂门诊号源、不占诊室。
   # 医生从科室员工清单动态拉取（10013 医生 / 10019 急诊医生），这里只配单元与班次定额。
-  # 写班：医务调配员 tanxiangli(10045，全院)；审核：系统管理员 admin(10012，审核豁免)。
+  # 写班：医务调配员 yaoyuetong(10045，全院)；审核：系统管理员 admin(10012，审核豁免)。
   duty-doctor:
     enabled: true
     auto: true
     weeks: 2
-    writer-username: tanxiangli
+    writer-username: yaoyuetong
     auditor-username: admin
     # 留空：启动后按定额规则表 staffType=1 全量拉取临床科室（窗口白班医技岗自动排除）。
     # 急诊科室走 ER 值班域，其余走 OPD 岗位出勤；规则 shiftId=0 落默认医师值班白班。

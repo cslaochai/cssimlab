@@ -2210,11 +2210,21 @@ public class OperationTheatreService {
         return out;
     }
 
+    /**
+     * 巡检会话空闲超过这个分钟数就先重登。
+     *
+     * <p>巡检每 10 秒一轮、一天下来同一条 token 会被用上千次；不重登的话 token 一旦到期
+     * （或 HIS 重启把会话清了），每轮都拿旧 token 撞 401，日志连刷「手术室巡检未成功：
+     * 岗位 admin 没有登录成功」，全部台次停在原地——大屏上就是一片「手术超时」。
+     */
+    private static final int TOKEN_REFRESH_MINUTES = 20;
+
     private synchronized String sessionToken() {
         if (activeApplicant != null) {
-            RoleSession s = pool().one(activeApplicant);
+            RolePool p = pool();
+            RoleSession s = p.one(activeApplicant);
             if (s != null) {
-                return s.token();
+                return usable(p, s);
             }
         }
         Exception last = null;
@@ -2230,11 +2240,26 @@ public class OperationTheatreService {
     }
 
     private synchronized String tokenOf(String role) {
-        RoleSession s = pool().one(role);
+        RolePool p = pool();
+        RoleSession s = p.one(role);
+        if (s == null && !p.snapshot().isEmpty()) {
+            // 池里有别的岗位、唯独缺这个：多半是上次建池时 HIS 正不可达、该账号没登进来。
+            // 巡检 10 秒一轮，不能一直空转等人工重启；强制重建一次（JourneyService 内部 5 分钟节流）。
+            // 池整体为空时不重建：那是 HIS 没起来，交给 init() 自己按 60 秒节流补。
+            journey.init(true);
+            p = pool();
+            s = p.one(role);
+        }
         if (s == null) {
             throw new IllegalStateException("岗位「" + role + "」没有登录成功（检查 cs-sim.accounts 与口令）");
         }
-        return s.token();
+        return usable(p, s);
+    }
+
+    /** 到点先重登：token 过期应当自己续上，不能表现成「岗位没了」。 */
+    private String usable(RolePool p, RoleSession s) {
+        RoleSession fresh = p.reloginOrSelf(s, TOKEN_REFRESH_MINUTES);
+        return fresh == null ? s.token() : fresh.token();
     }
 
     /**

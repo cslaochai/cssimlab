@@ -928,44 +928,9 @@ cs-sim:
     weeks: 2
     writer-username: tanxiangli
     auditor-username: admin
-    depts:
-      # 急诊值班域（scope=ER=2）：急诊白班 08:00-16:00
-      - dept-id: 19580048
-        dept-name: 急诊内科
-        scope: ER
-        shift-id: 890000000000000007
-        min-staff: 3
-      - dept-id: 19580049
-        dept-name: 急诊外科
-        scope: ER
-        shift-id: 890000000000000007
-        min-staff: 1
-      - dept-id: 19580051
-        dept-name: 急诊儿科
-        scope: ER
-        shift-id: 890000000000000007
-        min-staff: 1
-      # 住院岗位出勤域（scope=OPD=3）：医师值班白班 08:00-18:00
-      - dept-id: 19580050
-        dept-name: 重症医学科(ICU)
-        scope: OPD
-        shift-id: 896730000000000104
-        min-staff: 1
-      - dept-id: 19580059
-        dept-name: 肿瘤内科
-        scope: OPD
-        shift-id: 896730000000000104
-        min-staff: 1
-      - dept-id: 19580060
-        dept-name: 肿瘤外科
-        scope: OPD
-        shift-id: 896730000000000104
-        min-staff: 1
-      - dept-id: 19580062
-        dept-name: 安宁疗护病房
-        scope: OPD
-        shift-id: 896730000000000104
-        min-staff: 1
+    # 留空：启动后按定额规则表 staffType=1 全量拉取临床科室（窗口白班医技岗自动排除）。
+    # 急诊科室走 ER 值班域，其余走 OPD 岗位出勤；规则 shiftId=0 落默认医师值班白班。
+    depts: []
 
   # ───────────── 门诊链路：多科室排班矩阵 ─────────────
   # HIS 的门诊岗位是「角色 × 科室」：分诊护士(10020)与医生(10013)都是 data_scope=3（本科室），

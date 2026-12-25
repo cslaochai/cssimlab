@@ -53,6 +53,13 @@ public final class DutyDoctorRosterService {
     /** 响应形态：1-坐班。 */
     private static final int ATTEND_ON_SITE = 1;
 
+    /** 医师值班白班（规则 shiftId=0 全部班次共用时的默认班次）。 */
+    private static final long DEFAULT_SHIFT_DAY = 896730000000000104L;
+    /** 窗口白班：医技/收费窗口岗的班次，医生在岗铺班排除，避免把医技岗错铺成医生。 */
+    private static final long WINDOW_SHIFT = 896730000000000106L;
+    /** 急诊科室：值班域 ER，急诊白班。 */
+    private static final Set<Long> ER_DEPTS = Set.of(19580048L, 19580049L, 19580051L);
+
     private final BizSimProperties props;
     private final JsonHttp http;
     private final AuthClient auth;
@@ -130,7 +137,7 @@ public final class DutyDoctorRosterService {
     public Map<String, Object> run() {
         long t0 = System.currentTimeMillis();
         int weeks = Math.max(1, props.getDutyDoctor().getWeeks());
-        List<BizSimProperties.DutyDoctor.Dept> depts = props.getDutyDoctor().getDepts();
+        List<BizSimProperties.DutyDoctor.Dept> depts = resolveDepts();
         List<Map<String, Object>> results = new ArrayList<>();
         deptsTotal = depts.size();
         deptsDone = 0;
@@ -161,6 +168,50 @@ public final class DutyDoctorRosterService {
         lastRun = summary;
         log.info("医生值班在岗排班完成：{} 个科室，耗时 {} ms", depts.size(), System.currentTimeMillis() - t0);
         return summary;
+    }
+
+    /**
+     * 待补科室：配置非空时沿用；配置为空时按定额规则表 staffType=1 全量拉取临床科室。
+     *
+     * <p>窗口白班(106)是医技/收费窗口岗的班次，排除出医生在岗铺班；急诊科室走 ER 值班域，
+     * 其余走 OPD 岗位出勤；规则 shiftId=0 表示全部班次共用，落默认医师值班白班。
+     */
+    private List<BizSimProperties.DutyDoctor.Dept> resolveDepts() {
+        List<BizSimProperties.DutyDoctor.Dept> cfg = props.getDutyDoctor().getDepts();
+        if (cfg != null && !cfg.isEmpty()) {
+            return cfg;
+        }
+        ObjectNode body = mapper.createObjectNode();
+        body.put("staffType", STAFF_DOCTOR);
+        body.put("orgType", 1);
+        body.put("status", 1);
+        body.put("pageNum", 1);
+        body.put("pageSize", 200);
+        CallResult r = http.post("/system/staffPlanRule/listPage", readerSession().token(), body.toString());
+        List<BizSimProperties.DutyDoctor.Dept> out = new ArrayList<>();
+        if (r.bizCode() != 200) {
+            log.warn("拉取医生排班定额规则失败：{}", r.message());
+            return out;
+        }
+        for (JsonNode rule : r.data().path("records")) {
+            long orgId = rule.path("orgId").asLong(0);
+            if (orgId <= 0) {
+                continue;
+            }
+            long shiftId = rule.path("shiftId").asLong(0);
+            if (shiftId == WINDOW_SHIFT) {
+                continue;
+            }
+            BizSimProperties.DutyDoctor.Dept d = new BizSimProperties.DutyDoctor.Dept();
+            d.setDeptId(orgId);
+            d.setDeptName(rule.path("orgName").asText(""));
+            d.setScope(ER_DEPTS.contains(orgId) ? "ER" : "OPD");
+            d.setShiftId(shiftId == 0 ? DEFAULT_SHIFT_DAY : shiftId);
+            d.setMinStaff(rule.path("minStaff").asInt(1));
+            out.add(d);
+        }
+        log.info("按定额规则拉到医生在岗科室 {} 个", out.size());
+        return out;
     }
 
     // ───────────────────────── 单科室 ─────────────────────────

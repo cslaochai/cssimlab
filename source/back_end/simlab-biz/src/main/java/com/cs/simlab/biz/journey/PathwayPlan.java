@@ -320,42 +320,15 @@ public final class PathwayPlan {
         return v == null || v.isNull() ? "" : v.asText("");
     }
 
-    /** 路径第 dayNo 天可计价步骤（按编码聚合，同一项目多次开立按数量算）。 */
+    /**
+     * 路径日补账只补床位、护理、诊查等时间型费用。
+     *
+     * <p>路径中的药品、检验、检查和治疗项以真实医嘱执行计费为准；这里再按路径步骤打包计费，
+     * 会和医嘱执行费用双算。保留 plan 参数仅为调用方语义一致。
+     */
     public static List<String[]> basket(Plan plan, long admissionId, LocalDate admitDate, LocalDate date) {
-        if (plan == null) {
-            int dayIndex = (int) Math.max(0, ChronoUnit.DAYS.between(admitDate, date));
-            return WardDayCharge.basket(admissionId, dayIndex);
-        }
-        List<String[]> rows = new ArrayList<>();
-        // 每天固定：床位费、护理费、住院诊查费
-        rows.add(new String[]{"BED-3", "床位费（三人间）", "7", "45.00", "日", "1", "1"});
-        rows.add(new String[]{"NUR-L1", "一级护理", "7", "40.00", "日", "1", "1"});
-        rows.add(new String[]{"IPD-ZC", "住院诊查费", "7", "25.00", "日", "1", "1"});
-        long dayNo = ChronoUnit.DAYS.between(admitDate, date) + 1;
-        if (dayNo >= 1 && (plan.totalDays <= 0 || dayNo <= plan.totalDays)) {
-            Map<String, String[]> picked = new LinkedHashMap<>();
-            Map<String, Integer> qty = new LinkedHashMap<>();
-            for (Step s : plan.steps) {
-                if (s.dayNo != dayNo) {
-                    continue;
-                }
-                String[] cat = catalog(s.itemCode);
-                if (cat == null) {
-                    continue;
-                }
-                if ("BED-3".equals(cat[0]) || "NUR-L1".equals(cat[0]) || "IPD-ZC".equals(cat[0])) {
-                    continue;
-                }
-                picked.putIfAbsent(cat[0], cat);
-                qty.merge(cat[0], 1, Integer::sum);
-            }
-            for (Map.Entry<String, String[]> e : picked.entrySet()) {
-                String[] row = e.getValue().clone();
-                row[5] = String.valueOf(qty.getOrDefault(e.getKey(), 1));
-                rows.add(row);
-            }
-        }
-        return rows;
+        int dayIndex = (int) Math.max(0, ChronoUnit.DAYS.between(admitDate, date));
+        return WardDayCharge.basket(admissionId, dayIndex);
     }
 
     /**

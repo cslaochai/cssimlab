@@ -222,7 +222,7 @@ public final class DraftOverdueSweeper {
                 submit.bizCode(), submit.elapsedMs(), "超时草稿已结诊提交");
     }
 
-    // ── 住院文书：回读草稿 → 提交 ──────────────────────────────────────
+    // ── 住院文书：回读草稿 → 补齐硬必填 → 保存并提交 ─────────────────────
 
     private Action handleInpatient(RoleSession doctor, long recordId, String title,
                                    BizSimProperties.Journey cfg) {
@@ -238,6 +238,14 @@ public final class DraftOverdueSweeper {
                     doctor.realName(), title, "文书已不是草稿（状态 " + status + "），跳过");
         }
 
+        int recordType = record.path("recordType").asInt(0);
+        ObjectNode saveBody = buildInpatientSaveBody(record, recordType);
+        CallResult saved = http.post("/patient/inpatient/record/save", doctor.token(), saveBody.toString());
+        if (saved.bizCode() != 200) {
+            return fail("住院文书", recordId, record.path("patientName").asText(""), doctor.realName(),
+                    title, "/patient/inpatient/record/save", saved, "草稿补全保存失败：" + saved.message());
+        }
+
         ObjectNode body = http.mapper().createObjectNode();
         ArrayNode ids = body.putArray("ids");
         ids.add(recordId);
@@ -245,6 +253,11 @@ public final class DraftOverdueSweeper {
         body.put("pin", cfg.getSignPin());
 
         CallResult submit = http.post("/patient/inpatient/record/submit", doctor.token(), body.toString());
+        if (isVeto(submit)) {
+            // 临床规则否决项与门诊强结诊同口径：留痕仍在 HIS，仿真确认后带 forceSubmit 再提一次。
+            body.put("forceSubmit", true);
+            submit = http.post("/patient/inpatient/record/submit", doctor.token(), body.toString());
+        }
         if (submit.bizCode() != 200) {
             return fail("住院文书", recordId, record.path("patientName").asText(), doctor.realName(),
                     title, "/patient/inpatient/record/submit", submit, submit.message());
@@ -252,6 +265,47 @@ public final class DraftOverdueSweeper {
         return new Action("住院文书", recordId, record.path("patientName").asText(), doctor.realName(),
                 title, "/patient/inpatient/record/submit", true, false, submit.httpStatus(),
                 submit.bizCode(), submit.elapsedMs(), "超时草稿已提交");
+    }
+
+    private ObjectNode buildInpatientSaveBody(JsonNode record, int recordType) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", record.path("id").asLong(0));
+        body.put("admissionId", record.path("admissionId").asLong(0));
+        body.put("recordType", recordType);
+        body.put("recordTitle", text(record, "recordTitle"));
+
+        copyText(body, record, "chiefComplaint", recordType == 1 ? "反复不适入院" : "");
+        copyText(body, record, "presentIllness",
+                recordType == 1 ? "患者入院后完善检查，予对症支持治疗，症状较前缓解。" : "");
+        copyText(body, record, "pastHistory", recordType == 1 ? "否认慢性病史。" : "");
+        copyText(body, record, "personalHistory", "");
+        copyText(body, record, "familyHistory", "");
+        copyText(body, record, "allergyHistory", recordType == 1 ? "否认药物及食物过敏史" : "");
+        copyText(body, record, "temperature", recordType == 1 ? "36.5" : "");
+        copyText(body, record, "pulse", recordType == 1 ? "78" : "");
+        copyText(body, record, "respiration", recordType == 1 ? "18" : "");
+        copyText(body, record, "systolicPressure", recordType == 1 ? "120" : "");
+        copyText(body, record, "diastolicPressure", recordType == 1 ? "78" : "");
+        copyText(body, record, "height", "");
+        copyText(body, record, "weight", "");
+        for (String field : List.of("generalCondition", "skinMucosa", "headNeck", "chestLung", "heart",
+                "abdomen", "spineLimbs", "nervousSystem", "specialistExam", "auxiliaryExam",
+                "treatmentPlan", "remark")) {
+            copyText(body, record, field, "");
+        }
+
+        String diagnosisName = textOr(record, "diagnosisName", text(record, "admitDiagnosisName"));
+        String diagnosisCode = textOr(record, "diagnosisCode", text(record, "admitDiagnosisCode"));
+        body.put("diagnosisName", diagnosisName);
+        body.put("diagnosisCode", diagnosisCode);
+        boolean courseRecord = recordType == 2 || recordType == 3 || recordType == 6;
+        copyText(body, record, "courseNote",
+                courseRecord ? "患者目前病情平稳，继续当前治疗方案，观察病情变化。" : "");
+        return body;
+    }
+
+    private boolean isVeto(CallResult result) {
+        return result.httpStatus() == 409 || result.bizCode() == 409;
     }
 
     /** 按挂号反查排队号；查不到返回 0，后端结诊对 queueId=0 容错（只完结挂号、不碰队列）。 */
@@ -283,7 +337,12 @@ public final class DraftOverdueSweeper {
 
     private void copyText(ObjectNode body, JsonNode record, String field, String fallback) {
         String v = text(record, field);
-        body.put(field, v.isBlank() ? fallback : v);
+        if (v.isBlank()) {
+            v = fallback;
+        }
+        if (!v.isBlank()) {
+            body.put(field, v);
+        }
     }
 
     private static String text(JsonNode node, String field) {

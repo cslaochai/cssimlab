@@ -485,6 +485,11 @@ public class EmergencyService {
                 }
                 continue;
             }
+            // 列表接口理论上已按 status=1 过滤；HIS 侧进页面兜底收口/并发接诊后可能刚变状态，
+            // 这里再认一次事实，避免拿旧快照去打接诊接口。
+            if (row.path("emergencyStatus").asInt(1) != 1) {
+                continue;
+            }
             // 宽限期内的新单是在途实例自己的活，兜底不插手
             LocalDateTime entered = parseAnyTs(row.path("admissionTime").asText(""));
             if (entered != null && Duration.between(entered, now).toSeconds() < cfg.getWaitSeconds()) {
@@ -506,18 +511,32 @@ public class EmergencyService {
             String no = row.path("emergencyNo").asText("");
             String name = row.path("patientName").asText("");
             long doctorId = row.path("doctorId").asLong(0);
+            long deptId = row.path("deptId").asLong(cfg.getDeptId());
             int level = row.path("triageLevel").asInt(3);
             if (cooledWait("WAIT_ACCEPT@" + id)) {
                 continue;
             }
-            // 号主医生本人接诊：池里找不到本人再退回任意急诊医生；HIS 认号主，别人接会被判重复接诊
-            RoleSession doctor = pool.erDoctorByEmployeeId(doctorId);
-            if (doctor == null) {
-                doctor = pool.one("erdoctor");
-            }
-            if (doctor == null) {
-                actions.add(action(EmergencyActor.STAGE_WAITING, name, false, "缺急诊医生会话，跳过", null, null));
-                continue;
+            // HIS 接诊认号主：已派医生的单必须补登该医生本人，不能拿其他急诊医生硬抢；
+            // 只有 doctorId 为空的待派单池才允许任意本科室急诊医生认领。
+            RoleSession doctor;
+            if (doctorId > 0) {
+                doctor = pool.erDoctorByEmployeeId(doctorId);
+                if (doctor == null) {
+                    doctor = pool.loginErDoctorByEmployeeId(doctorId, deptId);
+                }
+                if (doctor == null) {
+                    waitSkipped.increment();
+                    markCoolWait("WAIT_ACCEPT@" + id, cfg.getCooldownMinutes());
+                    actions.add(action(EmergencyActor.STAGE_WAITING, name, false,
+                            "号主急诊医生账号暂不可登录，已冷却跳过，未用其他医生抢单", null, null));
+                    continue;
+                }
+            } else {
+                doctor = pool.oneForDept("erdoctor", deptId);
+                if (doctor == null) {
+                    actions.add(action(EmergencyActor.STAGE_WAITING, name, false, "缺急诊医生会话，跳过", null, null));
+                    continue;
+                }
             }
             StageResult res = actor.acceptById(doctor, id, no);
             done++;

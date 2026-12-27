@@ -300,6 +300,37 @@ public class SimController {
         return out;
     }
 
+    /**
+     * 行政/前台岗在岗补铺：体检中心前台导诊等行政窗口岗按定额补在岗班（岗位出勤通道）。
+     *
+     * <p>异步：逐科逐周逐日写班并整周提交、审核发布，起完立刻返回，进度走 /duty-admin/status。
+     */
+    @PostMapping("/duty-admin/run")
+    public Map<String, Object> dutyAdminRun() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.putAll(journey.dutyAdminRoster().runAsync());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 行政/前台在岗补铺进度与上一轮每科结果。 */
+    @GetMapping("/duty-admin/status")
+    public Map<String, Object> dutyAdminStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            out.put("code", 200);
+            out.put("data", journey.dutyAdminRoster().status());
+        } catch (Exception e) {
+            out.put("code", 500);
+            out.put("message", e.getMessage());
+        }
+        return out;
+    }
+
     /** 医保参保开户看板：开户计数、险种分布、个账合计、最近开户明细。 */
     @GetMapping("/insurance/board")
     public Map<String, Object> insuranceBoard() {

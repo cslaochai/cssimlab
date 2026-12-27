@@ -11,6 +11,7 @@ import com.cs.simlab.biz.journey.NurseRosterTopUpService;
 import com.cs.simlab.biz.journey.PharmacyStockSweeper;
 import com.cs.simlab.biz.journey.ProcurementSweeper;
 import com.cs.simlab.biz.journey.DraftOverdueSweeper;
+import com.cs.simlab.biz.journey.StaleConsultSweeper;
 import com.cs.simlab.biz.journey.DutyDoctorRosterService;
 import com.cs.simlab.biz.journey.DutyRosterService;
 import com.cs.simlab.biz.journey.AllergyWriter;
@@ -92,6 +93,8 @@ public class JourneyService {
     private volatile com.cs.simlab.biz.journey.EquipmentMaintainSweeper maintainSweeper;
     /** 超时催办办理器；首次巡检时按当时的岗位池建一次。 */
     private volatile DraftOverdueSweeper draftSweeper;
+    /** 就诊超时强结诊器；首次巡检时按当时的岗位池建一次。 */
+    private volatile StaleConsultSweeper staleConsultSweeper;
     /** 最近一轮催办办理汇总，看板只读展示。 */
     private volatile Map<String, Object> lastDraftWatch = Map.of();
     /** 危急值闭环办理器；首次巡检时按当时的岗位池建一次。 */
@@ -110,6 +113,8 @@ public class JourneyService {
     private volatile DutyDoctorRosterService dutyDoctorRoster;
     /** 医技岗在岗仿真；懒建，结构同医生实例，岗位类别与角色码走 duty-tech 配置。 */
     private volatile DutyDoctorRosterService dutyTechRoster;
+    /** 行政/前台岗在岗仿真；懒建，结构同医生实例，岗位类别与角色码走 duty-admin 配置。 */
+    private volatile DutyDoctorRosterService dutyAdminRoster;
     /** 医技岗在岗排班：懒建，平时门诊链路一条医技在岗请求都不发。 */
     public DutyDoctorRosterService dutyTechRoster() {
         DutyDoctorRosterService s = this.dutyTechRoster;
@@ -1887,6 +1892,42 @@ public class JourneyService {
         }
     }
 
+    /**
+     * 门诊就诊超时接管：把叫号后长时间停在「就诊中」、活跃接诊循环已不在的残留单，
+     * 用经治医生本人 token 补科室对口病历强结诊（不开处方、不产生药费），放通队列。
+     * 与 {@link #sweepDraftOverdue()} 的区别：后者处理已有病历草稿的催办，这里处理没建病历的中断单。
+     */
+    public Map<String, Object> sweepStaleConsult() {
+        RolePool current = this.pool;
+        if (current == null) {
+            init();
+            current = this.pool;
+        }
+        if (current == null) {
+            return Map.of("skipped", "岗位池未就绪");
+        }
+        StaleConsultSweeper sweeper = this.staleConsultSweeper;
+        if (sweeper == null) {
+            sweeper = new StaleConsultSweeper(props, http, current);
+            this.staleConsultSweeper = sweeper;
+        }
+        try {
+            StaleConsultSweeper.Report report = sweeper.sweep();
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("handled", report.handled());
+            m.put("failed", report.failed());
+            m.put("skippedCount", report.skippedCount());
+            if (report.skipped() != null) {
+                m.put("skipped", report.skipped());
+            }
+            return m;
+        } catch (Exception e) {
+            log.warn("就诊超时接管失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
     /** 催办办理结果写留痕：一份待办一条环节，观察台按 DRAFT_OVERDUE 实例回看。 */
     private void recordDraftWatch(DraftOverdueSweeper.Report report) {
         if (persist == null || !report.moved()) {
@@ -2188,6 +2229,25 @@ public class JourneyService {
                     dutyDoctorRoster.setRuleReader(pool.one("admin"));
                 }
                 s = dutyDoctorRoster;
+            }
+        }
+        return s;
+    }
+
+    /** 行政/前台岗在岗仿真；懒建，岗位类别与角色码走 duty-admin 配置。 */
+    public DutyDoctorRosterService dutyAdminRoster() {
+        DutyDoctorRosterService s = this.dutyAdminRoster;
+        if (s == null) {
+            synchronized (this) {
+                if (dutyAdminRoster == null) {
+                    if (this.pool == null) {
+                        this.init(false);
+                    }
+                    JsonHttp http = new JsonHttp(props.getBaseUrl());
+                    dutyAdminRoster = new DutyDoctorRosterService(props, http, props.getDutyAdmin());
+                    dutyAdminRoster.setRuleReader(pool.one("admin"));
+                }
+                s = dutyAdminRoster;
             }
         }
         return s;

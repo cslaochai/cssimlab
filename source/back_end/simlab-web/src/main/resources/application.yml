@@ -249,13 +249,15 @@ cs-sim:
     failure-threshold: 3
     circuit-seconds: 300
 
-  # 扫码收款：门诊缴费按 pay-ratio 抽一部分走「收费台出码 → chaipay 建单 → 买家付款 → 异步通知/查单入账」，
-  # 其余仍走现金收款，两种方式并存才是真实收费台。住院中途结算、出院结算（医保分账后的个人自付差额）一律先走扫码，
-  # 只有码没付出去才回退现金。chaipay 没起不影响造数：付款失败退回收现金。
+  # 扫码收款：门诊挂号费、结诊处方费、住院中途/出院自付差额，一律走
+  # 「收费台出码 → chaipay 建单 → 患者扫码付款 → 异步通知/查单入账」，
+  # 不再按比例混现金：钱要真进 chaipay 平台（商户中心能看到这笔交易），本地账单才算已收。
+  # 扫码没走通就整单失败等下一轮重收，cash-fallback 打开才会退回收现金（等于收费员替患者垫钱，
+  # 账上「已收」但钱没进来，医保对账里的假差异就是这么来的），默认关闭。
   chaipay:
     enabled: true
     gateway-url: http://localhost:8099/openapi/chaipay
-    pay-ratio: 0.85
+    cash-fallback: false
     # HIS 对同一张支付单的渠道查单有 5 秒节流：轮询窗口要盖过 5 秒（15×400ms=6s），
     # 否则第二次查单被节流掉，只能判「已付未落账」
     poll-times: 15
@@ -522,20 +524,41 @@ cs-sim:
     token-refresh-minutes: 20     # 会话空闲超过这个分钟数先用本人账号重登，再动单
     cooldown-minutes: 15          # 单步失败冷却
 
-  # ───────────── 门诊慢特病备案：医保窗口按天受理，每天少量几条 ─────────────
-  # 从真实住院诊断里按病种 ICD 找未备案患者，医保结算员（10027）走 regUpsert 提交。
-  # 每天补够日配额：默认每 3 小时一轮、每轮 1 条、每天 3 条（自然日重置）。
+  # ───────────── 门诊慢特病申请审批：医生按日申请，医保岗滚动审核 ─────────────
+  # 从真实住院诊断匹配候选患者，诊断科室医生走 doctorApplySubmit；医保岗只审核 SIM_SEED 申请。
+  # 默认每 3 小时一轮、每轮最多新申请 1 条、每天 3 条；审核在下一轮处理。
   chronic-reg:
     enabled: true                 # 总开关
     auto: true                    # 开机自动巡检
     tick-minutes: 180             # 巡检间隔（分钟）：3 小时一轮，把 3 条分散在白天
     first-delay-seconds: 90       # 启动后多少秒先探岗位池
     pool-poll-seconds: 20         # 岗位池未就绪时的追问间隔（秒）
-    max-per-day: 3                # 每天最多生成几条备案（自然日重置）
-    max-new-per-round: 1          # 单轮最多新备案几条
-    expiring-rate: 0.20           # 有期限备案里「临近到期、待续备」占比
-    long-rate: 0.15               # 默认有期限的病种按长期备案的比例
+    max-per-day: 3                # 每天最多提交几条医生申请（自然日重置）
+    max-new-per-round: 1          # 单轮最多新提交几条申请
+    approve-per-round: 5          # 单轮最多审核几条仿真申请
+    reject-rate: 0.08             # 材料不足驳回比例
+    long-rate: 0.15               # 有月数的病种中按长期待遇通过的比例
     token-refresh-minutes: 20     # 会话最长空闲（分钟）：超时先重登再提交
+
+  # ───────────── 住院请假离院：护士申请/离院/回院，医生批准，按随机外出时长闭环 ─────────────
+  # 全部走 HIS 真实接口与账号，只推进 remark 带 SIM_SEED:inpatient-leave 的仿真单，人工演示单不碰。
+  # 超期档单据会停在「已离院且超过预计返回时间」，由 HIS 逾期未归催办任务扫到并发护理待办，之后再回院。
+  inpatient-leave:
+    enabled: true                 # 总开关（开机按节拍自动造数；观察台不暴露写按钮）
+    tick-seconds: 45              # 巡检间隔：每轮每单最多推进一步，申请→审批→离院自然拉开
+    first-delay-seconds: 20       # 启动后首轮延迟（秒）
+    nurse-user: caiqingyue        # 病区护士：申请/离院/回院（ipd:leave:add）
+    doctor-user: chenyongchun     # 审批医师：批准（ipd:leave:edit，过程签凭登录态，不弹 PIN）
+    password: "123456"            # 演示账号统一口令
+    max-active: 3                 # 同时在途（待审批/已批准/已离院）上限
+    new-interval-seconds: 240     # 两次新建申请最小间隔（秒）
+    stay-min-minutes: 15          # 正常档实际外出时长下限（分钟）
+    stay-max-minutes: 60          # 正常档实际外出时长上限（分钟）
+    overdue-ratio: 0.25           # 超期滞留样本比例（0=全部提前返院，不产生逾期催办）
+    overdue-expected-min-minutes: 30   # 超期档预计外出时长下限（分钟）
+    overdue-expected-max-minutes: 60   # 超期档预计外出时长上限（分钟）
+    overstay-min-minutes: 30      # 超期档超过预计返回后再滞留下限（分钟）
+    overstay-max-minutes: 120     # 超期档超过预计返回后再滞留上限（分钟）
 
   # ───────────── 体检中心闭环：登记 → 检查中（医技单执行/回传）→ 待总检 → 已出报告 ─────────────
   # 体检按天来客，不跟门诊挂号走：每天在登记时段补几位新体检人，在办单每轮往前推一档。
@@ -611,7 +634,9 @@ cs-sim:
     backlog: 40                   # 待排+在途低于这个数就补台：19 个择期开间，一间挂两台才排得出「上午一台、下午一台」
     slot-minutes: 40              # 术式目录没写时长时的兜底
     lead-minutes: 15              # 新排的台至少提前 15 分钟，屏上才有"待开始"
-    room-gap-minutes: 15          # 连台间隔：清场、消毒、换器械，不留这个间隔上午就排满下午全灰
+    room-gap-minutes: 60          # 连台间隔：撤台+终末消毒+层流自净+铺台。口径对齐 HIS 系统参数
+                                  # operation.room.turnover.minutes（2026-12-26 读为 60）。以前填 15，
+                                  # HIS 那侧按 60 拦，仿真排的连台全被「仅隔 X 分钟」拒在冷却里
     day-start: "07:30"            # 白班开台；这之前只开急诊值班台
     day-end: "20:00"              # 之后不再排择期，只留值班间开急诊
     night-room: 20号手术间       # 夜间值班间（六楼感染手术区旁的负压间，白天不开择期）
@@ -966,6 +991,32 @@ cs-sim:
     kind-name: 医技
     depts: []
 
+  # 行政/前台岗在岗：体检中心前台导诊(10053)等行政窗口岗按定额补在岗班，岗位出勤(STAFF)通道。
+  # 106 窗口白班面向行政/窗口岗，st6 挂 106 合法（见 702 裁定）；候选池只认 10053 本科室岗位。
+  duty-admin:
+    enabled: true
+    auto: false
+    weeks: 2
+    writer-username: xushuang
+    auditor-username: admin
+    staff-type: 6
+    role-codes: [10053]
+    scope: STAFF
+    default-shift-id: 896730000000000106
+    exclude-window-shift: false
+    kind-name: 行政前台
+    depts:
+      - dept-id: 19580072
+        dept-name: 体检科
+        scope: STAFF
+        shift-id: 896730000000000106
+        min-staff: 1
+      - dept-id: 19580073
+        dept-name: 特需体检中心
+        scope: STAFF
+        shift-id: 896730000000000106
+        min-staff: 1
+
   # ───────────── 门诊链路：多科室排班矩阵 ─────────────
   # HIS 的门诊岗位是「角色 × 科室」：分诊护士(10020)与医生(10013)都是 data_scope=3（本科室），
   # 跨科室分诊、跨科室叫号都会被 DeptScopeService 拒。所以科室必须是一等配置：
@@ -1092,6 +1143,14 @@ cs-sim:
     draft-watch-minutes: 5
     draft-watch-max-per-sweep: 5      # 一轮最多办 5 份，积压慢慢消化，别一次清空刷屏
     draft-watch-cooldown-minutes: 30  # 同一份失败后冷却 30 分钟，避免每轮撞同一个报错
+    # 就诊超时强结诊：叫号后超过 stale-consult-minutes 仍挂「就诊中」的中断单（worker 重启/熔断残留），
+    # 由经治医生本人补一份科室对口病历强结诊，不开处方、不产生药费；医生正被活跃接诊循环占用时自动跳过。
+    stale-consult-watch: true
+    stale-consult-minutes: 25         # 必须大于问诊时长上限 20 分钟，避免抢正常刚看完的单
+    stale-watch-interval-minutes: 1   # 每分钟扫一次各出诊医生队列
+    stale-watch-max-per-sweep: 5      # 一轮最多收口 5 张，存量积压慢慢消化
+    stale-watch-cooldown-minutes: 30  # 同一张结诊失败后冷却 30 分钟
+    stale-handle-backlog: true        # 启动即限量消化当天滞留；false 时只接本次启动后新产生的超时单
     # 危急值闭环办理：HIS 里待接收/已接收未处置的危急值由池内临床持权账号（优先临床药师，缺岗退回检验技师）
     # 真实调接收、处置接口闭环，待办留痕由 HIS 落账，仿真侧只写观察台留痕。
     critical-value-watch: true

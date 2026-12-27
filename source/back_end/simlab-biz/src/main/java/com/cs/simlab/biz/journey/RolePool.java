@@ -116,11 +116,16 @@ public final class RolePool {
     private final Map<Long, RoleSession> schedulerByDept = new LinkedHashMap<>();
     /** 科室 → 本科室护理会话（护士/护士长），登记入院、写病案首页这些要用。 */
     private final Map<Long, RoleSession> wardNurseByDept = new LinkedHashMap<>();
-    /** 补登失败过的科室：HIS 不认这个账号就别每个病区都去撞一次。 */
+    /** 科室 → 按需补登的本科室医师会话（慢特病申请等低频医生动作）。 */
+    private final Map<Long, RoleSession> doctorFilledByDept = new LinkedHashMap<>();
+    /** 补登失败过的科室：HIS 不认这个账号就别每个业务轮次都去撞一次。 */
     private final java.util.Set<Long> wardNurseMissed = new java.util.LinkedHashSet<>();
+    private final java.util.Set<Long> doctorMissed = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** 补登医师会话失败的科室：同一科室只提示一次。 */
     private final java.util.Set<Long> noDoctorSaid = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** 急诊号主临时登录失败的重试截止时间：避免同一离职/锁号医生被每轮逐单重复登录。 */
+    private final java.util.Map<Long, Long> erOwnerLoginRetryAt = new java.util.concurrent.ConcurrentHashMap<>();
     /** 建池时留一份引用：病区护理会话是后面按科室才补登的，不能在 build 里一次性全登一遍。 */
     private BizSimProperties props;
     private JsonHttp http;
@@ -537,6 +542,47 @@ public final class RolePool {
     }
 
     /**
+     * 按诊断科室取医师会话；启动岗位池没有该科室医生时，按在岗目录临时补登一位。
+     *
+     * <p>慢特病申请是低频动作，不为所有住院科室预登医生；但申请科室必须与诊断科室一致，
+     * 不能拿随机门诊医生跨科提交。补登失败的非连接类错误缓存，避免每轮重复撞登录。
+     */
+    public RoleSession doctorForDeptOrLogin(long deptId) {
+        RoleSession existing = doctorByDept(deptId);
+        if (existing != null) {
+            return existing;
+        }
+        if (deptId <= 0 || props == null || auth == null || doctorMissed.contains(deptId)) {
+            return null;
+        }
+        synchronized (doctorFilledByDept) {
+            RoleSession cached = doctorFilledByDept.get(deptId);
+            if (cached != null) {
+                return cached;
+            }
+            try {
+                String user = resolveActive("10013", deptId, null);
+                if (user == null || user.isBlank()) {
+                    doctorMissed.add(deptId);
+                    log.warn("科室 {} 没有可用医师账号，慢特病医生申请跳过", deptId);
+                    return null;
+                }
+                RoleSession s = loginWithFallback(user, props.getPassword(), "doctor", "10013", deptId);
+                byRole.computeIfAbsent("doctor", k -> new ArrayList<>()).add(s);
+                doctorFilledByDept.put(deptId, s);
+                log.info("慢特病申请医师岗位已就绪：{}（科室 {}）", s.realName(), deptId);
+                return s;
+            } catch (Exception e) {
+                if (e.getMessage() == null || !e.getMessage().contains("ConnectException")) {
+                    doctorMissed.add(deptId);
+                }
+                log.warn("科室 {} 医师登录/切岗失败：{}", deptId, e.getMessage());
+                return null;
+            }
+        }
+    }
+
+    /**
      * 按员工工号取医生会话，池里没有就按全院人员目录补登该医生的账号。
      * 用于主管医师本人办理出院/文书等必须是经治医生本人的动作（急诊转 ICU、ICU 转出后诸如此类）。
      */
@@ -678,6 +724,72 @@ public final class RolePool {
             }
         }
         return null;
+    }
+
+    /**
+     * 按急诊号主员工 ID 临时登录本人会话。
+     *
+     * <p>HIS 接诊接口认 {@code biz_emergency.doctor_id}：候诊单派给 A 后，B 即使是同科室急诊医生
+     * 也会被「已由 A 接诊，请勿重复接诊」拦下。启动账号清单只覆盖少量轮转医生，历史/排班自动派单
+     * 产生的号主必须按人员目录补登，不能退化成随机医生硬抢。
+     *
+     * <p>这里刻意不走 {@link #loginWithFallback}：它在原账号失败时会换成同岗位另一个人，
+     * 对「必须号主本人接诊」的场景仍然是错的人。登录失败只返回 null，由调用方按单据冷却跳过。
+     */
+    public synchronized RoleSession loginErDoctorByEmployeeId(long employeeId, long deptId) {
+        RoleSession cached = erDoctorByEmployeeId(employeeId);
+        if (cached != null) {
+            return cached;
+        }
+        long now = System.currentTimeMillis();
+        Long retryAt = erOwnerLoginRetryAt.get(employeeId);
+        if (retryAt != null && retryAt > now) {
+            return null;
+        }
+        if (employeeId <= 0 || userDirectory == null || props == null || auth == null) {
+            erOwnerLoginRetryAt.put(employeeId, now + 10 * 60_000L);
+            return null;
+        }
+
+        UserDirectory.Staff st = userDirectory.staffByEmpId(employeeId);
+        if (st == null || !st.hasRole("10019")) {
+            log.warn("急诊号主补登跳过：empId={} 不在岗或无急诊医生角色 10019", employeeId);
+            erOwnerLoginRetryAt.put(employeeId, now + 30 * 60_000L);
+            return null;
+        }
+
+        String userName = st.userName();
+        if (userName == null || userName.isBlank()) {
+            for (UserDirectory.Account a : userDirectory.accounts()) {
+                if (a.status() == 1 && a.userName() != null && !a.userName().isBlank()
+                        && a.realName().equals(st.empName())
+                        && (a.empId() <= 0 || a.empId() == employeeId)) {
+                    userName = a.userName();
+                    break;
+                }
+            }
+        }
+        if (userName == null || userName.isBlank()) {
+            log.warn("急诊号主补登跳过：empId={} name={} 无可用登录账号", employeeId, st.empName());
+            erOwnerLoginRetryAt.put(employeeId, now + 30 * 60_000L);
+            return null;
+        }
+
+        long targetDept = deptId > 0 ? deptId : st.deptId();
+        try {
+            RoleSession s = remember(loginAs(userName, props.getPassword(), "erdoctor", "10019",
+                    targetDept > 0 ? targetDept : null), userName, props.getPassword());
+            byRole.computeIfAbsent("erdoctor", k -> new ArrayList<>()).add(s);
+            erOwnerLoginRetryAt.remove(employeeId);
+            log.info("急诊号主会话已补登：{}（员工 {}，账号 {}，科室 {}）",
+                    s.realName(), employeeId, userName, s.deptId());
+            return s;
+        } catch (Exception e) {
+            erOwnerLoginRetryAt.put(employeeId, now + 10 * 60_000L);
+            log.warn("急诊号主补登失败：empId={} user={} dept={}：{}",
+                    employeeId, userName, targetDept, e.getMessage());
+            return null;
+        }
     }
 
     /** 本科室分诊护士；没有则返回 null（由调用方记「缺岗位」，不要拿别科的分诊护士顶）。 */

@@ -533,7 +533,10 @@ public class InpatientWardService {
         ctx.lastStageAt = LocalDateTime.now().format(TS);
         persist.addStep(inst.getId(), new SimPersistService.StepRecord(
                 res.stage(), null, null, res.httpStatus(), res.bizCode(), true, res.ms(), res.message()));
-        persist.updateProgress(inst.getId(), target, nextActionOf(target), ctxJson(ctx));
+        // 跳过不是失败：留在院观察/等出院时点时，把阶段本身的说明（住院第几天、拟几时出院、为什么还在等）
+        // 直接当下一动作展示，观察台上才有可读信息，不是一句「等待出院」的空白。
+        persist.updateProgress(inst.getId(), target,
+                res.skipped() ? res.message() : nextActionOf(target), ctxJson(ctx));
         advanced.increment();
         actions.add(action(target, ctx.patientName, ctx.bedNo, true, res.message(),
                 res.bizCode(), res.httpStatus()));
@@ -568,6 +571,9 @@ public class InpatientWardService {
             if (!ctx.dischargeDocsReady) {
                 InpatientWardActor.StageResult docs = actor.prepareDischargeDocs(ctx);
                 if (!docs.ok()) {
+                    if (isPrecheckVeto(docs.message())) {
+                        return postponeDischarge(ctx, docs);
+                    }
                     return docs;
                 }
                 return InpatientWardActor.StageResult.pass(InpatientWardActor.STAGE_DISCHARGE_READY,
@@ -583,7 +589,11 @@ public class InpatientWardService {
                 return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_DISCHARGE_READY,
                         "出院文书已签，拟于 " + planAt.format(TS) + " 办理出院");
             }
-            return actor.prepareDischargeDocs(ctx);
+            InpatientWardActor.StageResult docs = actor.prepareDischargeDocs(ctx);
+            if (!docs.ok() && isPrecheckVeto(docs.message())) {
+                return postponeDischarge(ctx, docs);
+            }
+            return docs;
         }
         // ③ 住院期内：补首日巡视文书，补齐后等待计划出院
         if (ctx.roundIndex >= 3) {
@@ -679,9 +689,36 @@ public class InpatientWardService {
         return res;
     }
 
+    /** HIS 出院预审判据：标准项没有全部达标就会这样说（不是系统故障，是临床还没到出院条件）。 */
+    private boolean isPrecheckVeto(String message) {
+        return message != null && message.startsWith("出院预审未通过");
+    }
+
+    /**
+     * 出院预审未过：继续住院观察，把计划出院日顺延到明天上午再评一次。
+     *
+     * <p>真实医院每天查房都会重新判断能不能出院，不会因为「今天没达标」报错停摆；仿真这里也一样——
+     * 按失败处理会进指数退避冷却，观察台上永远挂一句改不掉的红字，而患者其实只是还没到出院时候。
+     * roundIndex 同步抬到 3：存量纳管患者的首日文书早已写完，别再每轮白跑一轮巡视。
+     */
+    private InpatientWardActor.StageResult postponeDischarge(WardContext ctx,
+                                                             InpatientWardActor.StageResult docs) {
+        LocalDateTime next = LocalDateTime.now().plusDays(1).withHour(9).withMinute(0).withSecond(0).withNano(0);
+        ctx.plannedDischargeAt = next.format(TS);
+        ctx.dischargeDocsReady = false;
+        ctx.roundIndex = Math.max(ctx.roundIndex, 3);
+        String reason = docs.message() == null ? "" : docs.message()
+                .replace("出院预审未通过，HIS 不放行：", "").replace("出院预审未通过：", "");
+        // next_action 列 varchar(64)：中文按字符算，留出前后固定文案，原因控制在 20 字内
+        if (reason.length() > 20) {
+            reason = reason.substring(0, 20) + "…";
+        }
+        return InpatientWardActor.StageResult.skip(InpatientWardActor.STAGE_BILLED,
+                "继续住院观察（" + reason + "），计划出院顺延至 " + next.format(TS));
+    }
+
     /** 计划出院时刻：优先用上下文里按临床路径/科室标准日抽样出的计划出院时刻，旧上下文退回固定时长口径。 */
-    private LocalDateTime plannedDischargeOf(WardContext ctx, BizSimProperties.InpatientWard cfg) {
-        LocalDateTime plan = ctx.plannedDischargeTime();
+    private LocalDateTime plannedDischargeOf(WardContext ctx, BizSimProperties.InpatientWard cfg) {        LocalDateTime plan = ctx.plannedDischargeTime();
         if (plan != null) {
             return plan;
         }

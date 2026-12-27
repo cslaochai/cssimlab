@@ -187,6 +187,9 @@ public class SimPersistService {
                 .set(SimRunInstance::getDetailJson, create.detailJson())
                 .set(SimRunInstance::getFailReason, null)
                 .set(SimRunInstance::getEndTime, null)
+                // start_time 一起刷成重开时刻：住院是跨天长流程，重开若沿用上一次的 start_time，
+                // 下一个进程启动时 recoverInterrupted 会按 start_time 把刚纳管的在院实例当僵尸清掉。
+                .set(SimRunInstance::getStartTime, now)
                 .set(SimRunInstance::getUpdateTime, now);
         instanceMapper.update(null, update);
 
@@ -318,7 +321,9 @@ public class SimPersistService {
             LocalDateTime threshold = LocalDateTime.now().minusMinutes(staleMinutes);
             QueryWrapper<SimRunInstance> qw = new QueryWrapper<SimRunInstance>()
                     .eq("status", "RUNNING")
-                    .lt("start_time", threshold);
+                    // 僵尸判据用「最后活跃时间」而不是 start_time：住院单在院几十天，start_time 天然很旧，
+                    // 按 start_time 判会把仍在正常推进的在院实例一并清成中断。
+                    .lt("update_time", threshold);
             if (bizType != null && !bizType.isBlank()) {
                 qw.eq("biz_type", bizType);
             } else {

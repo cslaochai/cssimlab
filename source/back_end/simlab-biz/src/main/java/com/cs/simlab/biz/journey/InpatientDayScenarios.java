@@ -1255,8 +1255,8 @@ public final class InpatientDayScenarios {
     /**
      * 收账单剩余应缴（医保结算后的个人自付差额，或自费患者整单）。
      *
-     * <p>走收费台扫码：HIS 出码 → chaipay 建单/买家付款 → HIS 查单入账。只有码没付出去
-     * 才回退现金；chaipay 已实收但 HIS 未落账时绝不补收现金，避免同一张账收两次。
+     * <p>走收费台扫码：HIS 出码 → chaipay 建单/买家付款 → HIS 查单入账。收不到钱就整单失败，
+     * 不落现金（chaipay 已实收但 HIS 未落账时更不能补收，避免同一张账收两次）。
      */
     private void collectRemainder(RoleSession cashier, long billId, String label,
                                   List<Map<String, Object>> steps) {
@@ -1273,33 +1273,43 @@ public final class InpatientDayScenarios {
         if (remain.signum() <= 0) {
             return;
         }
-        if (qrPayer.enabled()) {
-            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
-            Map<String, Object> qs = new LinkedHashMap<>();
-            qs.put("step", label + "（chaipay 扫码 " + remain + "）");
-            qs.put("api", "POST /charge/qrPay/create → chaipay /trade/fastpay → POST /charge/qrPay/queryResult");
-            qs.put("status", qr.booked() ? "PASS" : "FAIL");
-            if (qr.payNo() != null && !qr.payNo().isBlank()) {
-                qs.put("payNo", qr.payNo());
-            }
-            if (qr.reason() != null && !qr.reason().isBlank()) {
-                qs.put("message", qr.reason());
-            }
-            steps.add(qs);
-            if (qr.booked()) {
-                return;
-            }
-            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
-                return;
-            }
-            // 码没付出去才允许回退现金：按当前剩余应缴收，避免出码期间已有其他入账
-            BigDecimal left = qrPayer.remainingDue(cashier, billId);
-            if (left != null) {
-                remain = left;
-            }
-            if (remain.signum() <= 0) {
-                return;
-            }
+        if (!qrPayer.enabled()) {
+            Map<String, Object> off = new LinkedHashMap<>();
+            off.put("step", label + "（收款）");
+            off.put("status", "FAIL");
+            off.put("message", "扫码收款通道未启用（biz-sim.chaipay.enabled=false），本单未收款");
+            steps.add(off);
+            return;
+        }
+        ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+        Map<String, Object> qs = new LinkedHashMap<>();
+        qs.put("step", label + "（chaipay 扫码 " + remain + "）");
+        qs.put("api", "POST /charge/qrPay/create → chaipay /trade/fastpay → POST /charge/qrPay/queryResult");
+        qs.put("status", qr.booked() ? "PASS" : "FAIL");
+        if (qr.payNo() != null && !qr.payNo().isBlank()) {
+            qs.put("payNo", qr.payNo());
+        }
+        if (qr.reason() != null && !qr.reason().isBlank()) {
+            qs.put("message", qr.reason());
+        }
+        steps.add(qs);
+        if (qr.booked()) {
+            return;
+        }
+        if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+            return;
+        }
+        // 码没付出去时回读剩余应缴：出码期间可能已有其他入账，判完再决定还要不要重收
+        BigDecimal left = qrPayer.remainingDue(cashier, billId);
+        if (left != null) {
+            remain = left;
+        }
+        if (remain.signum() <= 0) {
+            return;
+        }
+        // 扫码没走通且没开现金兜底：本单就是不收，留给下一轮重收，绝不替患者垫钱
+        if (!qrPayer.cashFallback()) {
+            return;
         }
         CallResult p = qrPayer.payCash(cashier, billId, remain);
         steps.add(step(label + "（现金 " + remain + "）", "POST /charge/settlementBill/pay", p));

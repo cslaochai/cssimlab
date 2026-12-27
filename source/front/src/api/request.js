@@ -45,6 +45,11 @@ function httpStatusFallback(status) {
 request.interceptors.response.use(
   (response) => {
     const res = response.data
+    // 仿真只读观察台的 status 类接口（/sim/status、/sim/journey/status 等）直接吐业务对象，
+    // 没有 {code,message,data} 信封。这里补一层信封，页面统一按 res.data 取数。
+    if (res && typeof res === 'object' && res.code === undefined && !Array.isArray(res)) {
+      return { code: 200, message: 'success', data: res }
+    }
     if (res.code !== 200) {
       const message = res.message || '操作失败'
       if (!response.config?.silent) {

@@ -45,6 +45,9 @@ public final class InpatientWardActor {
 
     private static final int BED_FREE = 1;
 
+    /** 护理文书失败日志限流时间戳（毫秒），避免几百个患者同时失败把日志刷爆。 */
+    private static final java.util.concurrent.atomic.AtomicLong NURSING_FAIL_LOG_AT = new java.util.concurrent.atomic.AtomicLong(0);
+
     /** 阶段常量：与留痕实例 stage 字段一致，按住院先后顺序排列。 */
     public static final String STAGE_ADMITTED = "ADMITTED";
     public static final String STAGE_ORDER_WRITTEN = "ORDER_WRITTEN";
@@ -531,15 +534,16 @@ public final class InpatientWardActor {
         }
         LocalDateTime admitAt = ctx.admitAt();
         int ok = 0;
+        List<String> errs = new ArrayList<>();
         LocalDateTime p1 = admitAt.plusMinutes(60);
-        ok += temp(nurse, ctx, p1, shiftOf(p1), 37.2, 88, 19, 122, 78, 97);
+        ok += temp(nurse, ctx, p1, shiftOf(p1), 37.2, 88, 19, 122, 78, 97, errs);
         LocalDateTime n1 = admitAt.plusHours(2);
         ok += note(nurse, ctx, n1, shiftOf(n1),
                 "入院介绍：病房环境、探视与陪护制度、呼叫器使用；跌倒/压疮防范宣教，患者及家属表示知晓。"
-                        + "协助更换病员服，测身高体重，建立静脉通路（右手背，留置针 22G），输液通畅。");
+                        + "协助更换病员服，测身高体重，建立静脉通路（右手背，留置针 22G），输液通畅。", errs);
         ctx.recordCount = ok;
         if (ok <= 0) {
-            return StageResult.fail(STAGE_NURSING_RECORDED, "首班护理文书全部失败", null);
+            return StageResult.fail(STAGE_NURSING_RECORDED, "首班护理文书全部失败：" + String.join("；", errs), null);
         }
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("recordCount", ok);
@@ -561,17 +565,18 @@ public final class InpatientWardActor {
             return StageResult.skip(currentStage, "后续三测时点已补齐");
         }
         LocalDateTime at = times[roundIndex];
+        List<String> errs = new ArrayList<>();
         int ok = temp(nurse, ctx, at, shiftOf(at), 37.6 + roundIndex * 0.1, 90 + roundIndex * 2,
-                19, 118 + roundIndex * 2, 77, 97);
+                19, 118 + roundIndex * 2, 77, 97, errs);
         if (roundIndex >= 1) {
             String content = roundIndex == 1
                     ? "小夜班交接：患者体温 37.9℃，诉轻度乏力，无胸闷气促；输液已结束，穿刺点无红肿渗液。夜间巡视 q2h，协助翻身，骶尾部皮肤完整。"
                     : "大夜班：夜间体温峰值 38.1℃，予温水擦浴后复测 37.5℃；饮水量约 800ml，尿量 900ml。晨间采血（血常规）已完成，标本已送检；床单元整洁，患者睡眠可。";
-            ok += note(nurse, ctx, at.plusHours(1), shiftOf(at), content);
+            ok += note(nurse, ctx, at.plusHours(1), shiftOf(at), content, errs);
         }
         ctx.recordCount += ok;
         if (ok <= 0) {
-            return StageResult.fail(currentStage, "巡视文书全部失败", null);
+            return StageResult.fail(currentStage, "巡视文书全部失败：" + String.join("；", errs), null);
         }
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("recordCount", ctx.recordCount);
@@ -714,6 +719,18 @@ public final class InpatientWardActor {
         save.put("itemsJson", confirmed.toString());
         save.put("signature", doctor.realName());
         CallResult sign = http.post("/patient/inpatient/discharge/assessment/save", doctor.token(), save.toString());
+        if (sign.bizCode() != 200 && String.valueOf(sign.message()).contains("主管医生或科主任")) {
+            // 上下文医师不是 HIS 认的主管（急诊转入、中途变更过主管医师）时改由本科室科主任代签：
+            // HIS 侧 roleCode=10037 本身就有代签权，签名串换成科主任本人姓名再提交一次
+            RoleSession chief = pool.chiefFor(ctx.deptId);
+            if (chief != null && chief.employeeId() != doctor.employeeId()) {
+                save.put("signature", chief.realName());
+                sign = http.post("/patient/inpatient/discharge/assessment/save", chief.token(), save.toString());
+                if (sign.bizCode() == 200) {
+                    doctor = chief;
+                }
+            }
+        }
         if (sign.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGE_READY, "出院评估签署失败：" + sign.message(), sign);
         }
@@ -839,7 +856,10 @@ public final class InpatientWardActor {
             if (!required || met) {
                 continue;
             }
-            if (!it.path("name").asText("").contains("体温")) {
+            String itemName = it.path("name").asText("");
+            // 三测单上能落的值只有体温/脉搏/呼吸/血压/血氧：这几项缺记录靠补三测就能达标。
+            // NIHSS、疼痛评分、停氧疗这类要临床判断的项补不了文书，直接交回上层按「延后观察」处理。
+            if (!itemName.contains("体温") && !itemName.contains("生命体征") && !itemName.contains("血氧")) {
                 return false;
             }
             days = Math.max(days, thresholdDays(it.path("threshold")));
@@ -889,7 +909,7 @@ public final class InpatientWardActor {
                 if (at.isAfter(LocalDateTime.now())) {
                     continue;
                 }
-                wrote += temp(nurse, ctx, at, shiftOf(at), 36.4 + (i % 3) * 0.1, 78, 18, 118, 76, 98);
+                wrote += temp(nurse, ctx, at, shiftOf(at), 36.4 + (i % 3) * 0.1, 78, 18, 118, 76, 98, new ArrayList<>());
             }
         }
         ctx.recordCount += wrote;
@@ -928,6 +948,12 @@ public final class InpatientWardActor {
         if (cashier == null || doctor == null) {
             return StageResult.fail(STAGE_DISCHARGED, "缺收费员/医生岗位", null);
         }
+        // 出院闸门（与 HIS 同一口径，这里提前问一句，免得先结算再被退单）：
+        // 还有未完成/术中的台次、或者手术当天，都办不了出院；日间手术走另一条链路不受此限。
+        String blocking = pendingOperationOf(ctx.admissionId, doctor);
+        if (blocking != null) {
+            return StageResult.skip(STAGE_DISCHARGE_READY, "还有" + blocking + "，等手术收口后再办出院");
+        }
         SettleOutcome settled = settleBeforeDischarge(ctx, cashier, doctor);
         if (!settled.ok()) {
             return settled.fail();
@@ -952,6 +978,19 @@ public final class InpatientWardActor {
         dis.put("dischargeDiagnosis", WardDiagnosis.dischargeName(diagnosisName));
         dis.put("dischargeSummary", "住院期间予对症支持治疗，症状好转，复查指标改善，符合出院标准，嘱门诊随访。");
         CallResult d = http.post("/patient/inpatient/discharge", doctor.token(), dis.toString());
+        // 出院登记在 HIS 这边还按「主管医师本人或科主任」收一道：仿真患者的主管常常是别的科室/只有 10019
+        // 急诊医师角色的账号，用本人会话必被挡。撞这道时换科主任会话重发一次（与出院评估签署的代签同一口径）。
+        if (d.bizCode() != 200 && d.message() != null && d.message().contains("主管医")) {
+            RoleSession chief = pool.chiefFor(ctx.deptId);
+            if (chief != null && !String.valueOf(chief.employeeId()).equals(String.valueOf(doctor.employeeId()))) {
+                dis.put("dischargeDoctorId", chief.employeeId());
+                CallResult byChief = http.post("/patient/inpatient/discharge", chief.token(), dis.toString());
+                if (byChief.bizCode() == 200) {
+                    d = byChief;
+                    doctor = chief;
+                }
+            }
+        }
         if (d.bizCode() != 200) {
             return StageResult.fail(STAGE_DISCHARGED, "办理出院失败：" + d.message(), d);
         }
@@ -965,6 +1004,67 @@ public final class InpatientWardActor {
         extra.put("billId", billId);
         extra.putAll(payment);
         return StageResult.pass(STAGE_DISCHARGED, "结算完成，已办理出院并释放床位", extra);
+    }
+
+    /**
+     * HIS 里是否还有挡着出院的手术台次。
+     *
+     * <p>口径与 HIS 出院闸门一致：未完成（0/1/2）、术中（2 且已开台未收台）、当日已完成都算挡路；
+     * 日间手术走 biz_day_surgery，不在这个接口里。
+     *
+     * @return 挡路时返回一句人话（带单号与术式），不挡返回 null
+     */
+    private String pendingOperationOf(long admissionId, RoleSession doctor) {
+        CallResult r = http.get("/patient/inpatient/operationApply/listByAdmission?admissionId=" + admissionId,
+                doctor.token());
+        // 读失败不拦：HIS 侧还有同一道闸，别因为一次查询失败把患者永远卡在院里
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return null;
+        }
+        LocalDate today = LocalDate.now();
+        int pending = 0;
+        int theatre = 0;
+        int finishedToday = 0;
+        String first = null;
+        for (JsonNode n : r.data()) {
+            int st = n.path("operationStatus").asInt(-1);
+            if (st == 4) {
+                continue;
+            }
+            boolean unfinished = st == 0 || st == 1 || st == 2;
+            String endText = n.path("operationEndTime").asText("");
+            boolean inTheatre = st == 2 && !n.path("operationStartTime").asText("").isBlank() && endText.isBlank();
+            String planText = n.path("plannedStartTime").asText("");
+            // 今天要上的台（含时段已过的逾期台）挡出院；待排期又没有计划时段的择期申请不挡，
+            // 否则满院「等排台」的住院全出不了院
+            boolean dueToday = unfinished && planText.length() >= 10
+                    && !LocalDate.parse(planText.substring(0, 10)).isAfter(today);
+            boolean doneToday = st == 3 && endText.length() >= 10
+                    && LocalDate.parse(endText.substring(0, 10)).isEqual(today);
+            if (!inTheatre && !dueToday && !doneToday) {
+                continue;
+            }
+            if (inTheatre) {
+                theatre++;
+            } else if (doneToday) {
+                finishedToday++;
+            } else {
+                pending++;
+            }
+            if (first == null) {
+                first = (n.path("applyNo").asText("") + " " + n.path("plannedOperationName").asText("")).trim();
+            }
+        }
+        if (theatre > 0) {
+            return "术中台次（" + first + "），患者还在手术台上";
+        }
+        if (pending > 0) {
+            return pending + " 台未完成手术（" + first + "）";
+        }
+        if (finishedToday > 0) {
+            return "手术当日的台次（" + first + "），手术当天不办出院";
+        }
+        return null;
     }
 
     /**
@@ -983,6 +1083,12 @@ public final class InpatientWardActor {
         settle.put("remark", "仿真：出院前一次性结清");
         CallResult s = http.post("/charge/inpatient/account/settlement/settle", cashier.token(), settle.toString());
         if (s.bizCode() != 200) {
+            // 幂等：上一次已经结算成功、只是后续步骤没走完（进程重启/出院被驳回），HIS 会挡「该住院已办理出院结算」。
+            // 钱已经收口，照常往下办出院；再把账单作废重结会造出两笔账。
+            if (s.message() != null && s.message().contains("已办理出院结算")) {
+                log.info("[ward] 住院 {} 已结算过（{}），按幂等继续办出院", ctx.admissionId, s.message());
+                return SettleOutcome.succeeded(0L, Map.of());
+            }
             return SettleOutcome.failed(StageResult.fail(STAGE_SETTLED, "住院结算失败：" + s.message(), s));
         }
         long billId = s.data().path("id").asLong(0);
@@ -1091,7 +1197,9 @@ public final class InpatientWardActor {
     }
 
     /**
-     * 收住院结算账单剩余应缴：出码→chaipay 付款→HIS 查单入账；码没付出去才回退现金。
+     * 收住院结算账单剩余应缴：出码 → chaipay 付款 → HIS 查单入账。
+     *
+     * <p>收不到钱就报「未收」：不落现金、不替患者垫钱，业务停在这一步等下一轮重收。
      * 返回给留痕的收款摘要（payMode/payNo/selfPay/note）。
      */
     private Map<String, Object> collectRemainder(RoleSession cashier, long billId, String label) {
@@ -1107,29 +1215,37 @@ public final class InpatientWardActor {
             out.put("payMode", "已结清");
             return out;
         }
-        if (qrPayer.enabled()) {
-            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
-            if (qr.booked()) {
-                out.put("payMode", "扫码");
-                out.put("payNo", qr.payNo());
-                out.put("note", label + "：chaipay 扫码实收 " + remain);
-                return out;
-            }
-            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
-                out.put("payMode", "扫码未落账");
-                out.put("payNo", qr.payNo());
-                out.put("note", qr.reason());
-                return out;
-            }
-            BigDecimal left = qrPayer.remainingDue(cashier, billId);
-            if (left != null) {
-                remain = left;
-            }
-            if (remain.signum() <= 0) {
-                out.put("payMode", "已结清");
-                return out;
-            }
-            out.put("qrReason", qr.reason());
+        if (!qrPayer.enabled()) {
+            out.put("payMode", "未收");
+            out.put("note", "扫码收款通道未启用（biz-sim.chaipay.enabled=false）");
+            return out;
+        }
+        ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+        if (qr.booked()) {
+            out.put("payMode", "扫码");
+            out.put("payNo", qr.payNo());
+            out.put("note", label + "：chaipay 扫码实收 " + remain);
+            return out;
+        }
+        if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+            out.put("payMode", "扫码未落账");
+            out.put("payNo", qr.payNo());
+            out.put("note", qr.reason());
+            return out;
+        }
+        BigDecimal left = qrPayer.remainingDue(cashier, billId);
+        if (left != null) {
+            remain = left;
+        }
+        if (remain.signum() <= 0) {
+            out.put("payMode", "已结清");
+            return out;
+        }
+        out.put("qrReason", qr.reason());
+        if (!qrPayer.cashFallback()) {
+            out.put("payMode", "扫码未完成，未收");
+            out.put("note", label + "：" + qr.reason() + "；本单不落现金，留待重收");
+            return out;
         }
         CallResult p = qrPayer.payCash(cashier, billId, remain);
         out.put("payMode", p.bizCode() == 200 ? "现金" : "收款失败");
@@ -1350,7 +1466,7 @@ public final class InpatientWardActor {
     }
 
     private int temp(RoleSession nurse, WardContext ctx, LocalDateTime at, int shift,
-                     double temp, int pulse, int resp, int sbp, int dbp, int spo2) {
+                     double temp, int pulse, int resp, int sbp, int dbp, int spo2, List<String> errs) {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("admissionId", ctx.admissionId);
         body.put("nursingType", 1);
@@ -1364,10 +1480,18 @@ public final class InpatientWardActor {
         body.put("spo2", spo2);
         body.put("remark", "仿真：三测单");
         CallResult r = http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
-        return r.bizCode() == 200 ? 1 : 0;
+        if (r.bizCode() != 200) {
+            if (alreadyRecorded(r)) {
+                return 1;
+            }
+            errs.add("三测 " + r.bizCode() + " " + r.message());
+            logNursingFail(ctx, "三测", r);
+            return 0;
+        }
+        return 1;
     }
 
-    private int note(RoleSession nurse, WardContext ctx, LocalDateTime at, int shift, String content) {
+    private int note(RoleSession nurse, WardContext ctx, LocalDateTime at, int shift, String content, List<String> errs) {
         ObjectNode body = http.mapper().createObjectNode();
         body.put("admissionId", ctx.admissionId);
         body.put("nursingType", 2);
@@ -1376,7 +1500,35 @@ public final class InpatientWardActor {
         body.put("nursingContent", content);
         body.put("remark", "仿真：护理记录单");
         CallResult r = http.post("/patient/inpatient/nursing/save", nurse.token(), body.toString());
-        return r.bizCode() == 200 ? 1 : 0;
+        if (r.bizCode() != 200) {
+            if (alreadyRecorded(r)) {
+                return 1;
+            }
+            errs.add("护理记录 " + r.bizCode() + " " + r.message());
+            logNursingFail(ctx, "护理记录", r);
+            return 0;
+        }
+        return 1;
+    }
+
+    /**
+     * 同一测量时点已有同类型文书 = 这一步的目标状态已经达成，按幂等命中处理，不算失败。
+     * 护理时点由入院时刻算出来是固定的（admitAt+1h / +2h / 各天 8 点 16 点），阶段重试时不会往前挪；
+     * 一旦前一次已经写进去一部分，后续每次重试都会撞唯一键，把它当失败就永远出不来这个阶段。
+     */
+    private static boolean alreadyRecorded(CallResult r) {
+        String msg = r.message() == null ? "" : r.message();
+        return msg.contains("已存在同类型的护理文书") || msg.contains("测量时点已存在");
+    }
+
+    /** 护理文书失败按分钟限流打一条：几百个患者同时失败时日志不能刷屏，但必须有原始码值可查。 */
+    private static void logNursingFail(WardContext ctx, String kind, CallResult r) {
+        long now = System.currentTimeMillis();
+        long prev = NURSING_FAIL_LOG_AT.get();
+        if (now - prev > 60_000L && NURSING_FAIL_LOG_AT.compareAndSet(prev, now)) {
+            log.warn("[ward] 护理文书写入失败 admissionId={} 科室={} {} → {} {}",
+                    ctx.admissionId, ctx.deptId, kind, r.bizCode(), r.message());
+        }
     }
 
     // ── 选床 / 待校对队列 ────────────────────────────────────
@@ -1455,25 +1607,35 @@ public final class InpatientWardActor {
     }
 
     private RoleSession doctorOf(WardContext ctx) {
+        // 上下文里的主管医师本人优先（出院评估、病案签名 HIS 只认主管医生或科主任）
+        RoleSession mine = null;
         if (ctx.doctorId > 0) {
-            RoleSession d = pool.doctorByEmployeeId(ctx.doctorId);
-            if (ipdDoctor(d)) {
-                return d;
+            mine = pool.doctorByEmployeeId(ctx.doctorId);
+            if (ipdDoctor(mine)) {
+                return mine;
             }
-            // 上下文里有主管医师但池里没登：按工号补登本人。出院评估、病案签名 HIS 只认
-            // 患者主管医生或科主任，随机抓一位同院医生必然被「只有患者主管医生或科主任可以签」拒掉
-            d = pool.loginDoctorByEmployeeId(ctx.doctorId);
-            if (ipdDoctor(d)) {
-                return d;
+            if (mine == null) {
+                mine = pool.loginDoctorByEmployeeId(ctx.doctorId);
+                if (ipdDoctor(mine)) {
+                    return mine;
+                }
             }
         }
-        // 主管医师是急诊医师(10019)这类只持急诊权限码的：住院写动作全 403，
+        // 主管是急诊医师(10019)这类只持急诊权限码的：住院写动作全 403，
         // 退回落地病区医师（真实医院入病区后本就是病区医师主管），再退科主任
-        RoleSession d = pool.loginDoctorForDept(ctx.deptId);
-        if (ipdDoctor(d)) {
-            return d;
+        // 先试科主任再试普通病区医师：出院评估/HIS 驳回后的代签都只认主管本人或科主任（roleCode=10037），
+        // 随便抓一个 10013 非主管医师连评估都签不了
+        RoleSession chief = pool.chiefFor(ctx.deptId);
+        if (chief != null) {
+            return chief;
         }
-        return pool.chiefFor(ctx.deptId);
+        RoleSession ward = pool.loginDoctorForDept(ctx.deptId);
+        if (ipdDoctor(ward)) {
+            return ward;
+        }
+        // 都拿不到合格住院医师时别返回 null：缺手脚比拿错手更糟——上层会直接判「缺医生岗位」，
+        // 连 HIS 的具体驳回理由都看不到。原样返回上下文医师，失败原因交给各步骤如实留痕
+        return mine != null ? mine : ward;
     }
 
     /** 住院写动作只认持 ipd:record:edit / ipd:order:add 的医师岗：医师 10013、科主任 10037。 */

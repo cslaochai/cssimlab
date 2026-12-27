@@ -8,10 +8,10 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 /**
- * 门诊慢特病备案的定时节拍：启动后等医保结算员岗位池就绪，之后每 tickMinutes 跑一轮。
+ * 门诊慢特病申请审批的定时节拍：启动后等医保审核岗位池就绪，之后每 tickMinutes 跑一轮。
  *
- * <p>不抢启动那一秒：岗位池没就绪就按 poolPollSeconds 探；就绪后按日配额滚动补量，
- * 每天少量几条，走 HIS 真实备案接口。
+ * <p>不抢启动那一秒：岗位池没就绪就按 poolPollSeconds 探；就绪后先审核仿真申请，
+ * 再由诊断科室医生按日配额提交新申请，走 HIS 真实申请审批接口。
  */
 @Component
 public class ChronicRegWatch {
@@ -59,15 +59,16 @@ public class ChronicRegWatch {
             }
             try {
                 var r = service.sweep();
-                log.info("慢特病备案一轮：today={} total={} failed={}",
-                        r.get("today"), ((java.util.Map<?, ?>) r.get("metrics")).get("createdTotal"),
-                        ((java.util.Map<?, ?>) r.get("metrics")).get("failedTotal"));
+                var today = (java.util.Map<?, ?>) r.get("today");
+                var metrics = (java.util.Map<?, ?>) r.get("metrics");
+                log.info("慢特病申请审批一轮：today={} total={} failed={}",
+                        today, metrics.get("appliedTotal"), metrics.get("failedTotal"));
             } catch (Exception e) {
                 log.warn("慢特病备案本轮异常：{}", e.getMessage());
             }
             return tickSec;
         });
-        log.info("慢特病备案节拍已注册：{} 秒后探岗位池，就绪后每 {} 分钟一轮，每天最多 {} 条",
+        log.info("慢特病申请审批节拍已注册：{} 秒后探岗位池，就绪后每 {} 分钟一轮，每天最多 {} 条医生申请",
                 delay, cfg.getTickMinutes(), cfg.getMaxPerDay());
     }
 }

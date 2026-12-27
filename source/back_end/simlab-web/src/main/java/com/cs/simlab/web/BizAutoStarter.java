@@ -65,6 +65,7 @@ public class BizAutoStarter implements ApplicationRunner {
         startDutyRoster();
         startDutyDoctor();
         startDutyTech();
+        startDutyAdmin();
         startOperationTheatre();
         startPayFlow();
         startSettlement();
@@ -271,6 +272,31 @@ public class BizAutoStarter implements ApplicationRunner {
                 }
             } catch (Exception e) {
                 log.warn("医技在岗巡检未成功：{}", e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 行政/前台岗在岗补铺。
+     *
+     * <p>与医生/医技在岗同构：体检中心前台导诊等行政窗口岗按定额补在岗班，幂等。
+     * 关掉：{@code cs-sim.duty-admin.auto=false}。
+     */
+    private void startDutyAdmin() {
+        BizSimProperties.DutyDoctor cfg = props.getDutyAdmin();
+        if (!cfg.isEnabled() || !cfg.isAuto()) {
+            return;
+        }
+        ticker.registerFixed("duty-admin", 150, 60 * 60, () -> {
+            try {
+                Map<String, Object> r = journey.dutyAdminRoster().runAsync();
+                if (r.get("code") instanceof Integer code && code == 200) {
+                    log.info("行政/前台在岗巡检已触发（本周 + 未来周）");
+                } else {
+                    log.info("行政/前台在岗巡检跳过：{}", r.get("message"));
+                }
+            } catch (Exception e) {
+                log.warn("行政/前台在岗巡检未成功：{}", e.getMessage());
             }
         });
     }

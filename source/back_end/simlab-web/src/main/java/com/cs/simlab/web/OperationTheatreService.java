@@ -18,11 +18,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -249,6 +251,10 @@ public class OperationTheatreService {
 
     /** 患者已出院/已结算的台：HIS 侧收不了口，记下来不再推进。 */
     private final Set<Long> closedCases = ConcurrentHashMap.newKeySet();
+    /** 计划结束超过这么多分钟还没收台的台次，按实际时间收台（结束时间不写回计划点）。 */
+    private static final long OVERTIME_FORCE_MINUTES = 20;
+    /** 逾期台次巡检节流：10 分钟一次，别每个节拍都去翻历史单。 */
+    private volatile long overdueSweepAt = 0L;
     /** 团队轮转游标：今天的台次在几个外科科室之间轮着来，而不是先把一个科的患者排光。 */
     private long teamCursor = 0;
     /** 在院名单缓存（科室 → 患者）：5 分钟一刷，节拍里不做十几个分页查询。 */
@@ -264,7 +270,8 @@ public class OperationTheatreService {
      * <p>{@code surgeonId = 0} 表示这个科没有够级的术者——不是排台失败，是这个术式本院做不了，
      * 该撤单+停用术式，而不是留在待排里一天天撞闸。
      */
-    private record Staff(long surgeonId, String surgeonName, List<Long> anesthetistIds) {
+    private record Staff(long surgeonId, String surgeonName, List<Long> anesthetistIds, List<Long> nurseIds,
+                         List<Long> assistantIds) {
         boolean staffable() {
             return surgeonId > 0;
         }
@@ -273,6 +280,30 @@ public class OperationTheatreService {
     /** 本台实际排上去的主刀/麻醉：间或人被换过时，占用表要按真人记，否则下一台会重复占同一个人。 */
     private long lastSurgeon;
     private long lastAnesthetist;
+    /**
+     * 本台实际排上去的洗手 / 巡回护士。
+     *
+     * <p>2026-12-26 起 HIS 的排台入参把这两位改成必填（手术安全核查要求手术室护士在场、
+     * 器械清点由洗手与巡回共同完成），之前只传术者与麻醉的排台一律被 {@code @NotNull} 拒掉，
+     * 手术室巡检于是每轮都在冷却里打转，公告屏一整天「今日无排台手术」。
+     */
+    private long lastScrubNurse;
+    private long lastCirculatingNurse;
+    /**
+     * 手术室护士池（手术部在岗 10042）。从 HIS 排台候选名单学来，取不到退回 count-nurses 配置。
+     */
+    private volatile List<Long> nursePool = List.of();
+    /** 今日每位护士已经跟了几台（按 today 行重建）：派台时给台数最少的那位，屏上才不会总是同两人。 */
+    private final Map<Long, Integer> nurseLoad = new HashMap<>();
+    /** 今日每位助手已经跟了几台（同上）：同科室医师轮着上，别总压在同一个人身上。 */
+    private final Map<Long, Integer> assistantLoad = new HashMap<>();
+    /**
+     * 本台实际排上去的助手。
+     *
+     * <p>HIS 2026-12-25 起对二级及以上术式在排台这一步就校验「至少 1 名助手」，
+     * 不传就整台被拒；一级（包皮环切、体表小肿物）仍允许单人主刀。
+     */
+    private long[] lastAssistants = new long[0];
     /**
      * 术式等级 → 够级麻醉医师（从 HIS 候选名单学来）。
      *
@@ -424,6 +455,8 @@ public class OperationTheatreService {
         List<JsonNode> today = new ArrayList<>(todayRows(token));
         Map<Long, Boolean> usedAdmission = new HashMap<>();
         Occupancy occ = new Occupancy();
+        nurseLoad.clear();
+        assistantLoad.clear();
         for (JsonNode r : today) {
             usedAdmission.put(r.path("admissionId").asLong(), true);
             if (r.path("operationStatus").asInt(-1) == 4) {
@@ -437,6 +470,20 @@ public class OperationTheatreService {
             occ.book(r.path("operationRoom").asText(""), s, e);
             occ.book(r.path("surgeonId").asLong(0), s, e);
             occ.book(r.path("anesthetistId").asLong(0), s, e);
+            // 巡回 / 洗手护士也占人：同一人同一时段不能站两个间，不记则本轮会把同一位护士
+            // 铺到重叠的两台上，被 HIS 按「分身」拒掉，白跑一次冷却
+            occ.book(r.path("circulatingNurseId").asLong(0), s, e);
+            occ.book(r.path("scrubNurseId").asLong(0), s, e);
+            nurseLoad.merge(r.path("circulatingNurseId").asLong(0), 1, Integer::sum);
+            nurseLoad.merge(r.path("scrubNurseId").asLong(0), 1, Integer::sum);
+            // 助手同样占人（HIS 按人去重判分身），不记则本轮给同一助手派两台重叠的台
+            for (String raw : r.path("assistantIds").asText("").split(",")) {
+                long assistantId = parseId(raw);
+                if (assistantId > 0) {
+                    occ.book(assistantId, s, e);
+                    assistantLoad.merge(assistantId, 1, Integer::sum);
+                }
+            }
         }
 
         List<String> notes = new ArrayList<>();
@@ -527,7 +574,7 @@ public class OperationTheatreService {
             long admissionId = cand.admission().path("admissionId").asLong();
             usedAdmission.put(admissionId, true);
             try {
-                if (createCase(cand, today.size(), slot, t)) {
+                if (createCase(cand, today.size(), slot, t, occ)) {
                     created++;
                     pending++;
                     today.add(syntheticSlot(slot));
@@ -536,6 +583,14 @@ public class OperationTheatreService {
                     // 还按配置里的人占位，下一台就会重复占同一个人、被 HIS 判分身
                     occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), slot.start(), slot.end());
                     occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), slot.start(), slot.end());
+                    occ.book(lastCirculatingNurse, slot.start(), slot.end());
+                    occ.book(lastScrubNurse, slot.start(), slot.end());
+                    nurseLoad.merge(lastCirculatingNurse, 1, Integer::sum);
+                    nurseLoad.merge(lastScrubNurse, 1, Integer::sum);
+                    for (long assistant : lastAssistants) {
+                        occ.book(assistant, slot.start(), slot.end());
+                        assistantLoad.merge(assistant, 1, Integer::sum);
+                    }
                     anesLoad.merge(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), 1, Integer::sum);
                     roomLoad.merge(slot.room(), 1, Integer::sum);
                 } else {
@@ -585,12 +640,20 @@ public class OperationTheatreService {
             List<Long> anesthes = anesthetistsFor(t.level());
             Slot slot = new Slot(rooms.get(i), s, e, false, anesthes.get(i % anesthes.size()));
             try {
-                if (createCase(cand, today.size(), slot, t)) {
+                if (createCase(cand, today.size(), slot, t, occ)) {
                     created++;
                     today.add(syntheticSlot(slot));
                     occ.book(slot.room(), s, e);
                     occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), s, e);
                     occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), s, e);
+                    occ.book(lastCirculatingNurse, s, e);
+                    occ.book(lastScrubNurse, s, e);
+                    nurseLoad.merge(lastCirculatingNurse, 1, Integer::sum);
+                    nurseLoad.merge(lastScrubNurse, 1, Integer::sum);
+                    for (long assistant : lastAssistants) {
+                        occ.book(assistant, s, e);
+                        assistantLoad.merge(assistant, 1, Integer::sum);
+                    }
                 } else {
                     notes.add("历史台跳过：" + cand.admission().path("patientName").asText("") + " 已有在途台");
                 }
@@ -653,12 +716,20 @@ public class OperationTheatreService {
             long admissionId = cand.admission().path("admissionId").asLong();
             used.put(admissionId, true);
             try {
-                if (createCase(cand, today.size(), slot, t)) {
+                if (createCase(cand, today.size(), slot, t, occ)) {
                     created++;
                     today.add(syntheticSlot(slot));
                     occ.book(slot.room(), slot.start(), slot.end());
                     occ.book(lastSurgeon > 0 ? lastSurgeon : surgeonOf(cand), slot.start(), slot.end());
                     occ.book(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), slot.start(), slot.end());
+                    occ.book(lastCirculatingNurse, slot.start(), slot.end());
+                    occ.book(lastScrubNurse, slot.start(), slot.end());
+                    nurseLoad.merge(lastCirculatingNurse, 1, Integer::sum);
+                    nurseLoad.merge(lastScrubNurse, 1, Integer::sum);
+                    for (long assistant : lastAssistants) {
+                        occ.book(assistant, slot.start(), slot.end());
+                        assistantLoad.merge(assistant, 1, Integer::sum);
+                    }
                     anesLoad.merge(lastAnesthetist > 0 ? lastAnesthetist : slot.anesthetistId(), 1, Integer::sum);
                     roomLoad.merge(slot.room(), 1, Integer::sum);
                 }
@@ -909,10 +980,26 @@ public class OperationTheatreService {
         return end.isAfter(now) ? end : end.plusDays(1);
     }
 
-    /** 间与人的占用表：一张台要同时占住手术间、主刀、麻醉，三者任一冲突 HIS 都会拒。 */
+    /** 间与人的占用表：一张台要同时占住手术间、主刀、助手、麻醉、巡回、洗手，任一冲突 HIS 都会拒。 */
     private static final class Occupancy {
+        /**
+         * 同一人相邻两台之间至少留的交接分钟：HIS 系统参数
+         * {@code operation.person.handover.minutes}（2026-12-26 读为 45）。
+         *
+         * <p>以前只防「时段重叠」，仿真排的台前后只隔几分钟，HIS 按「接台至少 45 分钟下台更衣转运」
+         * 一律拒——现在把这段间隔直接摊进占位区间，选择和判占用用的是同一口径。
+         */
+        private final int personGap;
         private final Map<String, List<LocalDateTime[]>> rooms = new HashMap<>();
         private final Map<Long, List<LocalDateTime[]>> people = new HashMap<>();
+
+        Occupancy() {
+            this(45);
+        }
+
+        Occupancy(int personGap) {
+            this.personGap = Math.max(0, personGap);
+        }
 
         void book(String room, LocalDateTime start, LocalDateTime end) {
             if (room == null || room.isBlank() || start == null || end == null) {
@@ -925,7 +1012,8 @@ public class OperationTheatreService {
             if (personId <= 0 || start == null || end == null) {
                 return;
             }
-            people.computeIfAbsent(personId, k -> new ArrayList<>()).add(new LocalDateTime[]{start, end});
+            people.computeIfAbsent(personId, k -> new ArrayList<>())
+                    .add(new LocalDateTime[]{start.minusMinutes(personGap), end.plusMinutes(personGap)});
         }
 
         /** 该间最早能开工的时刻（含清场间隔 gap 分钟）；从没排过就是 null，交给调用方当下班次。 */
@@ -974,14 +1062,14 @@ public class OperationTheatreService {
     // ── 铺台：申请 → 排台 → 术前核对 ─────────────────────────
 
     /** 排台：每台都按候选岗位轮着试，哪个岗位过了就用它把三步走完。返回 false = 该患者已有在途台、本轮跳过。 */
-    private boolean createCase(Case cand, int index, Slot slot, Template t) {
+    private boolean createCase(Case cand, int index, Slot slot, Template t, Occupancy occ) {
         boolean em = slot.emergency() || gateFallback;
-        Exception last = tryCreate(cand, index, slot, t, em);
+        Exception last = tryCreate(cand, index, slot, t, em, occ);
         if (last != null && cfg().isEmergencyBypass() && !em && last.getMessage() != null
                 && last.getMessage().startsWith("申请被拒")) {
             // 择期台被「申请人没有手术授权」挡下：HIS 对急诊允许放行留痕，退成急诊加台
             log.info("择期台改走急诊加台（申请人无手术授权，走越权留痕）：{}", last.getMessage());
-            last = tryCreate(cand, index, slot, t, true);
+            last = tryCreate(cand, index, slot, t, true, occ);
             if (last == null) {
                 gateFallback = true;
                 return true;
@@ -998,11 +1086,11 @@ public class OperationTheatreService {
     }
 
     /** 依次试候选岗位；成功返回 null，全部失败返回最后一个错误。 */
-    private Exception tryCreate(Case cand, int index, Slot slot, Template t, boolean emergency) {
+    private Exception tryCreate(Case cand, int index, Slot slot, Template t, boolean emergency, Occupancy occ) {
         Exception last = null;
         for (String role : candidates()) {
             try {
-                if (!applyAndSchedule(tokenOf(role), cand, index, slot, t, emergency)) {
+                if (!applyAndSchedule(tokenOf(role), cand, index, slot, t, emergency, occ)) {
                     return SKIPPED;
                 }
                 activeApplicant = role;
@@ -1020,7 +1108,7 @@ public class OperationTheatreService {
 
     /** @return true = 这次真的排上了（新建或复用待排期的旧单）；false = 已有在途台，本轮不动它 */
     private boolean applyAndSchedule(String token, Case cand, int index, Slot slot,
-                                     Template t, boolean emergency) {
+                                     Template t, boolean emergency, Occupancy occ) {
         BizSimProperties.Operation c = cfg();
         JsonNode admission = cand.admission();
         BizSimProperties.Operation.Team team = cand.team();
@@ -1112,6 +1200,25 @@ public class OperationTheatreService {
         lastSurgeon = surgeonId;
         lastAnesthetist = slot.anesthetistId();
 
+        // ①′ 巡回 / 洗手护士：HIS 排台入参自 2026-12-26 起这两位必填（手术安全核查 + 器械清点）。
+        //     缺这两位时排台会被 @NotNull 直接拒，手术室巡检每轮都白跑一次冷却，公告屏一天空着。
+        long[] nurses = pickNurses(slot, staff, occ);
+        if (nurses == null) {
+            throw new IllegalStateException("排台被拒：本时段找不到两位空闲的巡回/洗手护士（护士池 "
+                    + (nursePool.isEmpty() ? cfg().countNurseList().size() : nursePool.size()) + " 位都占着）");
+        }
+        lastCirculatingNurse = nurses[0];
+        lastScrubNurse = nurses[1];
+
+        // ①″ 助手：二级及以上 HIS 在排台就要求至少 1 名（2026-12-25 起），一级允许单人主刀。
+        //     刀下缺配合不是「少填一个字段」，HIS 会直接拒单，公告屏上就是这台永远排不上。
+        long[] assistants = pickAssistants(slot, staff, occ, surgeonId, t.level());
+        if (assistants == null) {
+            throw new IllegalStateException("排台被拒：本时段找不到空闲助手（" + t.level()
+                    + " 级术式至少需要 1 名本科室有手术授权的医师配合）");
+        }
+        lastAssistants = assistants;
+
         // ② 排台：ipd:surgery:schedule 只授 10055 手术室调度（与开单的麻醉/术者不是同一个岗位）
         //    被「同一人不能同时分身」挡下时换下一位够级麻醉，而不是把整台放弃
         CallResult scheduled = null;
@@ -1124,6 +1231,14 @@ public class OperationTheatreService {
             schedule.put("plannedEndTime", end.format(DATETIME));
             schedule.put("surgeonId", surgeonId);
             schedule.put("anesthetistId", anesth);
+            schedule.put("circulatingNurseId", nurses[0]);
+            schedule.put("scrubNurseId", nurses[1]);
+            if (assistants.length > 0) {
+                var ids = schedule.putArray("assistantIds");
+                for (long id : assistants) {
+                    ids.add(id);
+                }
+            }
             schedule.put("scheduleRemark", "SIM 仿真排台");
             scheduled = http.post("/patient/inpatient/operationApply/schedule", dispatch, schedule.toString());
             if (scheduled.bizCode() == 200) {
@@ -1151,6 +1266,80 @@ public class OperationTheatreService {
         log.info("已排台 applyId={} {} {}~{} {} {} 主刀={}", applyId, admission.path("patientName").asText(""),
                 start.format(HHMM), end.format(HHMM), room, t.name(), surgeonName);
         return true;
+    }
+
+    /**
+     * 挑本台助手。
+     *
+     * <p>HIS 的口径：二级及以上术式排台时必须带至少 1 名助手（2026-12-25 起，{@code isAssistantRequired}），
+     * 助手要在「申请科室医师 + 有手术技术授权」的候选里，且与主刀、麻醉、护士一样受
+     * 「同一人同一时段不能分身两台 + 45 分钟交换间隔」约束。一级手术返回空数组（允许单人主刀）。
+     *
+     * <p>候选里按当日助台数从少到多挑，同科室医师才轮得开，不会一位住院总从早站到晚。
+     *
+     * @return 空数组 = 一级台不配助手；null = 需要助手但本时段一个都腾不出来
+     */
+    private long[] pickAssistants(Slot slot, Staff staff, Occupancy occ, long surgeonId, int level) {
+        if (level < 2) {
+            return new long[0];
+        }
+        List<Long> pool = staff == null || staff.assistantIds() == null ? List.of() : staff.assistantIds();
+        if (pool.isEmpty()) {
+            return null;
+        }
+        int minutes = (int) Math.max(15, Duration.between(slot.start(), slot.end()).toMinutes());
+        List<Long> free = new ArrayList<>();
+        for (long id : pool) {
+            if (id == surgeonId || id <= 0) {
+                continue;
+            }
+            if (occ.free(id, slot.start(), minutes)) {
+                free.add(id);
+            }
+        }
+        if (free.isEmpty()) {
+            return null;
+        }
+        free.sort(Comparator.comparingLong(id -> assistantLoad.getOrDefault(id, 0)));
+        int want = Math.min(free.size(), level >= 3 ? 2 : 1);
+        long[] out = new long[want];
+        for (int i = 0; i < want; i++) {
+            out[i] = free.get(i);
+        }
+        return out;
+    }
+
+    /**
+     * 挑本台的巡回护士（[0]）与洗手（器械）护士（[1]）。
+     *
+     * <p>候选来自 HIS 排台候选名单里的手术室护士岗（10042），取不到退回 {@code count-nurses} 配置。
+     * 两位必须是不同的人，且在这个时段都空闲——HIS 按「同一人同一时段不能分身两台」拦，
+     * 同间还有交接分钟，仿真先把占有表算过，才不会一台一台被拒在冷却里。
+     *
+     * <p>在空闲的人里按当日已排台数从少到多挑：19 个间摊到全科六十多位护士身上，
+     * 而不是每天都是同两个人从早连到晚。
+     */
+    private long[] pickNurses(Slot slot, Staff staff, Occupancy occ) {
+        List<Long> pool = staff != null && staff.nurseIds() != null && staff.nurseIds().size() >= 2
+                ? staff.nurseIds() : nursePool;
+        if (pool.size() < 2) {
+            pool = cfg().countNurseList();
+        }
+        if (pool.size() < 2) {
+            return null;
+        }
+        int minutes = (int) Math.max(15, Duration.between(slot.start(), slot.end()).toMinutes());
+        List<Long> free = new ArrayList<>();
+        for (long id : pool) {
+            if (occ.free(id, slot.start(), minutes)) {
+                free.add(id);
+            }
+        }
+        if (free.size() < 2) {
+            return null;
+        }
+        free.sort(Comparator.comparingLong(id -> nurseLoad.getOrDefault(id, 0)));
+        return new long[]{free.get(0), free.get(1)};
     }
 
     /**
@@ -1190,7 +1379,43 @@ public class OperationTheatreService {
                 log.info("学到 {} 级术式可上的麻醉医师 {} 位（来自 HIS 候选名单）", level, anes.size());
             }
         }
-        return new Staff(surgeonId, surgeonName, anes);
+        List<Long> nurses = nurseIdsOf(d.path("nurses"));
+        if (nurses.size() >= 2 && !nurses.equals(nursePool)) {
+            nursePool = List.copyOf(nurses);
+            log.info("学到手术室护士 {} 位（来自 HIS 排台候选，巡回/洗手从这里挑）", nurses.size());
+        }
+        // 助手候选：HIS 给的是「申请科室医师 + 手术技术授权」，主刀本人不再算助手
+        List<Long> assistants = new ArrayList<>();
+        for (JsonNode n : d.path("assistants")) {
+            long id = n.path("id").asLong(0);
+            if (id > 0 && id != surgeonId && !assistants.contains(id)) {
+                assistants.add(id);
+            }
+        }
+        return new Staff(surgeonId, surgeonName, anes, nurses, assistants);
+    }
+
+    /**
+     * 手术室护士候选：HIS 给的是「手术室护士岗（10042）」在职名单，排台时巡回、洗手各要一位。
+     *
+     * <p>优先取挂手术部的人；手术部为空（演示库只给了一两位）才退回全池，不能因为科室名
+     * 写法不同就把整台排不出去。顺序打散由调用方按占用与当日台数再挑，不看这里的先后。
+     */
+    private static List<Long> nurseIdsOf(JsonNode nurses) {
+        List<Long> theatre = new ArrayList<>();
+        List<Long> all = new ArrayList<>();
+        for (JsonNode n : nurses) {
+            long id = n.path("id").asLong(0);
+            if (id <= 0 || all.contains(id)) {
+                continue;
+            }
+            all.add(id);
+            String dept = n.path("deptName").asText("");
+            if (dept.contains("手术")) {
+                theatre.add(id);
+            }
+        }
+        return theatre.size() >= 2 ? theatre : all;
     }
 
     /**
@@ -1399,6 +1624,22 @@ public class OperationTheatreService {
             boolean hasStart = !r.path("operationStartTime").isNull() && !r.path("operationStartTime").asText("").isBlank();
             boolean hasEnd = !r.path("operationEndTime").isNull() && !r.path("operationEndTime").asText("").isBlank();
 
+            // 患者已经不在院（出院/结算）的台：开台这一步就不该发生，已经开上的收台必被 HIS 拒。
+            // 这类台不是等一等就好的，记一次原因并闭单，别每 10 秒撞一次、也别静默成「术中·超时」。
+            int admitStatus = r.path("admitStatus").asInt(1);
+            if (admitStatus != 1) {
+                if (closedCases.add(applyId)) {
+                    failed.increment();
+                    String msg = "患者已离院（出院/结算），台次无法推进，需人工撤销";
+                    lastError = msg;
+                    notes.add("applyId=" + applyId + " " + r.path("patientName").asText("")
+                            + "（" + r.path("operationRoom").asText("") + "）：" + msg);
+                    log.warn("台次放弃推进 applyId={} {} {}：{}", applyId, r.path("patientName").asText(""),
+                            r.path("operationRoom").asText(""), msg);
+                }
+                continue;
+            }
+
             try {
                 if (!hasStart && plannedStart != null && !now.isBefore(plannedStart)) {
                     if (startCase(token, applyId, plannedStart, r)) startedNow++;
@@ -1423,13 +1664,29 @@ public class OperationTheatreService {
                     }
                     if (plannedEnd != null && !now.isBefore(plannedEnd)) {
                         LocalDateTime start = parse(r.path("operationStartTime").asText(""));
-                        if (finishCase(token, applyId, start == null ? plannedStart : start, plannedEnd, r)) finishedNow++;
+                        LocalDateTime end = plannedEnd;
+                        if (now.isAfter(plannedEnd.plusMinutes(OVERTIME_FORCE_MINUTES))) {
+                            // 超时台按实际时间收台：屏上挂的「术中·超时」就是这台真的做长了，
+                            // 结束时间不能又写回计划点，否则 HIS 里看不出超时。
+                            end = now;
+                            log.info("台次超时 {} 分钟，按实际时间收台 applyId={}",
+                                    java.time.Duration.between(plannedEnd, now).toMinutes(), applyId);
+                        }
+                        if (finishCase(token, applyId, start == null ? plannedStart : start, end, r)) finishedNow++;
                     }
                 }
             } catch (Exception e) {
                 if (stale(e.getMessage())) {
                     closedCases.add(applyId);
-                    log.info("台次不再推进 applyId={}：{}", applyId, e.getMessage());
+                    if (offWard(e.getMessage())) {
+                        // 患者已经出院/结算：刷新修不好，必须人工撤销，记成失败而不是一句 info 了事
+                        failed.increment();
+                        lastError = e.getMessage();
+                        notes.add("applyId=" + applyId + "：" + e.getMessage() + "（台次需人工撤销）");
+                        log.warn("台次无法收口 applyId={}：{}", applyId, e.getMessage());
+                    } else {
+                        log.info("台次不再推进 applyId={}：{}", applyId, e.getMessage());
+                    }
                     continue;
                 }
                 failed.increment();
@@ -1441,6 +1698,8 @@ public class OperationTheatreService {
         }
         started.add(startedNow);
         finished.add(finishedNow);
+        // 昨天及更早还挂着的台顺手收口，别让「术中·超时」跨天挂在屏上
+        sweepOverdue(token, notes);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("total", rows.size());
         m.put("started", startedNow);
@@ -1452,8 +1711,80 @@ public class OperationTheatreService {
         return m;
     }
 
-    private boolean startCase(String token, long applyId, LocalDateTime start, JsonNode row) {
-        ObjectNode body = http.mapper().createObjectNode();
+    /**
+     * 逾期台次巡检：昨天及更早的计划时段还挂着「已排期/术前核对完成」的台，按补录口径收口。
+     *
+     * <p>节拍只推进「今天」的排台，昨天挂着没收的台（仿真重启、患者出院、收台被拒）会永远停在
+     * 「术中」，公告屏上就是一台永不下线的超时手术。这里 10 分钟扫一次，一轮最多收 3 台。
+     */
+    private void sweepOverdue(String token, List<String> notes) {
+        long ms = System.currentTimeMillis();
+        if (ms - overdueSweepAt < 10 * 60_000L) {
+            return;
+        }
+        overdueSweepAt = ms;
+        String yesterday = LocalDate.now().minusDays(1).format(DATE);
+        CallResult r = http.get("/patient/inpatient/operationApply/listPage?unfinishedOnly=1&plannedDateTo="
+                + yesterday + "&pageNum=1&pageSize=50", token);
+        if (r.bizCode() != 200) {
+            notes.add("逾期台次巡检取数失败：" + r.message());
+            return;
+        }
+        int done = 0;
+        for (JsonNode row : records(r.data())) {
+            if (done >= 3) {
+                break;
+            }
+            long applyId = row.path("id").asLong();
+            if (closedCases.contains(applyId) || cooling(applyId)) {
+                continue;
+            }
+            if (row.path("admitStatus").asInt(1) != 1) {
+                closedCases.add(applyId);
+                notes.add("applyId=" + applyId + " " + row.path("patientName").asText("")
+                        + "：患者已离院，逾期台次无法收口，需人工撤销");
+                log.warn("逾期台次患者已离院 applyId={} {}：需人工撤销", applyId, row.path("patientName").asText(""));
+                continue;
+            }
+            LocalDateTime ps = parse(row.path("plannedStartTime").asText(""));
+            if (ps == null) {
+                continue;
+            }
+            LocalDateTime end = parse(row.path("plannedEndTime").asText(""));
+            if (end == null) {
+                end = ps.plusMinutes(60);
+            }
+            try {
+                // 已排期还停在占位/待审批的，先把审批→定版→核对补齐，否则开台会被「未核对」拒
+                if (row.path("operationStatus").asInt(-1) == 1 && !promoteScheduled(token, applyId, row)) {
+                    continue;
+                }
+                if (row.path("operationStartTime").asText("").isBlank()) {
+                    startCase(token, applyId, ps, row);
+                }
+                if (finishCase(token, applyId, ps, end, row)) {
+                    done++;
+                }
+            } catch (Exception e) {
+                if (stale(e.getMessage())) {
+                    closedCases.add(applyId);
+                    notes.add("applyId=" + applyId + " 逾期台次收不了口：" + e.getMessage());
+                    log.warn("逾期台次无法收口 applyId={}：{}", applyId, e.getMessage());
+                } else {
+                    failed.increment();
+                    failUntil.put(applyId, System.currentTimeMillis() + 5 * 60_000L);
+                    lastError = e.getMessage();
+                    log.warn("逾期台次推进失败 applyId={}：{}", applyId, e.getMessage());
+                }
+            }
+        }
+        if (done > 0) {
+            notes.add("逾期台次收口 " + done + " 台");
+            log.info("逾期台次收口 {} 台", done);
+        }
+    }
+
+    private boolean startCase(String token, long applyId, LocalDateTime start, JsonNode row) {        ObjectNode body = http.mapper().createObjectNode();
         body.put("applyId", applyId);
         body.put("operationStartTime", start.format(DATETIME));
         body.put("remark", "SIM 仿真：开台");
@@ -2314,9 +2645,32 @@ public class OperationTheatreService {
                 || m.contains("已经完成") || m.contains("已完成");
     }
 
+    /**
+     * 患者已经不在院这类拒绝：刷新一轮也修不好，台次只能人工撤销，不能记一句 info 就永久闭单。
+     *
+     * <p>2026-12-26 6号间那台就是这么卡住的：患者 17:52 出院，18:50 照旧被开台，19:15 收台被
+     * 「该患者已出院」拒掉，命中 stale 静默闭单，屏上一直挂「术中·超时」40 分钟，看板 failed 却是 0。
+     */
+    private static boolean offWard(String message) {
+        String m = message == null ? "" : message;
+        return m.contains("已出院") || m.contains("已结算");
+    }
+
     private boolean cooling(long applyId) {
         Long until = failUntil.get(applyId);
         return until != null && until > System.currentTimeMillis();
+    }
+
+    /** 逗号分隔的 id 串里取一个：空串、脏值一律当 0（助手字段就是这种文本）。 */
+    private static long parseId(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return 0;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static LocalDateTime parse(String text) {

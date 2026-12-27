@@ -31,17 +31,17 @@ import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * 门诊慢特病备案仿真：医保经办按天滚动受理，每天少量几条。
+ * 门诊慢特病申请审批仿真：医生按日发起，医保岗滚动审核。
  *
- * <p>患者备案是窗口按天办出来的业务，不是一次性铺满全量：
+ * <p>日常节拍不使用历史维护接口直接写有效待遇：
  * <ol>
- *   <li>病种从 HIS 启用中的病种目录取（排除 VFY* 自动化夹具）；</li>
- *   <li>候选患者从真实住院诊断里按病种 ICD 匹配，且该病种当前没有有效备案；</li>
- *   <li>备案提交走医保结算员岗位（insurance，10027）的会话调 HIS 真实接口
- *       {@code POST /charge/ybChronic/regUpsert}，单号/状态/重复校验都由 HIS 自己落库。</li>
+ *   <li>从真实住院诊断中匹配启用病种，排除在途申请和有效待遇；</li>
+ *   <li>由诊断科室的医师会话调 {@code /doctorApplySubmit} 提交待审核申请；</li>
+ *   <li>医保会话只处理带仿真标记的申请，调 {@code /applyApprove} 或 {@code /applyReject}；</li>
+ *   <li>审核通过后由 HIS 回填备案人、备案日期和待遇有效期。</li>
  * </ol>
  *
- * <p>按日配额（maxPerDay）重置；同一患者同一病种已有有效备案会直接跳过，不重复造单。
+ * <p>按日申请配额重置；审核可在后续轮次完成，避免申请和审核像同一秒由同一人办完。
  */
 @Service
 public class ChronicRegService {
@@ -49,6 +49,7 @@ public class ChronicRegService {
     private static final Logger log = LoggerFactory.getLogger(ChronicRegService.class);
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final List<String> COMMON_CODES = List.of("MZ001", "MZ002", "MZ003", "MZ004");
+    private static final String SEED_TAG = "SIM_SEED:chronic-apply";
 
     private final BizSimProperties props;
     private final JourneyService journey;
@@ -56,7 +57,9 @@ public class ChronicRegService {
     private final HisDbDirectory hisDb;
     private final Random random;
 
-    private final LongAdder createdTotal = new LongAdder();
+    private final LongAdder appliedTotal = new LongAdder();
+    private final LongAdder approvedTotal = new LongAdder();
+    private final LongAdder rejectedTotal = new LongAdder();
     private final LongAdder failedTotal = new LongAdder();
     private final Deque<Map<String, Object>> recent = new ArrayDeque<>();
     private final Deque<String> failures = new ArrayDeque<>();
@@ -79,7 +82,7 @@ public class ChronicRegService {
         return pool != null && !pool.all("insurance").isEmpty();
     }
 
-    /** 一轮巡检：按日配额补备案，单轮最多 maxNewPerRound 条。 */
+    /** 一轮巡检：先审核历史待办，再按日配额提交新申请。 */
     public synchronized Map<String, Object> sweep() {
         BizSimProperties.ChronicReg cfg = props.getChronicReg();
         resetDailyIfNeeded();
@@ -96,23 +99,114 @@ public class ChronicRegService {
         if (pool == null) {
             return status();
         }
-        RoleSession session = pool.one("insurance");
-        if (session == null) {
-            noteFailure("-", "慢特病备案", "岗位池缺少医保结算员（insurance）会话");
+        RoleSession insurance = pool.one("insurance");
+        if (insurance == null) {
+            noteFailure("-", "慢特病审核", "岗位池缺少医保经办会话（insurance/10027）");
             return status();
         }
-        session = pool.reloginOrSelf(session, cfg.getTokenRefreshMinutes());
+        insurance = pool.reloginOrSelf(insurance, cfg.getTokenRefreshMinutes());
 
-        int quota = Math.max(0, cfg.getMaxPerDay() - todayCount.getOrDefault("created", 0));
-        int budget = Math.min(Math.max(1, cfg.getMaxNewPerRound()), quota);
-        if (budget <= 0) {
-            return status();
-        }
-
-        List<JsonNode> catalogs = loadCatalogs(session);
+        List<JsonNode> catalogs = loadCatalogs(insurance);
         if (catalogs.isEmpty()) {
             return status();
         }
+        Map<String, Integer> monthsByCatalog = new LinkedHashMap<>();
+        for (JsonNode catalog : catalogs) {
+            monthsByCatalog.put(catalog.path("id").asText(),
+                    catalog.path("defaultValidMonths").asInt(0));
+        }
+
+        approvePending(cfg, insurance, monthsByCatalog);
+        submitApplications(cfg, pool, insurance, catalogs);
+        return status();
+    }
+
+    private void approvePending(BizSimProperties.ChronicReg cfg, RoleSession insurance,
+                                Map<String, Integer> monthsByCatalog) {
+        int budget = Math.max(0, cfg.getApprovePerRound());
+        if (budget == 0) {
+            return;
+        }
+        List<JsonNode> pending = loadApplications(insurance, 0, 50);
+        for (JsonNode row : pending) {
+            if (budget <= 0) {
+                break;
+            }
+            if (!isSeedApplication(row)) {
+                continue;
+            }
+            budget--;
+            String id = row.path("id").asText("");
+            String regNo = row.path("regNo").asText("");
+            String patientName = row.path("patientName").asText("");
+            String diseaseName = row.path("diseaseName").asText("");
+            boolean reject = random.nextDouble() < clampRate(cfg.getRejectRate());
+            if (reject) {
+                rejectOne(insurance, id, regNo, patientName, diseaseName);
+            } else {
+                int months = monthsByCatalog.getOrDefault(row.path("catalogId").asText(""), 0);
+                approveOne(cfg, insurance, id, regNo, patientName, diseaseName, months);
+            }
+        }
+    }
+
+    private void approveOne(BizSimProperties.ChronicReg cfg, RoleSession insurance, String id,
+                            String regNo, String patientName, String diseaseName, int defaultMonths) {
+        LocalDate today = LocalDate.now();
+        boolean longTerm = defaultMonths <= 0 || random.nextDouble() < clampRate(cfg.getLongRate());
+        LocalDate validEnd = longTerm ? null : today.plusMonths(defaultMonths);
+
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", id);
+        body.put("registerDate", today.toString());
+        body.put("validStart", today.toString());
+        if (validEnd != null) {
+            body.put("validEnd", validEnd.toString());
+        }
+
+        CallResult r = http.post("/charge/ybChronic/applyApprove", insurance.token(), body.toString());
+        if (r.bizCode() == 200) {
+            approvedTotal.increment();
+            bump("approved");
+            noteRecent("approved", insurance.realName(), regNo,
+                    patientName + " / " + diseaseName + " / " + (validEnd == null ? "长期" : validEnd.toString()),
+                    true);
+            log.info("慢特病申请审核通过：{} {}（{}，有效期 {} ~ {}）",
+                    regNo, patientName, diseaseName, today, validEnd == null ? "长期" : validEnd);
+        } else {
+            failedTotal.increment();
+            noteFailure(insurance.realName(), "审核通过 " + regNo, r.bizCode() + " " + r.message());
+        }
+    }
+
+    private void rejectOne(RoleSession insurance, String id, String regNo,
+                           String patientName, String diseaseName) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("id", id);
+        body.put("reason", "诊断依据或检查材料不充分，请补充近期检查报告后重新申请。");
+
+        CallResult r = http.post("/charge/ybChronic/applyReject", insurance.token(), body.toString());
+        if (r.bizCode() == 200) {
+            rejectedTotal.increment();
+            bump("rejected");
+            noteRecent("rejected", insurance.realName(), regNo,
+                    patientName + " / " + diseaseName + " 材料不足", true);
+            log.info("慢特病申请驳回：{} {}（{}）", regNo, patientName, diseaseName);
+        } else {
+            failedTotal.increment();
+            noteFailure(insurance.realName(), "驳回申请 " + regNo, r.bizCode() + " " + r.message());
+        }
+    }
+
+    private void submitApplications(BizSimProperties.ChronicReg cfg, RolePool pool,
+                                    RoleSession insurance, List<JsonNode> catalogs) {
+        int submittedToday = countSubmittedToday(insurance);
+        int quota = Math.max(0, cfg.getMaxPerDay() - submittedToday);
+        int budget = Math.min(Math.max(1, cfg.getMaxNewPerRound()), quota);
+        if (budget <= 0) {
+            return;
+        }
+
         List<JsonNode> weighted = new ArrayList<>();
         for (JsonNode c : catalogs) {
             int times = COMMON_CODES.contains(c.path("diseaseCode").asText("")) ? 4 : 1;
@@ -143,13 +237,60 @@ public class ChronicRegService {
                 candidate = pick;
             }
             if (catalog == null || candidate == null) {
-                noteRecent("skip", session.realName(), "-", "未找到无有效备案的匹配患者", true);
-                log.info("慢特病备案跳过：本轮未找到无有效备案的匹配患者");
+                noteRecent("skip", "-", "-", "未找到无在途申请/有效待遇的匹配患者", true);
                 continue;
             }
-            submitOne(cfg, session, catalog, candidate);
+
+            RoleSession doctor = pool.doctorForDeptOrLogin(candidate.deptId());
+            if (doctor == null) {
+                noteRecent("skip", "-", "-",
+                        candidate.deptName() + " 无可用医师会话，跳过 " + candidate.patientName(), true);
+                continue;
+            }
+            doctor = pool.reloginOrSelf(doctor, cfg.getTokenRefreshMinutes());
+            submitOne(doctor, catalog, candidate);
         }
-        return status();
+    }
+
+    private void submitOne(RoleSession doctor, JsonNode catalog, ChronicCandidate candidate) {
+        String diseaseCode = catalog.path("diseaseCode").asText("");
+        String diseaseName = catalog.path("diseaseName").asText("");
+        LocalDate certifyDate = candidate.diagnoseDate() != null
+                ? candidate.diagnoseDate()
+                : LocalDate.now().minusDays(random.nextInt(1, 11));
+
+        String icdCode = candidate.icdCode() == null || candidate.icdCode().isBlank()
+                ? catalog.path("icdCode").asText("") : candidate.icdCode();
+        String icdName = candidate.icdName() == null ? "" : candidate.icdName().trim();
+        String diagnosis = icdName.isBlank()
+                ? diseaseName + "（目录编码 " + catalog.path("icdCode").asText("") + "）"
+                : icdName + "（" + icdCode + "）";
+
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("patientId", candidate.patientId());
+        body.put("catalogId", catalog.path("id").asLong());
+        body.put("certifyDate", certifyDate.toString());
+        body.put("certifyBasis", diagnosis + "诊断明确，结合住院病历、检验检查结果及用药记录，"
+                + "患者病情符合" + diseaseName + "门诊慢特病申请条件，提交医保审核。");
+        body.put("remark", SEED_TAG + " 医生发起慢特病待遇申请");
+
+        CallResult r = http.post("/charge/ybChronic/doctorApplySubmit", doctor.token(), body.toString());
+        if (r.bizCode() == 200) {
+            String regNo = r.data() == null ? "" : r.data().path("regNo").asText("");
+            appliedTotal.increment();
+            bump("applied");
+            noteRecent("applied", doctor.realName(), regNo,
+                    candidate.patientName() + " / " + diseaseName + " / " + candidate.deptName(), true);
+            log.info("慢特病医生申请已提交：{} {}（{}，诊断日期 {}）",
+                    regNo, candidate.patientName(), diseaseName, certifyDate);
+        } else if (r.bizCode() == 400 && isDuplicateMessage(r.message())) {
+            noteRecent("skip", doctor.realName(), "-",
+                    candidate.patientName() + " / " + diseaseName + " 已有申请或有效待遇", true);
+        } else {
+            failedTotal.increment();
+            noteFailure(doctor.realName(), "提交申请 " + candidate.patientName() + " / " + diseaseName,
+                    r.bizCode() + " " + r.message());
+        }
     }
 
     private List<JsonNode> loadCatalogs(RoleSession session) {
@@ -171,93 +312,50 @@ public class ChronicRegService {
         return out;
     }
 
-    private void submitOne(BizSimProperties.ChronicReg cfg, RoleSession session,
-                           JsonNode catalog, ChronicCandidate candidate) {
-        String diseaseCode = catalog.path("diseaseCode").asText("");
-        String diseaseName = catalog.path("diseaseName").asText("");
-        int defaultMonths = catalog.path("defaultValidMonths").isMissingNode()
-                || catalog.path("defaultValidMonths").isNull()
-                ? 0 : catalog.path("defaultValidMonths").asInt(0);
-        boolean longTerm = defaultMonths <= 0 || random.nextDouble() < cfg.getLongRate();
-        boolean expiring = !longTerm && random.nextDouble() < cfg.getExpiringRate();
+    private List<JsonNode> loadApplications(RoleSession session, Integer status, int pageSize) {
+        int size = Math.max(1, Math.min(pageSize, 100));
+        String path = "/charge/ybChronic/regListPage?pageNum=1&pageSize=" + size
+                + (status == null ? "" : "&regStatus=" + status);
+        CallResult r = http.get(path, session.token());
+        if (r.bizCode() != 200 || r.data() == null) {
+            noteFailure(session.realName(), "查慢特病申请", r.bizCode() + " " + r.message());
+            return List.of();
+        }
+        JsonNode records = r.data().path("records");
+        if (!records.isArray()) {
+            return List.of();
+        }
+        List<JsonNode> out = new ArrayList<>();
+        records.forEach(out::add);
+        return out;
+    }
 
-        LocalDate today = LocalDate.now();
-        LocalDate certifyDate;
-        LocalDate registerDate;
-        LocalDate validStart;
-        LocalDate validEnd = null;
-        if (expiring) {
-            // 待续备样本：有效期快到期，备案日期是过去（历史已备案、现在只剩十来天）
-            validEnd = today.plusDays(10 + random.nextInt(21));
-            validStart = validEnd.minusMonths(defaultMonths);
-            certifyDate = validStart.minusDays(random.nextInt(14));
-            registerDate = validStart;
-        } else {
-            // 当天窗口受理：今天备案、今天生效，诊断日期在前几天
-            certifyDate = today.minusDays(random.nextInt(11));
-            registerDate = today;
-            validStart = today;
-            if (!longTerm) {
-                validEnd = validStart.plusMonths(defaultMonths);
+    private int countSubmittedToday(RoleSession insurance) {
+        String prefix = LocalDate.now() + " ";
+        int count = 0;
+        for (JsonNode row : loadApplications(insurance, null, 100)) {
+            String submitTime = row.path("submitTime").asText("");
+            if (submitTime.startsWith(prefix) && isSeedApplication(row)) {
+                count++;
             }
         }
+        return count;
+    }
 
-        String icdCode = candidate.icdCode() == null || candidate.icdCode().isBlank()
-                ? catalog.path("icdCode").asText("") : candidate.icdCode();
-        String icdName = candidate.icdName() == null ? "" : candidate.icdName().trim();
-        String diagnosis = icdName.isBlank()
-                ? diseaseName + "（目录编码 " + catalog.path("icdCode").asText("") + "）"
-                : icdName + "（" + icdCode + "）";
+    private boolean isSeedApplication(JsonNode row) {
+        return row.path("remark").asText("").contains(SEED_TAG);
+    }
 
-        ObjectNode body = http.mapper().createObjectNode();
-        body.put("patientId", candidate.patientId());
-        body.put("patientName", candidate.patientName());
-        body.put("patientNo", candidate.patientNo());
-        if (candidate.medicalInsuranceNo() != null && !candidate.medicalInsuranceNo().isBlank()) {
-            body.put("medicalInsuranceNo", candidate.medicalInsuranceNo());
+    private boolean isDuplicateMessage(String message) {
+        if (message == null) {
+            return false;
         }
-        body.put("catalogId", catalog.path("id").asLong());
-        if (candidate.deptId() > 0) {
-            body.put("certifyDeptId", candidate.deptId());
-            if (candidate.deptName() != null) {
-                body.put("certifyDeptName", candidate.deptName());
-            }
-        }
-        if (candidate.doctorName() != null && !candidate.doctorName().isBlank()) {
-            body.put("certifyDoctorName", candidate.doctorName());
-        }
-        body.put("certifyDate", certifyDate.toString());
-        body.put("certifyBasis", diagnosis + "诊断明确，结合住院/门诊病历及检查结果，符合"
-                + diseaseName + "门诊慢特病备案条件。");
-        body.put("registerDeptName", "医保科");
-        body.put("registerDate", registerDate.toString());
-        body.put("validStart", validStart.toString());
-        if (validEnd != null) {
-            body.put("validEnd", validEnd.toString());
-        }
-        body.put("remark", "窗口受理并完成备案");
+        return message.contains("已有有效备案") || message.contains("已有待审核")
+                || message.contains("已有进行中的申请") || message.contains("重复");
+    }
 
-        CallResult r = http.post("/charge/ybChronic/regUpsert", session.token(), body.toString());
-        if (r.bizCode() == 200) {
-            String regNo = r.data().path("regNo").asText("");
-            bump("created");
-            createdTotal.increment();
-            noteRecent("created", session.realName(), regNo,
-                    candidate.patientName() + " / " + diseaseName + " / " + candidate.deptName(), true);
-            log.info("慢特病备案已生成：{} {}（{}，{}，有效期 {} ~ {}）",
-                    regNo, candidate.patientName(), diseaseName, diseaseCode, validStart,
-                    validEnd == null ? "长期" : validEnd);
-        } else if (r.bizCode() == 400 && r.message() != null && r.message().contains("已有有效备案")) {
-            noteRecent("skip", session.realName(), "-",
-                    candidate.patientName() + " / " + diseaseName + " 已有有效备案", true);
-            log.info("慢特病备案跳过：{} {} 已有有效备案", candidate.patientName(), diseaseName);
-        } else {
-            failedTotal.increment();
-            noteFailure(session.realName(), "备案 " + candidate.patientName() + " / " + diseaseName,
-                    r.bizCode() + " " + r.message());
-            log.warn("慢特病备案失败：{} / {} -> code={} {}", diseaseCode, candidate.patientName(),
-                    r.bizCode(), r.message());
-        }
+    private double clampRate(double rate) {
+        return Math.max(0, Math.min(1, rate));
     }
 
     private void resetDailyIfNeeded() {
@@ -295,7 +393,7 @@ public class ChronicRegService {
         }
     }
 
-    /** 只读运行态：给观察台/联调查看，不做写操作。 */
+    /** 只读运行态：给观察台/联调查看，不暴露启停或审核按钮。 */
     public synchronized Map<String, Object> status() {
         BizSimProperties.ChronicReg cfg = props.getChronicReg();
         Map<String, Object> m = new LinkedHashMap<>();
@@ -305,14 +403,21 @@ public class ChronicRegService {
         m.put("uptimeSec", Duration.between(startedAt, Instant.now()).getSeconds());
         m.put("maxPerDay", cfg.getMaxPerDay());
         m.put("maxNewPerRound", cfg.getMaxNewPerRound());
+        m.put("approvePerRound", cfg.getApprovePerRound());
         m.put("poolReady", poolReady());
         Map<String, Object> today = new LinkedHashMap<>();
         today.put("day", counterDate.toString());
-        today.put("created", todayCount.getOrDefault("created", 0));
+        today.put("applied", todayCount.getOrDefault("applied", 0));
+        today.put("approved", todayCount.getOrDefault("approved", 0));
+        today.put("rejected", todayCount.getOrDefault("rejected", 0));
         m.put("today", today);
         Map<String, Object> metrics = new LinkedHashMap<>();
-        metrics.put("createdTotal", createdTotal.sum());
+        metrics.put("appliedTotal", appliedTotal.sum());
+        metrics.put("approvedTotal", approvedTotal.sum());
+        metrics.put("rejectedTotal", rejectedTotal.sum());
         metrics.put("failedTotal", failedTotal.sum());
+        // 兼容旧观察台字段：createdTotal 只统计审核通过、真正形成待遇的申请。
+        metrics.put("createdTotal", approvedTotal.sum());
         m.put("metrics", metrics);
         m.put("recent", new ArrayList<>(recent));
         m.put("failures", new ArrayList<>(failures));

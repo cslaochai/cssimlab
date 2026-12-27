@@ -62,10 +62,11 @@ public final class HisDbDirectory {
         }
     }
 
-    /** 慢特病备案候选患者：真实住院诊断命中病种 ICD、且该病种当前没有有效备案。 */
+    /** 慢特病申请候选患者：真实住院诊断命中病种 ICD、且没有在途申请或有效待遇。 */
     public record ChronicCandidate(long patientId, String patientNo, String patientName,
                                    String medicalInsuranceNo, String icdCode, String icdName,
-                                   long deptId, String deptName, String doctorName) {
+                                   long deptId, String deptName, String doctorName,
+                                   LocalDate diagnoseDate) {
     }
 
     /** 带时间戳的查询结果：过期即重查，不做主动失效。 */
@@ -303,10 +304,10 @@ public final class HisDbDirectory {
     }
 
     /**
-     * 慢特病备案候选患者：按病种目录 ICD（支持 I10-I15 这种区间）去真实住院诊断里找，
-     * 排除该病种已有有效备案（或未过期）的人。
+     * 慢特病申请候选患者：按病种目录 ICD（支持 I10-I15 这种区间）去真实住院诊断里找，
+     * 排除已有待审核申请或有效待遇的人。
      *
-     * <p>直读只用于「找谁符合条件」：写备案仍然由服务走 HIS 的 regUpsert 接口。
+     * <p>直读只用于「找谁符合条件」：医生申请、医保审核仍走 HIS 的申请审批接口。
      */
     public List<ChronicCandidate> chronicCandidates(String icdCode, String diseaseCode, int limit) {
         if (!available() || icdCode == null || icdCode.isBlank()
@@ -345,6 +346,7 @@ public final class HisDbDirectory {
                        MAX(d.icd_code) AS icd_code, MAX(d.icd_name) AS icd_name,
                        a.dept_id, MAX(dep.dept_name) AS dept_name,
                        MAX(e.emp_name) AS doctor_name,
+                       MAX(DATE(d.create_time)) AS diagnose_date,
                        MAX(COALESCE(a.discharge_time, a.admit_time)) AS last_visit_time
                 FROM biz_inpatient_diagnosis d
                 JOIN biz_admission a ON a.admission_id = d.admission_id
@@ -357,7 +359,10 @@ public final class HisDbDirectory {
                   AND NOT EXISTS (
                     SELECT 1 FROM biz_yb_chronic_reg r
                     WHERE r.del_flag = 0 AND r.patient_id = p.id AND r.disease_code = ?
-                      AND r.reg_status = 1 AND (r.valid_end IS NULL OR r.valid_end >= CURDATE())
+                      AND (
+                        r.reg_status = 0
+                        OR (r.reg_status = 1 AND (r.valid_end IS NULL OR r.valid_end >= CURDATE()))
+                      )
                   )
                 GROUP BY p.id, p.patient_no, p.patient_name, p.medical_insurance_no, a.dept_id
                 ORDER BY (p.medical_insurance_no IS NOT NULL AND p.medical_insurance_no <> '') DESC,
@@ -381,7 +386,9 @@ public final class HisDbDirectory {
                             rs.getString("icd_name"),
                             rs.getLong("dept_id"),
                             rs.getString("dept_name"),
-                            rs.getString("doctor_name")));
+                            rs.getString("doctor_name"),
+                            rs.getDate("diagnose_date") == null ? null
+                                    : rs.getDate("diagnose_date").toLocalDate()));
                 }
             }
             return out;

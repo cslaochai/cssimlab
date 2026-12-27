@@ -764,6 +764,9 @@ public final class EmergencyActor {
      */
     private RoleSession doctorOf(Visit v) {
         RoleSession mine = pool.erDoctorByEmployeeId(v.doctorId);
+        if (mine == null && v.doctorId > 0) {
+            mine = pool.loginErDoctorByEmployeeId(v.doctorId, v.deptId);
+        }
         return mine != null ? mine : pool.oneForDept("erdoctor", v.deptId);
     }
 

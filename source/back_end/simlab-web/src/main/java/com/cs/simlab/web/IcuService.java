@@ -1307,24 +1307,35 @@ public class IcuService {
         return true;
     }
 
+    /**
+     * 收账单剩余应缴：出码 → chaipay 付款 → HIS 查单入账。
+     *
+     * <p>收不到钱就停下（不落现金、不替患者垫钱），由下一轮重收或收费台人工处理。
+     */
     private void collectRemainder(RoleSession cashier, long billId, String label,
                                   List<Map<String, Object>> actions) {
         BigDecimal remain = qrPayer.remainingDue(cashier, billId);
         if (remain == null || remain.signum() <= 0) {
             return;
         }
-        if (qrPayer.enabled()) {
-            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
-            if (qr.booked() || qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
-                return;
-            }
-            BigDecimal left = qrPayer.remainingDue(cashier, billId);
-            if (left != null) {
-                remain = left;
-            }
-            if (remain.signum() <= 0) {
-                return;
-            }
+        if (!qrPayer.enabled()) {
+            log.warn("ICU 后出院{}未收款：扫码通道未启用（biz-sim.chaipay.enabled=false）", label);
+            return;
+        }
+        ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+        if (qr.booked() || qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+            return;
+        }
+        BigDecimal left = qrPayer.remainingDue(cashier, billId);
+        if (left != null) {
+            remain = left;
+        }
+        if (remain.signum() <= 0) {
+            return;
+        }
+        if (!qrPayer.cashFallback()) {
+            log.warn("ICU 后出院{}扫码收款未完成：{}（不落现金）", label, qr.reason());
+            return;
         }
         CallResult p = qrPayer.payCash(cashier, billId, remain);
         if (p.bizCode() != 200) {

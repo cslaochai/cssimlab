@@ -72,6 +72,7 @@ public final class InfusionRunner {
     private final JsonHttp http;
     private final MasterDataService master;
     private final RolePool pool;
+    private final ChaipayPayer qrPayer;
     private final BizSimProperties.Infusion cfg;
     /** 固定种子：主药挑选、皮试阳性/中途取消/不良反应抽签可复现（0 = 每次不同）。 */
     private final java.util.Random random;
@@ -98,6 +99,7 @@ public final class InfusionRunner {
         this.master = master;
         this.pool = pool;
         this.cfg = props.getInfusion();
+        this.qrPayer = new ChaipayPayer(props, http, null);
         this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x7E2A91C3L);
     }
 
@@ -1138,15 +1140,23 @@ public final class InfusionRunner {
             steps.add(new Step(stepName, true, 200, "账单应缴为 0", 0));
             return true;
         }
-        ObjectNode pay = http.mapper().createObjectNode();
-        pay.put("billId", billId);
-        pay.put("sourceType", 1);
-        pay.put("requestId", java.util.UUID.randomUUID().toString());
-        ObjectNode item = pay.putArray("items").addObject();
-        item.put("payMethod", 1);
-        item.put("amount", payable);
-        CallResult paid = call(stepName, "/charge/settlementBill/pay", cashier, pay, steps);
-        return ok(paid);
+        // 患者自己扫码付：HIS 出码 → chaipay 买家付款 → HIS 查单入账。
+        // 收不到钱就停在这步，不替患者打现金流水（那等于收费员垫钱，账上已收但钱没进来）。
+        if (!qrPayer.enabled()) {
+            steps.add(new Step(stepName, false, 200, "扫码收款通道未启用（biz-sim.chaipay.enabled=false）", 0));
+            return false;
+        }
+        ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+        steps.add(new Step(stepName, qr.booked(), 200,
+                qr.booked() ? "chaipay 扫码实收 " + payable : qr.reason(), 0));
+        if (qr.booked()) {
+            return true;
+        }
+        if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+            // 钱已进 chaipay、HIS 还没落账：留待查单补齐，不能再收一次
+            steps.add(new Step(stepName + "·待落账", false, 200, "扫码已实收但 HIS 未落账：" + qr.payNo(), 0));
+        }
+        return false;
     }
 
     private long findUnpaidBill(RoleSession cashier, long encounterId) {

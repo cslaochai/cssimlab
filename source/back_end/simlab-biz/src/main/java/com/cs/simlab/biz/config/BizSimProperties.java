@@ -121,6 +121,9 @@ public class BizSimProperties {
     /** 医技岗在岗：检验/检查/病理/超声/康复等医技科室按定额补医技在岗班（岗位出勤通道）。 */
     private DutyDoctor dutyTech = new DutyDoctor();
 
+    /** 行政/前台岗在岗：体检中心前台导诊等行政窗口岗按定额补在岗班（岗位出勤通道）。 */
+    private DutyDoctor dutyAdmin = new DutyDoctor();
+
     /** 住院在院状态机：跨轮次推进在院患者，阶段上下文落仿真留痕库，HIS 实况每轮回读对账。 */
     private InpatientWard inpatientWard = new InpatientWard();
 
@@ -242,6 +245,14 @@ public class BizSimProperties {
         this.dutyTech = dutyTech;
     }
 
+    public DutyDoctor getDutyAdmin() {
+        return dutyAdmin;
+    }
+
+    public void setDutyAdmin(DutyDoctor dutyAdmin) {
+        this.dutyAdmin = dutyAdmin;
+    }
+
     public DutyRoster getDutyRoster() {
         return dutyRoster;
     }
@@ -309,7 +320,7 @@ public class BizSimProperties {
         this.transfer = transfer;
     }
 
-    /** 门诊慢特病备案：医保经办按天滚动受理，每天少量几条，走 HIS 真实备案接口。 */
+    /** 门诊慢特病申请审批仿真：医生按日申请，医保岗审核登记。 */
     private ChronicReg chronicReg = new ChronicReg();
 
     public ChronicReg getChronicReg() {
@@ -438,19 +449,25 @@ public class BizSimProperties {
     }
 
     /**
-     * 扫码收款：门诊缴费按 pay-ratio 抽一部分走「收费台出码 → chaipay 建单 → 买家付款 →
-     * 异步通知/查单入账」，剩余仍按现金收款——两种收款方式并存才是真实收费台的样子。
-     * 住院中途结算与出院结算（医保分账后的个人自付差额）默认一律先走扫码。
+     * 扫码收款：收费台出码 → chaipay 建单 → 买家扫码付款 → 异步通知/查单入账。
+     *
+     * <p>HIS 里所有缴费（门诊挂号费、结诊处方费、住院中途结算与出院自付差额）一律走这条链路，
+     * 不抽签、不混现金：钱要真进 chaipay 平台，商户中心看得到这笔交易，本地账单才算已收。
+     * 缴费是患者自己的动作，仿真器只负责把「扫码」这一步做出来。
      */
     public static class Chaipay {
-        /** 关掉就是纯现金收费，chaipay 侧不会有交易。 */
+        /** 关掉等于停止缴费动作（不会退回现金）——收款只有真实扫码一条路。 */
         private boolean enabled = true;
         /** chaipay 开放网关根地址（不含尾部斜杠）。 */
         private String gatewayUrl = "http://localhost:8099/openapi/chaipay";
-        /** 门诊缴费走扫码的比例（0~1），扫码为主、现金兜底。 */
-        private double payRatio = 0.85;
         /** 出码后等 HIS 落账的轮询次数，每次间隔 400ms；默认盖过 HIS 的 5 秒查单节流。 */
         private int pollTimes = 15;
+        /**
+         * 扫码链路不可用时是否允许打现金流水兜底（默认 false，不打开）。
+         * 打开等于收费员替患者垫钱：账单显示已收、钱其实没进来，
+         * 医保对账里「本地已收、渠道无此单」那批假差异就是这么产生的。
+         */
+        private boolean cashFallback = false;
 
         public boolean isEnabled() {
             return enabled;
@@ -468,12 +485,12 @@ public class BizSimProperties {
             this.gatewayUrl = gatewayUrl;
         }
 
-        public double getPayRatio() {
-            return payRatio;
+        public boolean isCashFallback() {
+            return cashFallback;
         }
 
-        public void setPayRatio(double payRatio) {
-            this.payRatio = payRatio;
+        public void setCashFallback(boolean cashFallback) {
+            this.cashFallback = cashFallback;
         }
 
         public int getPollTimes() {
@@ -1008,6 +1025,19 @@ public class BizSimProperties {
         /** 同一份草稿办理失败后的冷却（分钟）：别每轮都撞同一个报错。 */
         private int draftWatchCooldownMinutes = 30;
 
+        /** 就诊超时接管开关：叫号后超过阈值仍挂「就诊中」的中断单，由仿真补科室对口病历强结诊。 */
+        private boolean staleConsultWatch = true;
+        /** 就诊超时阈值（分钟）：必须大于问诊 dwell 上限（20 分钟），避免抢正常刚看完的单。 */
+        private int staleConsultMinutes = 25;
+        /** 超时接管扫描间隔（分钟）。 */
+        private int staleWatchIntervalMinutes = 1;
+        /** 一轮最多强结诊几张：限量消化，避免重启瞬间批量生成病历。 */
+        private int staleWatchMaxPerSweep = 5;
+        /** 同一张单接管失败后的冷却（分钟）。 */
+        private int staleWatchCooldownMinutes = 30;
+        /** 是否接管本进程启动前就已滞留的历史单；false 时只处理启动后新产生的超时单。 */
+        private boolean staleHandleBacklog = true;
+
         /**
          * 危急值闭环办理：每轮把 HIS 里待接收/已接收未处置的危急值捞出来，由池内临床持权账号真实调
          * 接收与处置接口闭环，待办闭环由 HIS 落账。观察台只读，不暴露手动按钮。
@@ -1494,6 +1524,30 @@ public class BizSimProperties {
         public int getDraftWatchCooldownMinutes() { return draftWatchCooldownMinutes; }
 
         public void setDraftWatchCooldownMinutes(int draftWatchCooldownMinutes) { this.draftWatchCooldownMinutes = draftWatchCooldownMinutes; }
+
+        public boolean isStaleConsultWatch() { return staleConsultWatch; }
+
+        public void setStaleConsultWatch(boolean staleConsultWatch) { this.staleConsultWatch = staleConsultWatch; }
+
+        public int getStaleConsultMinutes() { return staleConsultMinutes; }
+
+        public void setStaleConsultMinutes(int staleConsultMinutes) { this.staleConsultMinutes = staleConsultMinutes; }
+
+        public int getStaleWatchIntervalMinutes() { return staleWatchIntervalMinutes; }
+
+        public void setStaleWatchIntervalMinutes(int staleWatchIntervalMinutes) { this.staleWatchIntervalMinutes = staleWatchIntervalMinutes; }
+
+        public int getStaleWatchMaxPerSweep() { return staleWatchMaxPerSweep; }
+
+        public void setStaleWatchMaxPerSweep(int staleWatchMaxPerSweep) { this.staleWatchMaxPerSweep = staleWatchMaxPerSweep; }
+
+        public int getStaleWatchCooldownMinutes() { return staleWatchCooldownMinutes; }
+
+        public void setStaleWatchCooldownMinutes(int staleWatchCooldownMinutes) { this.staleWatchCooldownMinutes = staleWatchCooldownMinutes; }
+
+        public boolean isStaleHandleBacklog() { return staleHandleBacklog; }
+
+        public void setStaleHandleBacklog(boolean staleHandleBacklog) { this.staleHandleBacklog = staleHandleBacklog; }
 
         public boolean isCriticalValueWatch() { return criticalValueWatch; }
 
@@ -3299,10 +3353,10 @@ public class BizSimProperties {
      * 按天滚动造数：每天补够日配额，单张单子走完「发起 → 等人工耗时 → 接收/撤销」。
      */
     /**
-     * 门诊慢特病备案：医保经办按天滚动受理，每天少量几条，走 HIS 真实备案接口。
+     * 门诊慢特病申请审批仿真：医生按日发起申请，医保岗滚动审核。
      *
-     * <p>慢特病备案是窗口按天受理的业务，不是一次铺满全量：每天补够日配额，
-     * 从真实住院诊断里按病种 ICD 找未备案患者，由医保结算员岗位（10027）提交。
+     * <p>日常节拍不直接写有效待遇：医生会话调 doctorApplySubmit 产生待审核单，
+     * 医保会话调 applyApprove/applyReject 完成院内审核与登记。
      */
     public static class ChronicReg {
         /** 总开关。 */
@@ -3315,13 +3369,15 @@ public class BizSimProperties {
         private int firstDelaySeconds = 90;
         /** 岗位池未就绪时的追问间隔（秒）。 */
         private int poolPollSeconds = 20;
-        /** 每天最多备案几条（自然日重置）。 */
+        /** 每天最多新提交几条医生申请（自然日重置）。 */
         private int maxPerDay = 3;
-        /** 单轮最多新备案几条（滚动补量）。 */
+        /** 单轮最多新提交几条申请（滚动补量）。 */
         private int maxNewPerRound = 1;
-        /** 有期限的备案里「临近到期、待续备」占比（给续备提醒造样本）。 */
-        private double expiringRate = 0.20;
-        /** 默认有期限的病种里按长期备案的比例。 */
+        /** 单轮最多审核多少张仿真待审核申请。 */
+        private int approvePerRound = 5;
+        /** 审核中驳回比例：材料不足或不符合准入，少量驳回。 */
+        private double rejectRate = 0.08;
+        /** 长期待遇比例；病种目录未给有效期月数时始终按长期处理。 */
         private double longRate = 0.15;
         /** 会话最长空闲（分钟）：超过先重登再提交。 */
         private int tokenRefreshMinutes = 20;
@@ -3340,8 +3396,10 @@ public class BizSimProperties {
         public void setMaxPerDay(int maxPerDay) { this.maxPerDay = maxPerDay; }
         public int getMaxNewPerRound() { return maxNewPerRound; }
         public void setMaxNewPerRound(int maxNewPerRound) { this.maxNewPerRound = maxNewPerRound; }
-        public double getExpiringRate() { return expiringRate; }
-        public void setExpiringRate(double expiringRate) { this.expiringRate = expiringRate; }
+        public int getApprovePerRound() { return approvePerRound; }
+        public void setApprovePerRound(int approvePerRound) { this.approvePerRound = approvePerRound; }
+        public double getRejectRate() { return rejectRate; }
+        public void setRejectRate(double rejectRate) { this.rejectRate = rejectRate; }
         public double getLongRate() { return longRate; }
         public void setLongRate(double longRate) { this.longRate = longRate; }
         public int getTokenRefreshMinutes() { return tokenRefreshMinutes; }

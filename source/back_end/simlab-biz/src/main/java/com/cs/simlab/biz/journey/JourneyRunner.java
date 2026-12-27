@@ -69,8 +69,7 @@ public final class JourneyRunner {
      * key=员工ID；static 保证 reinit 重建 Runner 后仍互斥。虚拟线程下用 ReentrantLock，
      * 不在候诊 dwell 期间持锁（候诊不占医生），结诊提交完成即释放（缴费/发药不占医生）。
      */
-    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock> DOCTOR_CONSULT_LOCKS =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    // 医生级接诊锁统一收到 OpdConsultLocks：超时接管 sweep 用 tryLock 与正常接诊互斥。
 
     public JourneyRunner(BizSimProperties props, JsonHttp http, MasterDataService master,
                          RolePool pool, MetricsRegistry metrics, MssInsuranceClient insurance) {
@@ -379,10 +378,7 @@ public final class JourneyRunner {
 
         // 同一医生串行接诊：拿到该医生的接诊锁后才叫号，问诊+结诊完成才放行下一位。
         // 锁等待发生在候诊 dwell 之后，相当于患者在诊室门口排队，不占用医生问诊时间。
-        java.util.concurrent.locks.ReentrantLock consultLock =
-                DOCTOR_CONSULT_LOCKS.computeIfAbsent(
-                        String.valueOf(doctor.employeeId()), k -> new java.util.concurrent.locks.ReentrantLock());
-        consultLock.lock();
+        OpdConsultLocks.lock(doctor.employeeId());
         try {
             ObjectNode callBody = http.mapper().createObjectNode();
             callBody.put("queueId", s.queueId);
@@ -418,7 +414,7 @@ public final class JourneyRunner {
             s.recordId = parseLong(submitted.data().asText(""), 0);
             s.stage = "结诊";
         } finally {
-            consultLock.unlock();
+            OpdConsultLocks.unlock(doctor.employeeId());
         }
 
         // ⑧ 缴诊疗费
@@ -920,27 +916,33 @@ public final class JourneyRunner {
             lastPayReason = "NO_FEE:账单已结清（医保个账已扣）";
             return true;
         }
-        // 扫码收款：收费台出码 → chaipay 建单 → 买家付款 → HIS 收异步通知/查单入账。
-        // 抽中但链路没通时退回收现金——chaipay 掉线不该把整条门诊动线判死。
-        if (qrPayer.enabled() && random.nextDouble() < props.getChaipay().getPayRatio()) {
-            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
-            if (qr.booked()) {
-                return true;
-            }
-            lastPayReason = qr.reason();
-            // 钱已经被 chaipay 收走、只是 HIS 没落账：绝不能再补收一笔现金，否则同一张账收两次
-            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
-                lastPayReason = "扫码已实收但 HIS 未落账：" + lastPayReason;
-                return false;
-            }
-            // 回读账单：扫码出码阶段可能已有别的入账，按剩余额收
-            BigDecimal left = qrPayer.remainingDue(cashier, billId);
-            if (left != null && left.signum() <= 0) {
-                return true;
-            }
-            if (left != null) {
-                payNow = left;
-            }
+        // 收款只有一条路：收费台出码 → chaipay 建单 → 患者扫码付款 → HIS 查单入账。
+        // 钱没到账就不许往下走：既不判已缴，也不替患者打一笔现金把账单洗成「已收」。
+        if (!qrPayer.enabled()) {
+            lastPayReason = "扫码收款通道未启用（biz-sim.chaipay.enabled=false），本单未收款";
+            return false;
+        }
+        ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
+        if (qr.booked()) {
+            return true;
+        }
+        lastPayReason = qr.reason();
+        // 钱已经被 chaipay 收走、只是 HIS 没落账：绝不能再补收一笔现金，否则同一张账收两次
+        if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+            lastPayReason = "扫码已实收但 HIS 未落账：" + lastPayReason;
+            return false;
+        }
+        // 回读账单：出码阶段可能已有别的入账（比如异步回调先到了），按剩余额判
+        BigDecimal left = qrPayer.remainingDue(cashier, billId);
+        if (left != null && left.signum() <= 0) {
+            return true;
+        }
+        if (!qrPayer.cashFallback()) {
+            lastPayReason = "扫码收款未完成（" + lastPayReason + "），本单不落现金，留给下一次重收";
+            return false;
+        }
+        if (left != null) {
+            payNow = left;
         }
         ObjectNode pay = http.mapper().createObjectNode();
         pay.put("billId", billId);
@@ -953,6 +955,68 @@ public final class JourneyRunner {
         if (!ok(paid)) {
             lastPayReason = "收款失败：" + paid.message();
             return false;
+        }
+        // 一次就诊常同时挂着两张单（挂号费 + 结诊处方费），收费窗口是「一次收清本次就诊」。
+        // 只付刚查到那一张，另一张会永远停在待支付：本地账单挂账、医保侧已结算，
+        // 对账台账里每天几百条「本地未销账」就是这么来的。
+        return payRestOfVisit(cashier, encounterId);
+    }
+
+    /**
+     * 收清本次就诊剩余待付账单（只收已出账的单，不在这里补出账）。
+     *
+     * <p>同一张单最多收一次：收完仍有余额说明是部分支付或数据异常，留给收费台人工看，
+     * 在动线里死循环收款只会把整条仿真卡住。
+     */
+    private boolean payRestOfVisit(RoleSession cashier, long encounterId) {
+        Set<Long> touched = new HashSet<>();
+        for (int round = 0; round < 4; round++) {
+            long next = findUnpaidBill(cashier, encounterId);
+            if (next <= 0 || !touched.add(next)) {
+                return true;
+            }
+            CallResult detail = http.get("/charge/settlementBill/getDetailById?id=" + next, cashier.token());
+            if (!ok(detail)) {
+                lastPayReason = "取账单详情失败：" + detail.message();
+                return false;
+            }
+            BigDecimal due = new BigDecimal(detail.data().path("payableAmount").asText("0"))
+                    .subtract(new BigDecimal(detail.data().path("paidAmount").asText("0")))
+                    .add(new BigDecimal(detail.data().path("refundAmount").asText("0")));
+            if (due.signum() <= 0) {
+                continue;
+            }
+            // 与主收银同口径：患者自己扫码付，收不到钱就整单失败重来，不落现金。
+            // 这里以前一律打现金流水，等于收费员替患者垫钱，账上「已收」但钱没进来。
+            if (!qrPayer.enabled()) {
+                lastPayReason = "扫码收款通道未启用（biz-sim.chaipay.enabled=false），账单 " + next + " 未收款";
+                return false;
+            }
+            ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, next);
+            if (qr.booked()) {
+                continue;
+            }
+            lastPayReason = qr.reason();
+            if (qr.status() == ChaipayPayer.Status.PAID_UNBOOKED) {
+                lastPayReason = "扫码已实收但 HIS 未落账：" + lastPayReason;
+                return false;
+            }
+            if (!qrPayer.cashFallback()) {
+                lastPayReason = "账单 " + next + " 扫码收款未完成（" + lastPayReason + "），不落现金";
+                return false;
+            }
+            ObjectNode pay = http.mapper().createObjectNode();
+            pay.put("billId", next);
+            pay.put("sourceType", 1);
+            pay.put("requestId", UUID.randomUUID().toString());
+            ObjectNode item = pay.putArray("items").addObject();
+            item.put("payMethod", 1);
+            item.put("amount", due);
+            CallResult payRes = call("收款", "/charge/settlementBill/pay", cashier, pay);
+            if (!ok(payRes)) {
+                lastPayReason = "收款失败：" + payRes.message();
+                return false;
+            }
         }
         return true;
     }

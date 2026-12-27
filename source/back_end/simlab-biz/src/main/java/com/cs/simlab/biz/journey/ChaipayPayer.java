@@ -53,6 +53,17 @@ public final class ChaipayPayer {
     }
 
     /**
+     * 扫码链路没走通时是否允许打现金流水（默认不允许）。
+     *
+     * <p>不允许时调用方必须把这次缴费判失败：没收到钱就不能推进业务，
+     * 更不能由收费员替患者垫一笔现金把账单洗成已收。
+     */
+    public boolean cashFallback() {
+        BizSimProperties.Chaipay cfg = props.getChaipay();
+        return cfg != null && cfg.isCashFallback();
+    }
+
+    /**
      * 付一张 HIS 结算账单：出码 → chaipay 买家付款 → 轮询 HIS 落账。
      *
      * <p>用商户订单号（HIS 的 payNo = chaipay 的 out_trade_no）对齐，不依赖平台交易号；

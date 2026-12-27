@@ -372,9 +372,13 @@ public final class JourneyRunner {
         // 处方方案与检查开关只是本地准备（不推进接诊状态），放锁外算以缩短持锁时间；
         // plans/doInspection 在结诊后的发药、检查段还要用，作用域必须覆盖整个方法。
         RoleSession admin = pool.one("admin");
-        List<PrescriptionPlan> plans = planPrescriptions(admin, pharmacist, slot.deptName());
+        boolean dentalVisit = DentalJourneyPlanner.isDental(slot.deptName());
+        List<PrescriptionPlan> plans = planPrescriptions(admin, pharmacist, slot.deptName(), visit.diagnosis());
         // 产科、产前诊断不做常规胸片：放射线对胎儿，检查段整段跳过（不是失败）
         boolean doInspection = withInspection && profile.inspectionAllowed();
+        List<MasterDataService.PriceItem> labItems = withLab ? pickLabItems(profile, visit) : List.of();
+        List<MasterDataService.PriceItem> inspectionItems =
+                doInspection ? pickInspectionItems(profile, visit) : List.of();
 
         // 同一医生串行接诊：拿到该医生的接诊锁后才叫号，问诊+结诊完成才放行下一位。
         // 锁等待发生在候诊 dwell 之后，相当于患者在诊室门口排队，不占用医生问诊时间。
@@ -395,7 +399,7 @@ public final class JourneyRunner {
             // ⑦ 病历 + 处方（+ 检查/检验申请），一次结诊
             // 处方按真实目录随机开：张数 0~2 张、每张 1~3 味、西药/中成药按科室倾斜。
             // 以前全院共用一味维生素C片，HIS 里看着就像"所有人都没开处方"。
-            ObjectNode rec = recordBody(s, slot, plans, withLab, doInspection, profile, visit);
+            ObjectNode rec = recordBody(s, slot, plans, labItems, inspectionItems, profile, visit);
             CallResult submitted = submitRecord(doctor, rec);
             if (!ok(submitted) && submitted.message() != null && submitted.message().contains("库存不足")) {
                 // 库存页看到的可用量与开方锁库用的是同一件事的两套口径（库存列表含停用/临期批次，
@@ -417,6 +421,12 @@ public final class JourneyRunner {
             OpdConsultLocks.unlock(doctor.employeeId());
         }
 
+        Long dentalExamId = null;
+        if (dentalVisit) {
+            dentalExamId = createDentalExam(doctor, s, visit.diagnosis());
+            createDentalTreatments(doctor, s, visit.diagnosis(), dentalExamId);
+        }
+
         // ⑧ 缴诊疗费
         if (!payEncounter(cashier, s.registId, 0, 2, insured)) {
             // 0 元单（只开了不收钱的处置）不算失败
@@ -425,6 +435,10 @@ public final class JourneyRunner {
             }
         }
         s.stage = "缴费";
+
+        if (dentalVisit) {
+            executeDentalTreatments(doctor, s);
+        }
 
         // 去药房窗口排队取药
         dwell("wait-pharmacy");
@@ -467,7 +481,7 @@ public final class JourneyRunner {
         }
 
         // ⑩ 检验出报告
-        if (withLab && lab != null) {
+        if (withLab && lab != null && !labItems.isEmpty()) {
             // 报告医师与审核医师必须是两个人（HIS 硬校验），审核人从同岗位另取一位
             String labErr = signed ? runLaboratory(lab, pickLabAuditors(lab), s)
                     : skipStep(s, "检验", "跳过：无签结诊不记检验费，申请单不会转检验记录");
@@ -478,7 +492,7 @@ public final class JourneyRunner {
         }
 
         // ⑪ 检查执行与审核
-        if (doInspection && inspection != null) {
+        if (doInspection && inspection != null && !inspectionItems.isEmpty()) {
             String insErr = signed ? runInspection(inspection, pool.one("radiodoc"), pool.one("radioaudit"), s)
                     : skipStep(s, "检查", "跳过：无签结诊不记检查费，申请单不会转执行单");
             if (insErr != null) {
@@ -532,7 +546,8 @@ public final class JourneyRunner {
      * 数据能跑通，但演示时被临床的人看一眼就问「这谁编的」。
      */
     private ObjectNode recordBody(VisitSession s, SlotInfo slot, List<PrescriptionPlan> plans,
-                                  boolean withLab, boolean withInspection,
+                                  List<MasterDataService.PriceItem> labItems,
+                                  List<MasterDataService.PriceItem> inspectionItems,
                                   DeptProfile profile, DeptProfile.Visit visit) {
         ObjectNode b = http.mapper().createObjectNode();
         b.put("patientId", s.patientId);
@@ -562,7 +577,10 @@ public final class JourneyRunner {
         b.put("diagnosisCode", s.diagnosisCode);
         // 诊断名与诊断正文同源：只有名称没有编码的病历，质控会按 C06 扣分，DRG 也入不了组
         b.put("diagnosisName", s.diagnosisName);
-        b.put("treatmentPlan", profile.plan());
+        boolean dentalRecord = DentalJourneyPlanner.isDental(profile.dept());
+        b.put("treatmentPlan", dentalRecord
+                ? DentalJourneyPlanner.treatmentPlan(visit.diagnosis())
+                : profile.plan());
         b.put("operationType", 2);
         b.put("pin", props.getJourney().getSignPin());
 
@@ -587,33 +605,55 @@ public final class JourneyRunner {
                 }
             }
         }
-        if (withLab) {
+        if (!labItems.isEmpty()) {
             ArrayNode arr = b.putArray("laboratoryApplies");
-            for (MasterDataService.PriceItem item : pickLabItems()) {
+            for (MasterDataService.PriceItem item : labItems) {
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
                 it.put("itemName", item.name());
                 it.put("specimenType", specimenOf(item.name()));
-                it.put("purpose", profile.labPurpose());
+                it.put("purpose", dentalRecord
+                        ? DentalJourneyPlanner.labPurpose(visit.diagnosis())
+                        : profile.labPurpose());
                 it.put("clinicalDiagnosis", s.diagnosis);
                 it.put("isFasting", isFastingOf(item.name()));
                 it.put("isEmergency", 0);
             }
         }
-        if (withInspection) {
+        if (!inspectionItems.isEmpty()) {
             ArrayNode arr = b.putArray("inspectionApplies");
-            for (MasterDataService.PriceItem item : pickInspectionItems()) {
+            for (MasterDataService.PriceItem item : inspectionItems) {
                 ObjectNode it = arr.addObject();
                 it.put("itemId", item.id());
                 it.put("itemName", item.name());
                 // 部位跟着选中的项目走，别写「腹部」却开了胸片
                 it.put("bodyPart", bodyPartOf(item.name()));
-                it.put("purpose", profile.inspectionPurpose());
+                it.put("purpose", dentalRecord
+                        ? DentalJourneyPlanner.inspectionPurpose(visit.diagnosis())
+                        : profile.inspectionPurpose());
                 it.put("clinicalDiagnosis", s.diagnosis);
                 it.put("isEmergency", 0);
             }
         }
         return b;
+    }
+
+    private List<MasterDataService.PriceItem> pickLabItems(DeptProfile profile,
+                                                            DeptProfile.Visit visit) {
+        if (DentalJourneyPlanner.isDental(profile.dept())) {
+            return DentalJourneyPlanner.labs(visit.diagnosis(),
+                    master.labPool(pool.one("admin")));
+        }
+        return pickLabItems();
+    }
+
+    private List<MasterDataService.PriceItem> pickInspectionItems(DeptProfile profile,
+                                                                   DeptProfile.Visit visit) {
+        if (DentalJourneyPlanner.isDental(profile.dept())) {
+            return DentalJourneyPlanner.inspections(visit.diagnosis(),
+                    master.inspectionPool(pool.one("admin")));
+        }
+        return pickInspectionItems();
     }
 
     /**
@@ -724,6 +764,7 @@ public final class JourneyRunner {
                 {"腹", "腹部"}, {"肝胆", "腹部"}, {"脾", "腹部"}, {"胰", "腹部"}, {"肾", "腹部"},
                 {"颅", "颅脑"}, {"脑", "颅脑"}, {"头", "颅脑"},
                 {"颈", "颈部"}, {"甲状腺", "颈部"}, {"喉", "颈部"},
+                {"牙", "口腔颌面部"}, {"口腔", "口腔颌面部"}, {"颌", "口腔颌面部"},
                 {"乳腺", "乳腺"}, {"盆腔", "盆腔"}, {"子宫", "盆腔"}, {"前列腺", "盆腔"},
                 {"脊柱", "脊柱"}, {"腰", "脊柱"}, {"骨", "四肢"}, {"关节", "四肢"}, {"膝", "四肢"},
         };
@@ -743,9 +784,24 @@ public final class JourneyRunner {
      *
      * @return [检查方法, 检查所见, 检查结论, 报告正文]
      */
-    private String[] inspectionNarrative(String itemName) {
+    private String[] inspectionNarrative(String itemName, String diagnosis) {
         String method = itemName == null || itemName.isBlank() ? "胸部正位 DR" : itemName;
         String part = bodyPartOf(method);
+        if (DentalJourneyPlanner.isDental(part) || method.contains("牙") || method.contains("颌")) {
+            String finding;
+            String conclusion;
+            if (diagnosis != null && diagnosis.contains("牙周炎")) {
+                finding = "牙槽骨可见不同程度水平吸收，牙周膜间隙稍增宽，未见明显颌骨占位性病变";
+                conclusion = "牙周炎影像学表现，建议结合临床行牙周基础治疗";
+            } else if (diagnosis != null && (diagnosis.contains("牙髓炎") || diagnosis.contains("根尖周"))) {
+                finding = "患牙牙体硬组织低密度影近髓腔，根尖周可见低密度影，牙周膜间隙增宽";
+                conclusion = "患牙牙体牙髓及根尖周炎性改变，建议根管治疗";
+            } else {
+                finding = "牙列及颌骨形态未见明显异常，未见明确骨折、占位或根尖周低密度影";
+                conclusion = "口腔颌面部影像未见明显异常";
+            }
+            return new String[]{method, finding, conclusion, "影像所见：" + finding + "。\n结论：" + conclusion + "。"};
+        }
         if (method.contains("心电")) {
             String finding = "窦性心律，心率 76 次/分，各导联未见明显 ST-T 改变";
             return new String[]{method, finding, "窦性心律，未见明显异常",
@@ -818,6 +874,151 @@ public final class JourneyRunner {
      * <p>billType 只是兜底路径用：挂号时后端可能已经出好账单（billId 随挂号返回），
      * 这种情况下直接付那张单，不再重复结算。
      */
+    private Long createDentalExam(RoleSession doctor, VisitSession s, String diagnosis) {
+        ObjectNode body = http.mapper().createObjectNode();
+        body.put("patientId", s.patientId);
+        body.put("patientNo", s.patientNo);
+        body.put("patientName", s.patientName);
+        body.put("registId", s.registId);
+        body.put("deptId", s.deptId);
+        body.put("deptName", s.deptName);
+        body.put("doctorId", s.doctorId);
+        body.put("doctorName", s.doctorName);
+        body.put("dentition", 1);
+        body.put("examTime", java.time.LocalDateTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        body.put("status", 1);
+        body.put("remark", DentalJourneyPlanner.examRemark(diagnosis));
+        ArrayNode teeth = body.putArray("teeth");
+        for (DentalJourneyPlanner.ToothMark mark : DentalJourneyPlanner.examTeeth(s.registId, diagnosis)) {
+            ObjectNode tooth = teeth.addObject();
+            tooth.put("toothCode", mark.toothCode());
+            tooth.put("status", mark.status());
+            tooth.put("note", mark.note());
+        }
+        CallResult result = postJson("口腔检查单", "/dental/upsert", doctor, body);
+        if (!ok(result) || result.data() == null) {
+            log.warn("口腔检查单生成失败（挂号 {}）：{}", s.registId, result.message());
+            return null;
+        }
+        JsonNode data = result.data();
+        long id = data.isNumber() ? data.asLong() : data.path("id").asLong(0);
+        return id > 0 ? id : null;
+    }
+
+    private void createDentalTreatments(RoleSession doctor, VisitSession s, String diagnosis,
+                                        Long dentalExamId) {
+        CallResult itemResult = http.get(
+                "/emr/treatment/item/selectList?stationKind=9&keyword=TRD&limit=200", doctor.token());
+        if (!ok(itemResult) || itemResult.data() == null || !itemResult.data().isArray()) {
+            log.warn("口腔处置项目目录查询失败（挂号 {}）：{}", s.registId, itemResult.message());
+            return;
+        }
+        for (DentalJourneyPlanner.ChairProcedure plan :
+                DentalJourneyPlanner.procedures(s.registId, diagnosis)) {
+            long itemId = 0;
+            for (JsonNode item : itemResult.data()) {
+                if (plan.itemCode().equals(item.path("itemCode").asText())) {
+                    itemId = item.path("id").asLong(0);
+                    break;
+                }
+            }
+            if (itemId <= 0) {
+                log.warn("口腔处置项目 {} 未配置，跳过（挂号 {}）", plan.itemCode(), s.registId);
+                continue;
+            }
+            ObjectNode body = http.mapper().createObjectNode();
+            body.put("registId", s.registId);
+            body.put("treatmentItemId", itemId);
+            body.put("totalTimes", 1);
+            body.put("intervalDays", 1);
+            body.put("startDate", java.time.LocalDate.now().toString());
+            if (dentalExamId != null) {
+                body.put("dentalExamId", dentalExamId);
+            }
+            body.put("toothCodes", plan.toothCodes());
+            body.put("toothSurface", plan.toothSurface());
+            body.put("bodyPart", plan.bodyPart());
+            body.put("diagnosis", diagnosis);
+            body.put("remark", "SIM_SEED 仿真口腔椅旁处置");
+            CallResult result = call("口腔处置开单", "/emr/treatment/applyUpsert", doctor, body);
+            if (!ok(result)) {
+                log.warn("口腔处置单生成失败（{}，挂号 {}）：{}",
+                        plan.itemCode(), s.registId, result.message());
+            }
+        }
+    }
+
+    private void executeDentalTreatments(RoleSession doctor, VisitSession s) {
+        List<JsonNode> applies = waitPaidDentalApplies(doctor, s);
+        for (JsonNode apply : applies) {
+            long applyId = apply.path("applyId").asLong(apply.path("id").asLong(0));
+            if (applyId <= 0 || apply.path("applyStatus").asInt(0) != 0) {
+                continue;
+            }
+            CallResult detail = http.get(
+                    "/emr/treatment/getDetailById?applyId=" + applyId, doctor.token());
+            if (!ok(detail) || detail.data() == null) {
+                continue;
+            }
+            JsonNode execList = detail.data().path("execList");
+            if (!execList.isArray()) {
+                continue;
+            }
+            for (JsonNode exec : execList) {
+                long recordId = exec.path("recordId").asLong(exec.path("id").asLong(0));
+                if (recordId <= 0 || exec.path("recordStatus").asInt(0) != 0) {
+                    continue;
+                }
+                ObjectNode body = http.mapper().createObjectNode();
+                body.put("recordId", recordId);
+                body.put("recordStatus", 1);
+                body.put("result", "椅旁处置完成，术后注意事项已告知");
+                CallResult executed = call("口腔椅旁执行", "/emr/treatment/execExecute", doctor, body);
+                if (!ok(executed)) {
+                    log.warn("口腔椅旁执行失败（处置单 {}）：{}", applyId, executed.message());
+                }
+                break;
+            }
+        }
+    }
+
+    private List<JsonNode> waitPaidDentalApplies(RoleSession doctor, VisitSession s) {
+        for (int attempt = 0; attempt < 6; attempt++) {
+            ObjectNode query = http.mapper().createObjectNode();
+            query.put("patientId", s.patientId);
+            query.put("registId", s.registId);
+            query.put("pageNum", 1);
+            query.put("pageSize", 50);
+            CallResult result = http.post("/emr/treatment/myApplyListPage", doctor.token(), query.toString());
+            List<JsonNode> dental = new ArrayList<>();
+            if (ok(result) && result.data() != null) {
+                JsonNode records = result.data().path("records");
+                if (!records.isArray()) {
+                    records = result.data().path("list");
+                }
+                if (records.isArray()) {
+                    for (JsonNode row : records) {
+                        String code = row.path("itemCode").asText("");
+                        if (code.startsWith("TRD") && row.path("payStatus").asInt(0) == 1) {
+                            dental.add(row);
+                        }
+                    }
+                }
+            }
+            if (!dental.isEmpty()) {
+                return dental;
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return List.of();
+    }
+
     private boolean payEncounter(RoleSession cashier, long encounterId, long knownBillId, int billType, boolean insured) {
         if (cashier == null) {
             lastPayReason = "缺收费员账号";
@@ -1273,7 +1474,7 @@ public final class JourneyRunner {
         s.executionId = recordId;
         String examItemName = rows.get(0).path("itemName").asText(
                 rows.get(0).path("inspectionItemName").asText(""));
-        String[] narrative = inspectionNarrative(examItemName);
+        String[] narrative = inspectionNarrative(examItemName, s.diagnosis);
 
         CallResult checkIn = http.post("/medicaltech/inspection/checkIn?recordId=" + recordId,
                 inspection.token(), "{}");
@@ -1365,18 +1566,20 @@ public final class JourneyRunner {
      * 看着就像"医生根本没写处方"。随机处方同时承担「备药」：拿不到在架有效批次的药
      * 直接从这张处方里剔掉——宁可少开一味，也不让整条动线卡在「库存不足」。
      */
-    private List<PrescriptionPlan> planPrescriptions(RoleSession admin, RoleSession pharmacist, String deptName) {
+    private List<PrescriptionPlan> planPrescriptions(RoleSession admin, RoleSession pharmacist,
+                                                      String deptName, String diagnosis) {
+        boolean dentalVisit = DentalJourneyPlanner.isDental(deptName);
         // 真实门诊不是人人带药回家：复诊、咨询、只做检查的患者本来就可能一张方都没有，
         // 但这种「空手而归」只是少数（5%），不能变成满屏病历都没处方。
-        if (random.nextDouble() < 0.05) {
+        // 口腔科是否用药由诊断决定，不能再用随机空方把牙周炎和牙髓炎混为一谈。
+        if (!dentalVisit && random.nextDouble() < 0.05) {
             return List.of();
         }
-        List<MasterDataService.Drug> western = dispensible(master.westernCatalog(admin));
+        List<MasterDataService.Drug> westernCatalog = dispensible(master.westernCatalog(admin));
         List<MasterDataService.Drug> patent = dispensible(master.patentCatalog(admin));
-        // 只开药房真有在架批次的药：建批接口对药房岗是 403，随机到没铺库存的药只会被剔掉，
-        // 表现就是"病历写了但没处方"。先按库存收口，再让 ensureDrugStock 管补货。
+        // 随机处方只从在架池挑；口腔对症药允许零库存入选，后续 ensureDrugStock 会走真实补货/建批。
         Set<Long> stocked = stockedDrugIds(pharmacist);
-        western = filterStocked(western, stocked);
+        List<MasterDataService.Drug> western = filterStocked(westernCatalog, stocked);
         patent = filterStocked(patent, stocked);
         if (western.isEmpty() && patent.isEmpty()) {
             // 目录接口不可用：退回 yml 配置的单味药，别把整条动线停掉
@@ -1385,23 +1588,32 @@ public final class JourneyRunner {
                 return List.of();
             }
             western = List.of(fallback);
+            westernCatalog = western;
         }
-        boolean tcmDept = deptName != null
-                && (deptName.contains("中医") || deptName.contains("针灸") || deptName.contains("康复"));
-        boolean preferPatent = !patent.isEmpty() && random.nextDouble() < (tcmDept ? 0.55 : 0.15);
         List<PrescriptionPlan> plans = new ArrayList<>();
-        if (preferPatent) {
-            plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
-            if (tcmDept && !western.isEmpty() && random.nextDouble() < 0.5) {
-                plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
-            }
-        } else if (!western.isEmpty()) {
-            plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
-            if (!patent.isEmpty() && random.nextDouble() < 0.12) {
-                plans.add(new PrescriptionPlan(2, pick(patent, 1)));
+        if (dentalVisit) {
+            List<MasterDataService.Drug> dentalDrugs =
+                    DentalJourneyPlanner.medications(diagnosis, westernCatalog);
+            if (!dentalDrugs.isEmpty()) {
+                plans.add(new PrescriptionPlan(1, dentalDrugs));
             }
         } else {
-            plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
+            boolean tcmDept = deptName != null
+                    && (deptName.contains("中医") || deptName.contains("针灸") || deptName.contains("康复"));
+            boolean preferPatent = !patent.isEmpty() && random.nextDouble() < (tcmDept ? 0.55 : 0.15);
+            if (preferPatent) {
+                plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
+                if (tcmDept && !western.isEmpty() && random.nextDouble() < 0.5) {
+                    plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
+                }
+            } else if (!western.isEmpty()) {
+                plans.add(new PrescriptionPlan(1, pick(western, drugCount())));
+                if (!patent.isEmpty() && random.nextDouble() < 0.12) {
+                    plans.add(new PrescriptionPlan(2, pick(patent, 1)));
+                }
+            } else {
+                plans.add(new PrescriptionPlan(2, pick(patent, drugCount())));
+            }
         }
 
         List<PrescriptionPlan> ready = new ArrayList<>();
@@ -1424,8 +1636,9 @@ public final class JourneyRunner {
                 ready.add(new PrescriptionPlan(plan.type(), List.copyOf(ok)));
             }
         }
-        if (ready.isEmpty()) {
-            // 兜底：药都被剔掉时也要开一张——直接从在架池里挑，别再走备药判断
+        if (ready.isEmpty() && !dentalVisit) {
+            // 兜底：药都被剔掉时也要开一张——直接从在架池里挑，别再走备药判断。
+            // 口腔科不能用无关降压药/前列腺药兜底；没有对症药就留空处方。
             List<MasterDataService.Drug> pool = !western.isEmpty() ? western : patent;
             if (!pool.isEmpty()) {
                 ready.add(new PrescriptionPlan(western.isEmpty() ? 2 : 1,
@@ -1478,7 +1691,14 @@ public final class JourneyRunner {
                 || name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻") || name.contains("栓");
     }
 
+    private static boolean oralRinse(String name) {
+        return name != null && (name.contains("含漱") || name.contains("漱口水") || name.contains("氯己定"));
+    }
+
     private String dosageOf(String name, String unit) {
+        if (oralRinse(name)) {
+            return "10-15ml";
+        }
         if (name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻")) {
             return "1-2滴";
         }
@@ -1504,6 +1724,9 @@ public final class JourneyRunner {
     }
 
     private String frequencyOf(String name) {
+        if (oralRinse(name)) {
+            return "一日2次";
+        }
         if (name.contains("滴眼") || name.contains("滴耳") || name.contains("滴鼻")) {
             return "一日4次";
         }
@@ -1515,6 +1738,9 @@ public final class JourneyRunner {
     }
 
     private String routeOf(String name) {
+        if (oralRinse(name)) {
+            return "含漱";
+        }
         return externalUse(name) ? "外用" : "口服";
     }
 
@@ -1528,6 +1754,9 @@ public final class JourneyRunner {
     }
 
     private String remarkOf(String name) {
+        if (oralRinse(name)) {
+            return "含漱2分钟后吐出，勿吞咽";
+        }
         if (externalUse(name)) {
             return "外用，避免接触黏膜";
         }

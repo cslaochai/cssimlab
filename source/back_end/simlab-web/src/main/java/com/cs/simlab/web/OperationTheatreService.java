@@ -271,7 +271,7 @@ public class OperationTheatreService {
      * 该撤单+停用术式，而不是留在待排里一天天撞闸。
      */
     private record Staff(long surgeonId, String surgeonName, List<Long> anesthetistIds, List<Long> nurseIds,
-                         List<Long> assistantIds) {
+                         List<Long> assistantIds, int requiredAssistants) {
         boolean staffable() {
             return surgeonId > 0;
         }
@@ -300,8 +300,8 @@ public class OperationTheatreService {
     /**
      * 本台实际排上去的助手。
      *
-     * <p>HIS 2026-12-25 起对二级及以上术式在排台这一步就校验「至少 1 名助手」，
-     * 不传就整台被拒；一级（包皮环切、体表小肿物）仍允许单人主刀。
+     * <p>HIS 助手人数闸口：一级 0、二级 1、三/四级 2，术式目录可单独覆盖（特大术式可要求 3 人）。
+     * 人数不够排台接口直接拒单；一级（包皮环切、体表小肿物）仍允许单人主刀。
      */
     private long[] lastAssistants = new long[0];
     /**
@@ -1210,12 +1210,13 @@ public class OperationTheatreService {
         lastCirculatingNurse = nurses[0];
         lastScrubNurse = nurses[1];
 
-        // ①″ 助手：二级及以上 HIS 在排台就要求至少 1 名（2026-12-25 起），一级允许单人主刀。
-        //     刀下缺配合不是「少填一个字段」，HIS 会直接拒单，公告屏上就是这台永远排不上。
-        long[] assistants = pickAssistants(slot, staff, occ, surgeonId, t.level());
+        // ①″ 助手：HIS 按「目录覆盖 → 级别默认」卡人数（一级0/二级1/三四级2），凑不齐就别派一半，
+        //     人数不够排台接口同样拒单，公告屏上就是这台永远排不上。
+        int requiredAssistants = requiredAssistantCount(staff, t.level());
+        long[] assistants = pickAssistants(slot, staff, occ, surgeonId, requiredAssistants);
         if (assistants == null) {
-            throw new IllegalStateException("排台被拒：本时段找不到空闲助手（" + t.level()
-                    + " 级术式至少需要 1 名本科室有手术授权的医师配合）");
+            throw new IllegalStateException("排台被拒：本时段空闲助手不足（" + t.level()
+                    + " 级术式至少需要 " + requiredAssistants + " 名本科室有手术授权的医师配合）");
         }
         lastAssistants = assistants;
 
@@ -1273,14 +1274,15 @@ public class OperationTheatreService {
      *
      * <p>HIS 的口径：二级及以上术式排台时必须带至少 1 名助手（2026-12-25 起，{@code isAssistantRequired}），
      * 助手要在「申请科室医师 + 有手术技术授权」的候选里，且与主刀、麻醉、护士一样受
-     * 「同一人同一时段不能分身两台 + 45 分钟交换间隔」约束。一级手术返回空数组（允许单人主刀）。
+     * 「同一人同一时段不能分身两台 + 45 分钟交换间隔」约束。要求 0 名时返回空数组（允许单人主刀）。
      *
      * <p>候选里按当日助台数从少到多挑，同科室医师才轮得开，不会一位住院总从早站到晚。
+     * 空闲人数达不到要求时返回 null：只派一半会被 HIS 按人数闸口拒单，不如留给下一轮节拍重试。
      *
-     * @return 空数组 = 一级台不配助手；null = 需要助手但本时段一个都腾不出来
+     * @return 空数组 = 本台不配助手；null = 需要 N 名但本时段凑不齐
      */
-    private long[] pickAssistants(Slot slot, Staff staff, Occupancy occ, long surgeonId, int level) {
-        if (level < 2) {
+    private long[] pickAssistants(Slot slot, Staff staff, Occupancy occ, long surgeonId, int required) {
+        if (required <= 0) {
             return new long[0];
         }
         List<Long> pool = staff == null || staff.assistantIds() == null ? List.of() : staff.assistantIds();
@@ -1297,16 +1299,30 @@ public class OperationTheatreService {
                 free.add(id);
             }
         }
-        if (free.isEmpty()) {
+        if (free.size() < required) {
             return null;
         }
         free.sort(Comparator.comparingLong(id -> assistantLoad.getOrDefault(id, 0)));
-        int want = Math.min(free.size(), level >= 3 ? 2 : 1);
-        long[] out = new long[want];
-        for (int i = 0; i < want; i++) {
+        long[] out = new long[required];
+        for (int i = 0; i < required; i++) {
             out[i] = free.get(i);
         }
         return out;
+    }
+
+    /**
+     * 级别默认助手下限：一级 0、二级 1、三/四级 2。HIS 候选接口带目录覆盖值时以 Staff 里的为准。
+     */
+    private static int defaultAssistantCount(int level) {
+        return switch (level) {
+            case 2 -> 1;
+            case 3, 4 -> 2;
+            default -> 0;
+        };
+    }
+
+    private static int requiredAssistantCount(Staff staff, int level) {
+        return staff != null ? staff.requiredAssistants() : defaultAssistantCount(level);
     }
 
     /**
@@ -1392,7 +1408,11 @@ public class OperationTheatreService {
                 assistants.add(id);
             }
         }
-        return new Staff(surgeonId, surgeonName, anes, nurses, assistants);
+        // 最低助手人数：HIS 按「术式目录覆盖 → 级别默认」算好随候选返回；旧实例没这个字段时本地兜底
+        JsonNode minNode = d.path("minAssistantCount");
+        int requiredAssistants = minNode.isInt() && minNode.asInt() >= 0
+                ? minNode.asInt() : defaultAssistantCount(level);
+        return new Staff(surgeonId, surgeonName, anes, nurses, assistants, requiredAssistants);
     }
 
     /**

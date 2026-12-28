@@ -103,6 +103,9 @@ public class BizSimProperties {
     /** 检查仿真：接收 HIS 缴费/签到下发的检查单，排队延时后生成所见结论并回调 HIS。 */
     private InspectionSim inspectionSim = new InspectionSim();
 
+    /** 检验设备仿真：扫描已签收检验单，按项目参考范围生成仪器结果并经 MQTT 回传 HIS。 */
+    private LabSim labSim = new LabSim();
+
     /**
      * 医保局端（CSMIS）对接：新建的患者先在医保侧做参保登记开户，再回写 HIS 费别/医保号。
      * 关掉就是纯自费造数（原来的行为）。
@@ -377,6 +380,14 @@ public class BizSimProperties {
 
     public void setInspectionSim(InspectionSim inspectionSim) {
         this.inspectionSim = inspectionSim;
+    }
+
+    public LabSim getLabSim() {
+        return labSim;
+    }
+
+    public void setLabSim(LabSim labSim) {
+        this.labSim = labSim;
     }
 
     public List<Account> getAccounts() {
@@ -934,6 +945,17 @@ public class BizSimProperties {
         /** 每个出诊单元预置几个预约号：6 × 200 个单元 ≈ 1200 个/天，与三甲预约占比同量级。 */
         private int appointPerUnit = 6;
         /**
+         * 预约到院率：约出去的号今天真来了几成。
+         *
+         * <p>预约簿只管「把未来几天的号约住」，到院这一环必须由当天链路接上：按这个比例从当天
+         * {@code regist_status=1} 的预约号里抽一批，在原 registId/billId 上走缴费→签到→分诊→接诊→结诊→发药；
+         * 没来的留给日终结转判爽约、作废一分未收的挂号费账单。
+         * 写 0 就退回「只约不来」的老样子——号约了、人不到、钱不收，全积在待收费里。
+         */
+        private double arrivalRate = 0.8;
+        /** 缴费方式里现金的占比，其余按收费台出码 + chaipay 扫码；两种都是收费台的真实收款动作。 */
+        private double payCashRatio = 0.5;
+        /**
          * 开诊前给缺分诊的科室补一班（用本科室护士长补今天的门诊白班，并提交+审核发布）。
          *
          * <p>门诊护理排班漏排时，那个科当天没有分诊护士：挂号能挂、签到没人接。
@@ -1329,6 +1351,22 @@ public class BizSimProperties {
 
         public void setAppointPerUnit(int appointPerUnit) {
             this.appointPerUnit = appointPerUnit;
+        }
+
+        public double getArrivalRate() {
+            return arrivalRate;
+        }
+
+        public void setArrivalRate(double arrivalRate) {
+            this.arrivalRate = arrivalRate;
+        }
+
+        public double getPayCashRatio() {
+            return payCashRatio;
+        }
+
+        public void setPayCashRatio(double payCashRatio) {
+            this.payCashRatio = payCashRatio;
         }
 
         public boolean isReadinessSeedClinic() {
@@ -2147,6 +2185,49 @@ public class BizSimProperties {
         public void setMaxRetries(int maxRetries) { this.maxRetries = maxRetries; }
         public int getPollIntervalSeconds() { return pollIntervalSeconds; }
         public void setPollIntervalSeconds(int pollIntervalSeconds) { this.pollIntervalSeconds = pollIntervalSeconds; }
+    }
+
+    /**
+     * 检验设备/LIS 仿真配置。
+     */
+    public static class LabSim {
+        private boolean enabled = true;
+        private int pollIntervalSeconds = 45;
+        private int initialDelaySeconds = 30;
+        private int batchSize = 10;
+        private int maxPerSweep = 5;
+        private double abnormalRatio = 0.08;
+        private String transport = "mq";
+        private String mqBroker = "tcp://192.168.88.132:1883";
+        private String mqClientId = "his-simlab-lab";
+        private String mqResultTopic = "his/sim/lab/result";
+        private int mqQos = 1;
+        private String deviceId = "SIM-LAB-01";
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getPollIntervalSeconds() { return pollIntervalSeconds; }
+        public void setPollIntervalSeconds(int pollIntervalSeconds) { this.pollIntervalSeconds = pollIntervalSeconds; }
+        public int getInitialDelaySeconds() { return initialDelaySeconds; }
+        public void setInitialDelaySeconds(int initialDelaySeconds) { this.initialDelaySeconds = initialDelaySeconds; }
+        public int getBatchSize() { return batchSize; }
+        public void setBatchSize(int batchSize) { this.batchSize = batchSize; }
+        public int getMaxPerSweep() { return maxPerSweep; }
+        public void setMaxPerSweep(int maxPerSweep) { this.maxPerSweep = maxPerSweep; }
+        public double getAbnormalRatio() { return abnormalRatio; }
+        public void setAbnormalRatio(double abnormalRatio) { this.abnormalRatio = abnormalRatio; }
+        public String getTransport() { return transport; }
+        public void setTransport(String transport) { this.transport = transport; }
+        public String getMqBroker() { return mqBroker; }
+        public void setMqBroker(String mqBroker) { this.mqBroker = mqBroker; }
+        public String getMqClientId() { return mqClientId; }
+        public void setMqClientId(String mqClientId) { this.mqClientId = mqClientId; }
+        public String getMqResultTopic() { return mqResultTopic; }
+        public void setMqResultTopic(String mqResultTopic) { this.mqResultTopic = mqResultTopic; }
+        public int getMqQos() { return mqQos; }
+        public void setMqQos(int mqQos) { this.mqQos = mqQos; }
+        public String getDeviceId() { return deviceId; }
+        public void setDeviceId(String deviceId) { this.deviceId = deviceId; }
     }
 
     public String getBaseUrl() {

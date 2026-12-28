@@ -114,40 +114,71 @@ public final class JourneyRunner {
      * 涨的是就诊次，不再是患者档案。
      */
     public Trace run(ReusedPatient reused, boolean withLab, boolean withInspection) {
-        return run(null, reused, withLab, withInspection);
+        return run(null, reused, withLab, withInspection, null);
+    }
+
+    /**
+     * 预约到院：号是前几天在 HIS 里约好的，今天本人来了。
+     *
+     * <p>建档、挂号、挂号费账单都已经落库，这里只接后半程——缴费、签到、分诊、接诊、结诊、发药。
+     * 不能再走一次挂号：HIS 按「患者 + 排班 + 就诊类型」判重，同一张预约号重挂必被拒。
+     * 没到院的人不进这里，留给日终结转判爽约。
+     */
+    public Trace run(AdoptedAppoint adopt, boolean withLab, boolean withInspection) {
+        return run(null, null, withLab, withInspection, adopt);
     }
 
     private Trace run(Persona persona, ReusedPatient reused, boolean withLab, boolean withInspection) {
+        return run(persona, reused, withLab, withInspection, null);
+    }
+
+    private Trace run(Persona persona, ReusedPatient reused, boolean withLab, boolean withInspection,
+                      AdoptedAppoint adopt) {
         steps.clear();
         VisitSession s = new VisitSession();
 
-        // 复诊患者性别已经定了：号源按性别挑科室，男患者不会被挂进妇科/产科
-        // （新患者不用：人的性别本来就是按号源科室造的）
-        SlotInfo slot = reused == null ? master.nextSlot() : master.nextSlot(reused.gender());
+        // 预约到院：号源、科室、医生都由 HIS 那张预约单定死，不重新挑号
+        SlotInfo slot;
+        if (adopt != null) {
+            slot = new SlotInfo(adopt.scheduleId(), adopt.slotId(), adopt.slotTime(),
+                    adopt.deptId(), adopt.deptName(), adopt.doctorId(), adopt.doctorName());
+        } else {
+            // 复诊患者性别已经定了：号源按性别挑科室，男患者不会被挂进妇科/产科
+            // （新患者不用：人的性别本来就是按号源科室造的）
+            slot = reused == null ? master.nextSlot() : master.nextSlot(reused.gender());
+        }
         if (slot == null) {
             return fail(s, "号源", "当天没有可用号源（排班补号失败，检查 journey.dept-id / doctor-id / room-id）");
         }
         DeptProfile profile = DeptProfile.of(slot.deptName());
-        if (persona == null && reused == null) {
+        if (adopt == null && persona == null && reused == null) {
             persona = PersonaFactory.forDept(slot.deptName());
         }
         // 复诊患者只有年龄、没有生日：按「今天减 N 年」还原一个生日。
         // 体征与过敏史的抽样只看年龄段，不影响链路任何一步。
-        int gender = persona != null ? persona.gender() : reused.gender();
-        LocalDate birthDate = persona != null
-                ? persona.birthDate()
+        // 预约到院的患者：档案在 HIS 里已经存在，性别与年龄就用预约单上的登记值。
+        int gender = adopt != null ? adopt.gender()
+                : persona != null ? persona.gender() : reused.gender();
+        if (adopt != null && gender != 1 && gender != 2) {
+            // 档案上性别缺失（9-未知/空）时按就诊科目随机补一个，别让「未知」性别把妇科号挂成男患者
+            gender = random.nextBoolean() ? 1 : 2;
+        }
+        LocalDate birthDate = adopt != null ? LocalDate.now().minusYears(Math.max(1, adopt.age()))
+                : persona != null ? persona.birthDate()
                 : LocalDate.now().minusYears(Math.max(1, reused.age()));
-        int age = DeptProfile.ageOf(birthDate);
+        int age = adopt != null ? Math.max(1, adopt.age()) : DeptProfile.ageOf(birthDate);
         DeptProfile.Visit visit = profile.visit(gender, random);
         Vitals vitals = Vitals.of(birthDate, gender, feverOf(visit), random);
         // 过敏史跟人走：同一份数据既写病历「过敏史」，也写健康档案的过敏明细
         AllergyFactory.Profile allergy = AllergyFactory.of(birthDate, gender, random);
 
-        s.patientName = persona != null ? persona.name() : reused.patientName();
+        s.patientName = adopt != null ? adopt.patientName()
+                : persona != null ? persona.name() : reused.patientName();
         s.gender = gender;
-        s.maritalStatus = persona != null ? persona.maritalStatus() : reused.maritalStatus();
-        s.idCard = persona != null ? persona.idCard() : null;
-        s.phone = persona != null ? persona.phone() : null;
+        s.maritalStatus = adopt != null ? maritalOf(age)
+                : persona != null ? persona.maritalStatus() : reused.maritalStatus();
+        s.idCard = adopt != null ? null : persona != null ? persona.idCard() : null;
+        s.phone = adopt != null ? null : persona != null ? persona.phone() : null;
         s.age = age;
         s.allergyText = allergy.text();
         s.chiefComplaint = visit.chief();
@@ -179,7 +210,17 @@ public final class JourneyRunner {
         RoleSession inspection = pool.one("inspection");
 
         boolean insured = false;
-        if (reused != null) {
+        if (adopt != null) {
+            // ① 预约到院：档案与挂号单都是提前几天就在 HIS 里建好的，这里只认单、不建单
+            s.patientId = adopt.patientId();
+            s.patientNo = adopt.patientNo();
+            s.registId = adopt.registId();
+            s.billId = adopt.billId();
+            s.stage = "挂号";
+            steps.add(new StepTrace("建档", true, 200, "预约患者调档 " + adopt.patientNo(), 0));
+            steps.add(new StepTrace("挂号", true, 200,
+                    "预约取号 " + adopt.slotTime() + "（" + adopt.deptName() + "）", 0));
+        } else if (reused != null) {
             // ① 调档：老患者直接挂回原档案，复诊不再建一次档。
             // 「建了就要用」的落点——池子里的患者反复回来，涨的是就诊次，不是档案数。
             s.patientId = reused.patientId();
@@ -241,79 +282,84 @@ public final class JourneyRunner {
                 AllergyWriter.write(http, allergyNurse, s.patientId, allergy);
             }
         }
-        // 真实节奏：窗口建卡要排队，不是点一下就好
-        dwell("register");
+        // 真实节奏：窗口建卡要排队，不是点一下就好；预约到院的人不建卡，直接去收费窗口
+        if (adopt == null) {
+            dwell("register");
+        }
 
-        // ② 挂号（同时生成队列号与挂号账单）；号段约满就换一个号段重试
-        if (registrar == null) {
-            return fail(s, "挂号", "缺收费员账号（挂号与收费同窗，HIS 只给 10015 挂号权限）");
-        }
-        CallResult regist = null;
-        java.util.Set<Long> triedSlots = new java.util.HashSet<>();
-        for (int attempt = 0; attempt < 5; attempt++) {
-            if (attempt == 4) {
-                // 号段全约满：按加号补能再试一次，压测长跑不能停在「号被打光」上
-                master.growCapacity(pool.one("scheduler"), pool.one("outpatient"), registrar);
-                triedSlots.clear();
+        // ② 挂号（同时生成队列号与挂号账单）；号段约满就换一个号段重试。
+        // 预约到院的号前几天就挂好了，这一段整段跳过——重挂会被 HIS 按「患者 + 排班 + 就诊类型」判重拒掉。
+        if (adopt == null) {
+            if (registrar == null) {
+                return fail(s, "挂号", "缺收费员账号（挂号与收费同窗，HIS 只给 10015 挂号权限）");
             }
-            // 换号段只在本科室范围内换：跨科换号会让人和科室对不上（老年病科里冒出个三岁娃）
-            SlotInfo use = attempt == 0 ? slot : master.nextSlot(slot.deptId(), triedSlots);
-            if (use == null) {
-                break;
+            CallResult regist = null;
+            java.util.Set<Long> triedSlots = new java.util.HashSet<>();
+            for (int attempt = 0; attempt < 5; attempt++) {
+                if (attempt == 4) {
+                    // 号段全约满：按加号补能再试一次，压测长跑不能停在「号被打光」上
+                    master.growCapacity(pool.one("scheduler"), pool.one("outpatient"), registrar);
+                    triedSlots.clear();
+                }
+                // 换号段只在本科室范围内换：跨科换号会让人和科室对不上（老年病科里冒出个三岁娃）
+                SlotInfo use = attempt == 0 ? slot : master.nextSlot(slot.deptId(), triedSlots);
+                if (use == null) {
+                    break;
+                }
+                triedSlots.add(use.slotId());
+                slot = use;
+                ObjectNode a = http.mapper().createObjectNode();
+                a.put("patientId", s.patientId);
+                a.put("scheduleId", use.scheduleId());
+                if (use.slotId() > 0) {
+                    a.put("slotId", use.slotId());
+                }
+                if (!use.slotTime().isBlank()) {
+                    a.put("slotTime", use.slotTime());
+                }
+                // 复诊老患者按 VisitTypeEnum 记 2-复诊：HIS 的挂号判重按「患者+排班+就诊类型」，
+                // 写成初诊会和这位患者之前的初诊号撞上，整条复诊链路断在窗口。
+                // 复诊还要求 revisitSource + revisitRecordId（收费策略按原就诊记录判定）：
+                // 原病历 id 属于基础资料回读，直连 HIS 库取最近一份已提交病历；取不到就按初诊挂号。
+                boolean revisit = reused != null;
+                long originRecordId = 0L;
+                if (revisit) {
+                    originRecordId = hisDb == null ? 0L : hisDb.latestOutpatientRecordId(s.patientId);
+                    revisit = originRecordId > 0;
+                }
+                a.put("visitType", revisit ? 2 : 1);
+                if (revisit) {
+                    a.put("revisitSource", 3);
+                    a.put("revisitRecordId", originRecordId);
+                }
+                // 来源按真实门诊的构成摊：窗口 / 自助机 / 网上 / 预约（已经收班的班次按预约取号记）
+                a.put("registSource", master.registSource(use));
+                regist = call("挂号", "/appoint/appointUpsert", registrar, a);
+                if (ok(regist)) {
+                    break;
+                }
+                // 约满换号段；「不可重复」是同一患者撞了同一排班（当天已挂过这一科），
+                // 同样换个号段继续——窗口的真实处理就是换医生，不是把患者赶走。
+                if (!regist.message().contains("约满") && !regist.message().contains("不可重复")) {
+                    break;
+                }
+                // 这个号段真被约满了：从本地池摘掉，别让下一个患者再撞它
+                master.markSlotFull(use);
             }
-            triedSlots.add(use.slotId());
-            slot = use;
-            ObjectNode a = http.mapper().createObjectNode();
-            a.put("patientId", s.patientId);
-            a.put("scheduleId", use.scheduleId());
-            if (use.slotId() > 0) {
-                a.put("slotId", use.slotId());
+            if (regist == null || !ok(regist)) {
+                return fail(s, "挂号", regist == null ? "没有可用号源" : regist.message());
             }
-            if (!use.slotTime().isBlank()) {
-                a.put("slotTime", use.slotTime());
-            }
-            // 复诊老患者按 VisitTypeEnum 记 2-复诊：HIS 的挂号判重按「患者+排班+就诊类型」，
-            // 写成初诊会和这位患者之前的初诊号撞上，整条复诊链路断在窗口。
-            // 复诊还要求 revisitSource + revisitRecordId（收费策略按原就诊记录判定）：
-            // 原病历 id 属于基础资料回读，直连 HIS 库取最近一份已提交病历；取不到就按初诊挂号。
-            boolean revisit = reused != null;
-            long originRecordId = 0L;
-            if (revisit) {
-                originRecordId = hisDb == null ? 0L : hisDb.latestOutpatientRecordId(s.patientId);
-                revisit = originRecordId > 0;
-            }
-            a.put("visitType", revisit ? 2 : 1);
-            if (revisit) {
-                a.put("revisitSource", 3);
-                a.put("revisitRecordId", originRecordId);
-            }
-            // 来源按真实门诊的构成摊：窗口 / 自助机 / 网上 / 预约（已经收班的班次按预约取号记）
-            a.put("registSource", master.registSource(use));
-            regist = call("挂号", "/appoint/appointUpsert", registrar, a);
-            if (ok(regist)) {
-                break;
-            }
-            // 约满换号段；「不可重复」是同一患者撞了同一排班（当天已挂过这一科），
-            // 同样换个号段继续——窗口的真实处理就是换医生，不是把患者赶走。
-            if (!regist.message().contains("约满") && !regist.message().contains("不可重复")) {
-                break;
-            }
-            // 这个号段真被约满了：从本地池摘掉，别让下一个患者再撞它
-            master.markSlotFull(use);
-        }
-        if (regist == null || !ok(regist)) {
-            return fail(s, "挂号", regist == null ? "没有可用号源" : regist.message());
+            s.registId = regist.data().path("id").asLong();
+            s.billId = regist.data().path("billId").asLong(0);
+            s.queueId = regist.data().path("queueId").asLong(0);
+            // 号挂出去了才算占号：看板据此知道这个班次已经看了多少人（HIS 侧的 used_source 由它自己扣）
+            master.commitSlot(slot);
         }
         s.deptId = slot.deptId();
         s.deptName = slot.deptName();
         s.doctorId = slot.doctorId();
         s.doctorName = slot.doctorName();
-        s.registId = regist.data().path("id").asLong();
-        s.billId = regist.data().path("billId").asLong(0);
-        s.queueId = regist.data().path("queueId").asLong(0);
         s.stage = "挂号";
-        // 号挂出去了才算占号：看板据此知道这个班次已经看了多少人（HIS 侧的 used_source 由它自己扣）
-        master.commitSlot(slot);
 
         // 号源可能在本科室内换了医生（约满换号段，不跨科），分诊护士与医生要按最终号源重取，
         // 否则签到会拿另一个医生的队列去打接口，被科室数据范围拒成 403（不是权限缺失，是自己拿错了人）。
@@ -507,6 +553,18 @@ public final class JourneyRunner {
     /**
      * 签到接口只返回 void，排队号要自己查回来：分诊台当天队列按科室捞，用就诊号对上。
      */
+    /** 预约到院患者的婚姻状态：档案里没带，按年龄补一个（1-已婚 2-离异 3-丧偶 0-未婚）。 */
+    private int maritalOf(int age) {
+        if (age < 22) {
+            return 0;
+        }
+        int roll = random.nextInt(100);
+        if (roll < 88) {
+            return 1;
+        }
+        return roll < 96 ? 2 : 3;
+    }
+
     private long resolveQueueId(RoleSession triage, long registId, long deptId, long doctorId) {
         // 分诊台按科室捞当天队列：并发下当天几百条，按医生收窄再翻页，直到对上就诊号
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -1117,11 +1175,25 @@ public final class JourneyRunner {
             lastPayReason = "NO_FEE:账单已结清（医保个账已扣）";
             return true;
         }
-        // 收款只有一条路：收费台出码 → chaipay 建单 → 患者扫码付款 → HIS 查单入账。
-        // 钱没到账就不许往下走：既不判已缴，也不替患者打一笔现金把账单洗成「已收」。
+        // 收款按真实收费窗口的构成摊：一半患者掏现金，一半扫收费台出的码。
+        // 两条都是收费台的真实收款动作（现金走 /charge/settlementBill/pay，扫码走出码 → chaipay → 查单入账），
+        // 不是「扫码失败拿现金把账洗成已收」——那种兜底仍然关着（chaipay.cash-fallback=false）。
+        if (random.nextDouble() < props.getJourney().getPayCashRatio()) {
+            CallResult cash = qrPayer.payCash(cashier, billId, payNow);
+            if (!ok(cash)) {
+                lastPayReason = "现金收款失败：" + cash.message();
+                return false;
+            }
+            return payRestOfVisit(cashier, encounterId, true);
+        }
+        // 扫码通道没开时，现金是唯一能收的窗口动作：按现金收，别把整条动线卡死。
         if (!qrPayer.enabled()) {
-            lastPayReason = "扫码收款通道未启用（biz-sim.chaipay.enabled=false），本单未收款";
-            return false;
+            CallResult cash = qrPayer.payCash(cashier, billId, payNow);
+            if (!ok(cash)) {
+                lastPayReason = "现金收款失败（扫码通道未启用）：" + cash.message();
+                return false;
+            }
+            return payRestOfVisit(cashier, encounterId, true);
         }
         ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, billId);
         if (qr.booked()) {
@@ -1160,7 +1232,7 @@ public final class JourneyRunner {
         // 一次就诊常同时挂着两张单（挂号费 + 结诊处方费），收费窗口是「一次收清本次就诊」。
         // 只付刚查到那一张，另一张会永远停在待支付：本地账单挂账、医保侧已结算，
         // 对账台账里每天几百条「本地未销账」就是这么来的。
-        return payRestOfVisit(cashier, encounterId);
+        return payRestOfVisit(cashier, encounterId, true);
     }
 
     /**
@@ -1168,8 +1240,12 @@ public final class JourneyRunner {
      *
      * <p>同一张单最多收一次：收完仍有余额说明是部分支付或数据异常，留给收费台人工看，
      * 在动线里死循环收款只会把整条仿真卡住。
+     *
+     * @param cashCollect 本次就诊的收款方式：true = 患者掏现金（收费台现金收款），
+     *                    false = 患者扫收费台出的码。同一次就诊两种账单不能一半现金一半扫码，
+     *                    收费窗口本来就是「一次收清」。
      */
-    private boolean payRestOfVisit(RoleSession cashier, long encounterId) {
+    private boolean payRestOfVisit(RoleSession cashier, long encounterId, boolean cashCollect) {
         Set<Long> touched = new HashSet<>();
         for (int round = 0; round < 4; round++) {
             long next = findUnpaidBill(cashier, encounterId);
@@ -1187,12 +1263,17 @@ public final class JourneyRunner {
             if (due.signum() <= 0) {
                 continue;
             }
-            // 与主收银同口径：患者自己扫码付，收不到钱就整单失败重来，不落现金。
-            // 这里以前一律打现金流水，等于收费员替患者垫钱，账上「已收」但钱没进来。
-            if (!qrPayer.enabled()) {
-                lastPayReason = "扫码收款通道未启用（biz-sim.chaipay.enabled=false），账单 " + next + " 未收款";
-                return false;
+            if (cashCollect || !qrPayer.enabled()) {
+                // 现金收款：收费员在窗口点收，钱与流水同时落到 biz_payment_txn
+                CallResult cash = qrPayer.payCash(cashier, next, due);
+                if (!ok(cash)) {
+                    lastPayReason = "账单 " + next + " 现金收款失败：" + cash.message();
+                    return false;
+                }
+                continue;
             }
+            // 扫码：患者自己付，收不到钱就整单失败重来，不落现金
+            // （以前这里一律打现金流水，等于收费员替患者垫钱，账上「已收」但钱没进来）。
             ChaipayPayer.Outcome qr = qrPayer.payBill(cashier, next);
             if (qr.booked()) {
                 continue;

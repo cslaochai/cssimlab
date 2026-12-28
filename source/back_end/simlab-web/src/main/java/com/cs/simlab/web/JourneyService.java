@@ -169,6 +169,13 @@ public class JourneyService {
     private volatile java.time.LocalDate appointBookDay;
     private volatile Map<String, Object> appointBookStats = Map.of();
 
+    /** 预约到院台：把当天已约未到院的号接回门诊链路（预约 → 到院 → 缴费 → 签到 的那一环）。 */
+    private volatile com.cs.simlab.biz.journey.AppointArrivalDesk arrivalDesk;
+    /** 日终结转最近一次执行结果（看板显示「积压收口了没有」）。 */
+    private volatile Map<String, Object> dayEndSettleStats = Map.of();
+    /** 日终结转当天的日期标记：同一个营业日只跑一次，进程重启过夜后自动重跑。 */
+    private volatile java.time.LocalDate dayEndSettleDay;
+
     /** 开诊就绪清单：逐科室的排班/诊室/分诊护士/签到账号，缺的科室今天不放号。 */
     private volatile Map<String, Object> readinessStats = Map.of();
     /** 开机核对门诊护理周表的结果（今日出诊科室 / 本周已满 / 补排了几个科几天）。 */
@@ -268,6 +275,9 @@ public class JourneyService {
         ensureDoctorCerts();
         runner = new JourneyRunner(props, http, master, pool, metrics, insurance);
         poolDate = java.time.LocalDate.now();
+        // 开诊前先收口昨天及以前的遗留：没到院的预约号判爽约、一分未收的挂号费账单作废。
+        // HIS 自己的结转挂在 00:10，开发机上那个点服务没开，不补这一刀就天天积一批「待收费」。
+        dayEndSettle(false);
         // 未来几天的号是「提前约」出去的：这一步铺完，HIS 的预约看板才有数
         seedAppointBook();
         log.info("门诊链路就绪：岗位 {}，号源 {} 个", pool.snapshot(), master.slotCount());
@@ -462,6 +472,100 @@ public class JourneyService {
                 log.warn("门诊预约簿铺底失败：{}", e.getMessage());
             }
         });
+    }
+
+    /**
+     * 开诊前收口：把昨天及以前没走完的挂号单结转到终态。
+     *
+     * <p>HIS 的日终结转只在每天 00:10 挂一次定时（{@code DayEndSettleTrigger}），
+     * 而开发机上的仿真与 HIS 每天早上才起——那个点没人跑，结转就一天天空着，
+     * 于是「没到院的预约号」永远停在已挂号 + 待收费，越积越多。
+     * 仿真进程一起来先把这批收掉（未签到判爽约、已签到未就诊判未就诊、一分未收的挂号费账单作废），
+     * 再开始当天的门诊。
+     *
+     * <p>幂等：HIS 只处理「还留着遗留的日期」，已经结转过的日子不会重复动。
+     * 同一个营业日只自动跑一次（{@code force=true} 供手工重跑）。
+     */
+    public synchronized Map<String, Object> dayEndSettle(boolean force) {
+        java.time.LocalDate today = java.time.LocalDate.now();
+        if (!force && today.equals(dayEndSettleDay) && !dayEndSettleStats.isEmpty()) {
+            return dayEndSettleStats;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        RoleSession admin = pool == null ? null : pool.one("admin");
+        if (admin == null) {
+            out.put("state", "缺系统管理员会话，日终结转没跑");
+            dayEndSettleStats = out;
+            return out;
+        }
+        CallResult r = http.post("/appoint/dayEndSettle/run", admin.token(), "{\"dryRun\":false}");
+        out.put("code", r.bizCode());
+        out.put("message", r.message());
+        if (r.bizCode() != 200) {
+            out.put("state", "日终结转未成功：" + r.message());
+            dayEndSettleStats = out;
+            log.warn("日终结转未成功：{} {}", r.bizCode(), r.message());
+            return out;
+        }
+        var data = r.data();
+        if (data == null || data.isNull()) {
+            out.put("state", "日终结转无返回明细：" + r.message());
+            dayEndSettleStats = out;
+            return out;
+        }
+        out.put("fromDate", data.path("fromDate").asText(""));
+        out.put("toDate", data.path("toDate").asText(""));
+        out.put("days", data.path("days").asInt(0));
+        out.put("noShowCount", data.path("noShowCount").asLong(0));
+        out.put("unvisitedCount", data.path("unvisitedCount").asLong(0));
+        out.put("queueExpiredCount", data.path("queueExpiredCount").asLong(0));
+        out.put("queueAlignedCount", data.path("queueAlignedCount").asLong(0));
+        out.put("stuckConsultingCount", data.path("stuckConsultingCount").asLong(0));
+        out.put("state", r.message());
+        dayEndSettleDay = today;
+        dayEndSettleStats = out;
+        log.info("日终结转已收口 {}~{}（{} 天）：爽约 {}、未就诊 {}、队列失效 {}、队列对齐 {}",
+                out.get("fromDate"), out.get("toDate"), out.get("days"),
+                out.get("noShowCount"), out.get("unvisitedCount"),
+                out.get("queueExpiredCount"), out.get("queueAlignedCount"));
+        return out;
+    }
+
+    /** 日终结转最近一次结果（看板用）。 */
+    public Map<String, Object> dayEndSettleStats() {
+        return dayEndSettleStats;
+    }
+
+    /**
+     * 预约到院台：把今天已约未到院的号抽一批进队列，供门诊链路接后半程。
+     *
+     * <p>{@code arrivalRate=0} 时整层关掉（退回「只约不来」的老样子，号全留给日终结转）。
+     */
+    public com.cs.simlab.biz.journey.AppointArrivalDesk arrivals() {
+        if (props.getJourney().getArrivalRate() <= 0) {
+            return null;
+        }
+        if (arrivalDesk == null) {
+            synchronized (this) {
+                if (arrivalDesk == null) {
+                    arrivalDesk = new com.cs.simlab.biz.journey.AppointArrivalDesk(props, http, random);
+                }
+            }
+        }
+        return arrivalDesk;
+    }
+
+    /** 到院台空了就补拉一轮（当天已约未到院的号会被 HIS 实时改状态，中途不重拉）。 */
+    private com.cs.simlab.biz.journey.AdoptedAppoint nextArrival() {
+        com.cs.simlab.biz.journey.AppointArrivalDesk desk = arrivals();
+        if (desk == null || pool == null) {
+            return null;
+        }
+        if (desk.drained(java.time.LocalDate.now())) {
+            RoleSession reader = pool.registrar() != null ? pool.registrar() : pool.one("admin");
+            desk.refresh(reader);
+        }
+        return desk.poll();
     }
 
     /**
@@ -1137,15 +1241,25 @@ public class JourneyService {
                 continue;
             }
             attempted.increment();
+            // 预约到院优先：当天提前约好的号先接上（预约 → 到院 → 缴费 → 签到 → 分诊 → 接诊 → 结诊 → 发药）。
+            // 预约簿铺的号如果没有这一环消费，看板上就全是「约了不来」的待收费号，只能靠日终结转判爽约。
+            com.cs.simlab.biz.journey.AdoptedAppoint arrival = null;
+            try {
+                arrival = nextArrival();
+            } catch (Exception e) {
+                log.warn("取当天预约号失败：{}", e.getMessage());
+            }
             // 优先复诊：池里取出一个老患者直接挂号，不再为他建一次档。
             // 只有池空（比如进程刚重启）或概率落在新建档位时才建档，并受当日配额约束。
-            com.cs.simlab.biz.journey.ReusedPatient reuse =
-                    random.nextDouble() < props.getJourney().getReuseRatio()
-                            ? patientPool.next(random, LocalDate.now(),
-                                    props.getJourney().getMaxVisitsPerPatientPerDay()) : null;
+            com.cs.simlab.biz.journey.ReusedPatient reuse = arrival != null ? null
+                    : random.nextDouble() < props.getJourney().getReuseRatio()
+                    ? patientPool.next(random, LocalDate.now(),
+                            props.getJourney().getMaxVisitsPerPatientPerDay()) : null;
             JourneyRunner.Trace t;
             try {
-                if (reuse != null) {
+                if (arrival != null) {
+                    t = runner.run(arrival, true, random.nextBoolean());
+                } else if (reuse != null) {
                     t = runner.run(reuse, true, random.nextBoolean());
                 } else {
                     if (!allowNewPatient()) {
@@ -1161,7 +1275,8 @@ public class JourneyService {
                 sleep(1000);
                 continue;
             }
-            rememberPatient(t, reuse == null);
+            // 预约到院的患者档案本来就在 HIS 里，不能算「本进程新建」
+            rememberPatient(t, arrival == null && reuse == null);
             account(t);
             persistTrace(t);
             // 真实节奏下：这一位刚走，下一位才来，间隔就是「上一位离院到下一个患者到院」的随机抖动；
@@ -2298,6 +2413,11 @@ public class JourneyService {
         m.put("opdBoard", master == null ? Map.of() : master.boardStats());
         // 门诊预约簿：未来几天已经约住多少号（HIS 的预约看板要靠它才有数）
         m.put("appointBook", appointBookStats);
+        // 预约到院台：当天约好的号里抽了多少人今天真来（没来的留给日终结转）
+        m.put("arrivals", arrivalDesk == null ? Map.of() : arrivalDesk.snapshot());
+        m.put("arrivalsLeft", arrivalDesk == null ? 0 : arrivalDesk.remaining());
+        // 日终结转：昨天及以前的遗留收口了没有
+        m.put("dayEndSettle", dayEndSettleStats);
         // 开诊就绪：哪个科今天真能挂号→签到→接诊，哪个科因为没分诊护士不放号
         m.put("readiness", readinessStats);
         m.put("opdNurseRoster", opdNurseStats);

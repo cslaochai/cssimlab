@@ -70,6 +70,7 @@ public class BizAutoStarter implements ApplicationRunner {
         startPayFlow();
         startSettlement();
         startMerchantOnboard();
+        startOpdDayEnd();
         // 通用引擎、门诊链路、输液各有各的开关：只想让门诊按真实节奏跑，
         // 就关掉通用引擎（cs-sim.auto-start=false）而保留 journey.auto-start=true。
         boolean anyAuto = props.isAutoStart()
@@ -378,6 +379,26 @@ public class BizAutoStarter implements ApplicationRunner {
                 }
             } catch (Exception e) {
                 log.warn("商户进件未成功：{}", e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 开诊前收口（日终结转）。
+     *
+     * <p>HIS 的结转定时挂在 00:10，仿真与 HIS 早上才起，那个点没人跑，于是每天的
+     * 「没到院预约号」一直停在已挂号 + 待收费。门诊链路启动时 init 里已经跑过一次，
+     * 这里再挂一条兜底节拍：进程常驻过夜、链路跨天重铺时也能把前一天的遗留收掉。
+     *
+     * <p>幂等：同一营业日只跑一次；HIS 侧也只处理「还留着遗留的日期」。
+     */
+    private void startOpdDayEnd() {
+        ticker.registerFixed("opd-day-end", 600, 6 * 3600, () -> {
+            try {
+                Map<String, Object> r = journey.dayEndSettle(false);
+                log.debug("日终结转兜底巡检：{}", r.get("state"));
+            } catch (Exception e) {
+                log.warn("日终结转兜底巡检未成功：{}", e.getMessage());
             }
         });
     }

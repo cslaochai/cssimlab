@@ -1258,6 +1258,9 @@ public class JourneyService {
             JourneyRunner.Trace t;
             try {
                 if (arrival != null) {
+                    // 到院即落一条在途实例：一条门诊链路要走十几分钟，等收口才落库的话
+                    // 看板上永远是「约了不来、待收费不动」。先把人挂出来，收口时同一幂等键直接改终态。
+                    persistArrivalStart(arrival);
                     t = runner.run(arrival, true, random.nextBoolean());
                 } else if (reuse != null) {
                     t = runner.run(reuse, true, random.nextBoolean());
@@ -1283,7 +1286,9 @@ public class JourneyService {
             // 关掉真实节奏则是压测档，用连点式的短间隔（那是压测，不是门诊）。
             long gap;
             if (props.getJourney().isRealistic()) {
-                gap = 20_000L + random.nextInt(60_000);
+                // 「上一位离院到下一个患者到院」的抖动。并发已经是同时在院人数，
+                // 间隔再留 20-80 秒＝每线程一小时只跑 40 位，当天预约号根本消化不完。
+                gap = 8_000L + random.nextInt(12_000);
             } else if (paced) {
                 gap = nextPaceMillis();
             } else {
@@ -1420,6 +1425,27 @@ public class JourneyService {
             persist.bumpDaily("OUTPATIENT", t.success() ? "ok" : "bizError", 1, null);
         } catch (Exception e) {
             log.warn("[simlab-persist] 门诊实例留痕失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 预约患者到院先落一条 RUNNING 实例。
+     *
+     * <p>幂等键与 {@link #persistTrace} 完全一致（患者 + 挂号号），所以收口时 startInstance 命中在途行、
+     * 直接改终态，不会多出一行；预约号当天只消费一次，也不会被第二个线程重复落库。
+     */
+    private void persistArrivalStart(com.cs.simlab.biz.journey.AdoptedAppoint a) {
+        if (persist == null || a == null) {
+            return;
+        }
+        try {
+            String idem = "OUTPATIENT:" + a.patientName() + ":" + a.registId();
+            persist.startInstance(new SimPersistService.InstanceCreate(
+                    "OUTPATIENT", a.patientName(), a.patientId(), a.patientName(),
+                    a.deptId(), a.deptName(), a.doctorName(), String.valueOf(a.registId()),
+                    "缴费", "缴挂号费", idem, "{}"));
+        } catch (Exception e) {
+            log.warn("[simlab-persist] 在途实例落库失败: {}", e.getMessage());
         }
     }
 

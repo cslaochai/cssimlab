@@ -63,6 +63,9 @@ public final class DutyRosterService {
      */
     private final RosterGate gate;
 
+    /** HIS 库直读人员目录：找值班候选人是「读」，一条 SQL 取全院在岗的人，不再逐个点位分页问接口。 */
+    private final HisDbDirectory hisDb;
+
     /**
      * 全院数据范围的读取人（医务调配员）：总值班的候选人是全院各科医生，
      * 归口排班员只读得到自己科，靠他才能看到候选人在本科室的门诊/在岗班。
@@ -89,6 +92,7 @@ public final class DutyRosterService {
         this.props = props;
         this.http = http;
         this.auth = auth;
+        this.hisDb = HisDbDirectory.from(props);
         this.gate = new RosterGate(http);
         this.gate.setArbiter(RosterArbiter.of(props));
     }
@@ -472,8 +476,24 @@ public final class DutyRosterService {
     private List<Candidate> loadCandidates(String token, JsonNode type, BizSimProperties.DutyRoster.Line cfg) {
         String staffType = type.path("requiredStaffType").asText("");
         String positions = type.path("requiredPositions").asText("");
-        List<Candidate> out = new ArrayList<>();
-        Set<Long> seen = new TreeSet<>();
+        Map<Long, Candidate> out = new LinkedHashMap<>();
+        // 读走库：一条 SQL 取该岗位类别当前在岗的人，本地去掉超管与被排除的人。
+        // 接口那条是按职务码逐次分页问（每页 200 行封顶），点位多的时候既慢又会漏人。
+        List<HisDbDirectory.Person> fromDb = hisDb == null ? List.of()
+                : hisDb.peopleOfStaffType(parseIntOrNull(staffType), null);
+        for (HisDbDirectory.Person p : fromDb) {
+            if (p.empId() <= 0 || "超级管理员".equals(p.empName()) || out.containsKey(p.empId())) {
+                continue;
+            }
+            if (cfg != null && cfg.getExcludeEmployeeIds() != null
+                    && cfg.getExcludeEmployeeIds().contains(p.empId())) {
+                continue;
+            }
+            out.put(p.empId(), new Candidate(p.empId(), p.empName(), "", p.deptId()));
+        }
+        if (!out.isEmpty()) {
+            return new ArrayList<>(out.values());
+        }
         for (String pos : positions.split(",")) {
             if (pos.isBlank()) {
                 continue;
@@ -491,17 +511,29 @@ public final class DutyRosterService {
                 long id = n.path("id").asLong();
                 String name = n.path("empName").asText("");
                 // 超级管理员是给运维留的后门账号，不排进值班表
-                if (id <= 0 || "超级管理员".equals(name) || !seen.add(id)) {
+                if (id <= 0 || "超级管理员".equals(name) || out.containsKey(id)) {
                     continue;
                 }
                 if (cfg != null && cfg.getExcludeEmployeeIds() != null
                         && cfg.getExcludeEmployeeIds().contains(id)) {
                     continue;
                 }
-                out.add(new Candidate(id, name, n.path("positionName").asText(""), n.path("deptId").asLong(0)));
+                out.put(id, new Candidate(id, name, n.path("positionName").asText(""), n.path("deptId").asLong(0)));
             }
         }
-        return out;
+        return new ArrayList<>(out.values());
+    }
+
+    /** 岗位类别是字符串码（「1」/「医生」都能配）：能转成数字才走库，转不了就退回接口那条。 */
+    private Integer parseIntOrNull(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(raw.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /** 已排的「日期|点位」→ 主键与发布态：已发布的跳过，草稿/待审核的补提交审核。 */

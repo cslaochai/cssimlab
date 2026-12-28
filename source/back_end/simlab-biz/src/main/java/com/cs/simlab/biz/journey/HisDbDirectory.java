@@ -37,6 +37,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>配置或 HIS 库连不上就 {@link #available()} 返回 false，调用方退回接口目录 / yml 快照，
  * 不让「库挂了」变成「仿真起不来」。
+ *
+ * <p>全进程共用一个实例（{@link #from} 按 url+账号做单例）：人员快照与各维度查询结果只有一份缓存，
+ * 各服务自己 {@code new} 一份等于同一张人员表被反复查、各自各的断连冷却。
  */
 public final class HisDbDirectory {
 
@@ -87,6 +90,14 @@ public final class HisDbDirectory {
     private volatile Cached<List<Person>> snapshot;
     private volatile Cached<Set<String>> activeAccounts;
 
+    /**
+     * 全进程共用一个实例：HTTP 缓存、断连冷却、人员快照都只维护一份。
+     *
+     * <p>一台 HIS 库对应一个目录——各服务各自 {@code new} 一份，等于同一张人员表被反复查
+     * （每次启动几十条 SQL），也各自各的冷却状态。
+     */
+    private static final Map<String, HisDbDirectory> SHARED = new ConcurrentHashMap<>();
+
     private HisDbDirectory(String url, String username, String password) {
         this.url = url;
         this.username = username;
@@ -102,7 +113,8 @@ public final class HisDbDirectory {
         if (cfg.getUrl() == null || cfg.getUrl().isBlank()) {
             return null;
         }
-        return new HisDbDirectory(cfg.getUrl(), cfg.getUsername(), cfg.getPassword());
+        String key = cfg.getUrl() + "#" + cfg.getUsername();
+        return SHARED.computeIfAbsent(key, k -> new HisDbDirectory(cfg.getUrl(), cfg.getUsername(), cfg.getPassword()));
     }
 
     /** 直读能力：已配置且最近没失败过。 */
@@ -127,12 +139,65 @@ public final class HisDbDirectory {
             return cached.value();
         }
         try {
-            List<Person> rows = query(roleCode, deptId == null || deptId <= 0 ? null : deptId);
+            List<Person> rows = query(List.of(roleCode), null, deptId == null || deptId <= 0 ? null : deptId);
             byRole.put(key, new Cached<>(rows, System.currentTimeMillis()));
             return rows;
         } catch (RuntimeException e) {
             broken();
             log.warn("直连 HIS 库取 {} 在岗人员失败，{} 分钟内不再直读：{}", roleCode, TTL_MS / 60000, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 若干角色之一（+ 科室）当前在岗的人：一条 SQL 取全，调用侧再按角色细分。
+     *
+     * <p>用于「按岗位码集合找候选」（总值班点位、科室医师池）这类场景：
+     * 原来按角色逐个调 {@code listPage} 是 N 次分页请求 + 每页 200 行上限，人多了会漏。
+     */
+    public List<Person> peopleOfRoles(Collection<String> roleCodes, Long deptId) {
+        List<String> codes = roleCodes == null ? List.of()
+                : roleCodes.stream().filter(c -> c != null && !c.isBlank()).distinct().toList();
+        if (!available() || codes.isEmpty()) {
+            return List.of();
+        }
+        String key = "roles:" + String.join(",", codes) + "@" + (deptId == null || deptId <= 0 ? "-" : deptId);
+        Cached<List<Person>> cached = byRole.get(key);
+        if (cached != null && cached.fresh()) {
+            return cached.value();
+        }
+        try {
+            List<Person> rows = query(codes, null, deptId == null || deptId <= 0 ? null : deptId);
+            byRole.put(key, new Cached<>(rows, System.currentTimeMillis()));
+            return rows;
+        } catch (RuntimeException e) {
+            broken();
+            log.warn("直连 HIS 库取 {} 在岗人员失败，{} 分钟内不再直读：{}", codes, TTL_MS / 60000, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 某岗位类别（{@code sys_role.staff_type}：1医生 2护理 3医技 4药学 5收费 6行政其他）的在岗人。
+     *
+     * <p>按类别拉人是一条 SQL；接口那条是按科室分页 + 每页 200 上限，科室人多就漏。
+     */
+    public List<Person> peopleOfStaffType(Integer staffType, Long deptId) {
+        if (!available() || staffType == null) {
+            return List.of();
+        }
+        String key = "staffType:" + staffType + "@" + (deptId == null || deptId <= 0 ? "-" : deptId);
+        Cached<List<Person>> cached = byRole.get(key);
+        if (cached != null && cached.fresh()) {
+            return cached.value();
+        }
+        try {
+            List<Person> rows = query(null, staffType, deptId == null || deptId <= 0 ? null : deptId);
+            byRole.put(key, new Cached<>(rows, System.currentTimeMillis()));
+            return rows;
+        } catch (RuntimeException e) {
+            broken();
+            log.warn("直连 HIS 库取岗位类别 {} 在岗人员失败，{} 分钟内不再直读：{}", staffType, TTL_MS / 60000, e.getMessage());
             return List.of();
         }
     }
@@ -188,7 +253,7 @@ public final class HisDbDirectory {
             return cached.value();
         }
         try {
-            List<Person> rows = query(null, null);
+            List<Person> rows = query(null, null, null);
             snapshot = new Cached<>(rows, System.currentTimeMillis());
             return rows;
         } catch (RuntimeException e) {
@@ -455,18 +520,24 @@ public final class HisDbDirectory {
               AND (p.expire_date IS NULL OR p.expire_date >= CURDATE())
             """;
 
-    private List<Person> query(String roleCode, Long deptId) {
+    private List<Person> query(Collection<String> roleCodes, Integer staffType, Long deptId) {
         StringBuilder sql = new StringBuilder(SQL);
         List<Object> args = new ArrayList<>();
-        if (roleCode != null && !roleCode.isBlank()) {
-            sql.append("  AND r.role_code = ?\n");
-            args.add(roleCode);
+        if (roleCodes != null && !roleCodes.isEmpty()) {
+            sql.append("  AND r.role_code IN (")
+                    .append(roleCodes.stream().map(c -> "?").collect(java.util.stream.Collectors.joining(",")))
+                    .append(")\n");
+            args.addAll(roleCodes);
+        }
+        if (staffType != null) {
+            sql.append("  AND r.staff_type = ?\n");
+            args.add(staffType);
         }
         if (deptId != null && deptId > 0) {
             sql.append("  AND p.dept_id = ?\n");
             args.add(deptId);
         }
-        sql.append(roleCode == null
+        sql.append(roleCodes == null || roleCodes.isEmpty()
                 ? "ORDER BY e.dept_id, e.id, p.is_primary DESC\n"
                 : "ORDER BY (u.user_name IS NULL), p.is_primary DESC, e.hire_date\n");
         try (Connection conn = connect();

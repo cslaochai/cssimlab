@@ -70,6 +70,8 @@ public final class OpdAppointBook {
         RoleSession read = reader != null ? reader : registrar;
         int days = Math.max(1, Math.min(7, daysAhead));
         int perUnit = Math.max(1, props.getJourney().getAppointPerUnit());
+        int perDayLimit = Math.max(1, props.getJourney().getMaxVisitsPerPatientPerDay());
+        preloadExisting(read, days);
         Map<String, Integer> byDay = new LinkedHashMap<>();
         AtomicInteger units = new AtomicInteger();
         AtomicInteger unitsTouched = new AtomicInteger();
@@ -95,7 +97,7 @@ public final class OpdAppointBook {
                     }
                     units.incrementAndGet();
                     int want = Math.min(perUnit, row.path("availableSource").asInt(0));
-                    int done = bookSchedule(registrar, scheduleId, row, day, want, skipped, failed);
+                    int done = bookSchedule(registrar, scheduleId, row, day, want, perDayLimit, skipped, failed);
                     if (done > 0) {
                         unitsTouched.incrementAndGet();
                     }
@@ -128,9 +130,48 @@ public final class OpdAppointBook {
         return byDay;
     }
 
+    /**
+     * 预热未来区间已有的在途号：重启/重铺前按 HIS 存量号回填患者当日已用次数，
+     * 防止内存计数丢失后同一患者在同一天被反复再约。急诊号不占此口径，不纳入计数。
+     */
+    private void preloadExisting(RoleSession reader, int days) {
+        LocalDate start = LocalDate.now().plusDays(1);
+        LocalDate end = LocalDate.now().plusDays(days);
+        ObjectNode q = http.mapper().createObjectNode();
+        q.put("startDate", start.format(DAY));
+        q.put("endDate", end.format(DAY));
+        CallResult r = http.post("/appoint/boardList", reader.token(), q.toString());
+        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
+            return;
+        }
+        Map<String, AtomicInteger> existing = new ConcurrentHashMap<>();
+        for (JsonNode n : r.data()) {
+            int status = n.path("registStatus").asInt(0);
+            if (status != 1 && status != 2 && status != 3) {
+                continue;
+            }
+            int type = n.path("registType").asInt(0);
+            if (type == 3) {
+                continue;
+            }
+            long pid = n.path("patientId").asLong(0);
+            String visit = n.path("visitDate").asText("");
+            if (pid <= 0 || visit.isBlank()) {
+                continue;
+            }
+            existing.computeIfAbsent(pid + "|" + visit, k -> new AtomicInteger()).incrementAndGet();
+        }
+        existing.forEach((k, v) -> {
+            int sep = k.indexOf('|');
+            long pid = Long.parseLong(k.substring(0, sep));
+            LocalDate date = LocalDate.parse(k.substring(sep + 1));
+            pool.preloadUsage(pid, date, v.get());
+        });
+    }
+
     /** 一个排班能约几个：号段还有余号才约，号段余量与排班余量都算。 */
     private int bookSchedule(RoleSession registrar, long scheduleId, JsonNode row, LocalDate day,
-                             int want, AtomicInteger skipped, AtomicInteger failed) {
+                             int want, int perDayLimit, AtomicInteger skipped, AtomicInteger failed) {
         List<JsonNode> segs = slots(registrar, scheduleId);
         if (segs.isEmpty()) {
             return 0;
@@ -158,7 +199,7 @@ public final class OpdAppointBook {
             if (seg == null) {
                 break;
             }
-            ReusedPatient patient = pool.size() == 0 ? null : pool.next(random, day, 1);
+            ReusedPatient patient = pool.size() == 0 ? null : pool.next(random, day, perDayLimit);
             if (patient == null || patient.patientId() <= 0) {
                 skipped.incrementAndGet();
                 break;

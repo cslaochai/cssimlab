@@ -1,6 +1,7 @@
 package com.cs.simlab.web;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.hisread.HisReadPort;
 import com.cs.simlab.biz.engine.BizSimulationEngine;
 import com.cs.simlab.common.scenario.Scenario;
 import com.cs.simlab.common.scenario.ScenarioLoader;
@@ -48,9 +49,11 @@ public class SimLabConfig {
     /** 门诊全链路仿真：跨岗位的一条龙，和剧本引擎共用同一个 HIS 地址。 */
     @Bean
     public JourneyService journeyService(BizSimProperties props, DevicePlatformEngine devices,
-                                         SimPersistService persist) {
+                                         SimPersistService persist, HisReadPort hisRead) {
         JourneyService service = new JourneyService(props, devices);
         service.setPersist(persist);
+        // 目录类基础数据（药品、检验/检查项目）直读 HIS 库，不再走 selectList 接口
+        service.setHisRead(hisRead);
         return service;
     }
 

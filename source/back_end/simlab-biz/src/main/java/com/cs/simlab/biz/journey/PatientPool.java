@@ -101,4 +101,21 @@ public final class PatientPool {
     public List<ReusedPatient> snapshot() {
         return new ArrayList<>(items);
     }
+
+    /**
+     * 预热存量在途号计数：进程重启/重铺时，按 HIS 已有的在途号回填当日已用次数，
+     * 避免内存计数丢失后把同一患者在同一天反复再约一遍。
+     *
+     * @param patientId 患者ID
+     * @param date      就诊日
+     * @param count     该患者当日已有在途号数量（已有的次数取大值，不覆盖）
+     */
+    public void preloadUsage(Long patientId, LocalDate date, int count) {
+        if (patientId == null || date == null || count <= 0) {
+            return;
+        }
+        usedToday.compute(patientId, (k, v) ->
+                v != null && date.equals(v.date()) ? new DayUse(date, Math.max(v.count(), count))
+                        : new DayUse(date, count));
+    }
 }

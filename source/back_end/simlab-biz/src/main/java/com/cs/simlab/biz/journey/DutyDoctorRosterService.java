@@ -64,6 +64,9 @@ public final class DutyDoctorRosterService {
      */
     private final RosterGate gate;
 
+    /** HIS 库直读人员目录：科室医师池是「读」，一条 SQL 取全，不再按科室分页问接口。 */
+    private final HisDbDirectory hisDb;
+
     /** 账号 → 已切好岗位的会话。 */
     private final Map<String, RoleSession> sessions = new HashMap<>();
 
@@ -78,6 +81,7 @@ public final class DutyDoctorRosterService {
         this.http = http;
         this.cfg = cfg;
         this.auth = new AuthClient(http);
+        this.hisDb = HisDbDirectory.from(props);
         this.gate = new RosterGate(http);
         this.gate.setArbiter(RosterArbiter.of(props));
     }
@@ -316,6 +320,22 @@ public final class DutyDoctorRosterService {
 
     /** 拉本科室在职在岗人员：按品种角色码匹配，账号启用且在职，岗位覆盖本次排班日期。 */
     private List<Doctor> loadDoctors(long deptId) {
+        // 读走库：一条 SQL 直接按角色码集合 + 科室取人，岗位有效期/在职口径已写在 SQL 里。
+        // 接口那条要按科室分页拉 200 行再本地剥岗位，科室人多就漏。
+        if (hisDb != null && hisDb.available()) {
+            List<HisDbDirectory.Person> rows = hisDb.peopleOfRoles(cfg.getRoleCodes(), deptId);
+            if (!rows.isEmpty()) {
+                List<Doctor> out = new ArrayList<>();
+                Set<Long> seen = new LinkedHashSet<>();
+                for (HisDbDirectory.Person p : rows) {
+                    if (p.empId() <= 0 || !seen.add(p.empId())) {
+                        continue;
+                    }
+                    out.add(new Doctor(p.empId(), p.empName()));
+                }
+                return out;
+            }
+        }
         CallResult r = http.get("/system/employee/listPage?deptId=" + deptId
                         + "&pageNum=1&pageSize=200&status=1&employmentStatus=1",
                 readerSession().token());

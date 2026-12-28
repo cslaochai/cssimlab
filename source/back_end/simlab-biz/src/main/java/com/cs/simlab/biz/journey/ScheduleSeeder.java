@@ -32,6 +32,9 @@ public final class ScheduleSeeder {
     private final JsonHttp http;
     /** 写班之前的占用闸门：门诊的班撞上的往往不是别的门诊，是总值班和昨晚的夜班。 */
     private final RosterGate gate;
+
+    /** HIS 库直读人员目录：出诊候选医师是「读」，一条 SQL 按岗位类别 + 科室取全。 */
+    private final HisDbDirectory hisDb;
     /** 科室 → 写不进去的账号（HIS 判过越权）：学到一次就别每个医生都再撞一遍。 */
     private final Map<Long, java.util.Set<String>> badWriters = new java.util.concurrent.ConcurrentHashMap<>();
     /** 启动时从 HIS 花名册解析出的矩阵；为空时退回 yml 配置。 */
@@ -70,6 +73,7 @@ public final class ScheduleSeeder {
     public ScheduleSeeder(BizSimProperties props, JsonHttp http) {
         this.props = props;
         this.http = http;
+        this.hisDb = HisDbDirectory.from(props);
         this.gate = new RosterGate(http);
         // 规则表认不出的异常交给模型判（没配端点时为 null，行为跟以前一样）
         this.gate.setArbiter(RosterArbiter.of(props));
@@ -587,6 +591,22 @@ public final class ScheduleSeeder {
         Pool hit = doctorPools.get(deptId);
         if (hit != null && System.currentTimeMillis() - hit.at() < 3600_000L) {
             return hit.docs();
+        }
+        // 读走库：一条 SQL 按岗位类别（1医生）+ 科室取全。接口那条 pageSize=50 是硬上限，
+        // 科室医生超过 50 人就会漏排，且每个科室都要单独问一次。
+        if (hisDb != null && hisDb.available()) {
+            List<HisDbDirectory.Person> rows = hisDb.peopleOfStaffType(1, deptId);
+            if (!rows.isEmpty()) {
+                List<Doc> docs = new ArrayList<>();
+                java.util.Set<Long> seen = new java.util.LinkedHashSet<>();
+                for (HisDbDirectory.Person p : rows) {
+                    if (p.empId() > 0 && !p.empName().isBlank() && seen.add(p.empId())) {
+                        docs.add(new Doc(p.empId(), p.empName()));
+                    }
+                }
+                doctorPools.put(deptId, new Pool(System.currentTimeMillis(), docs));
+                return docs;
+            }
         }
         RoleSession cand = reader != null && reader.token() != null && !reader.token().isBlank()
                 ? reader : hospitalScheduler;

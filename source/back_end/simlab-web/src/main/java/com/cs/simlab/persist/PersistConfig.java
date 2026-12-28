@@ -17,7 +17,7 @@ import java.time.LocalDateTime;
  * <p>仿真进程没有登录态，审计人字段不填；只补 createTime/updateTime。
  */
 @Configuration
-@MapperScan("com.cs.simlab.persist.mapper")
+@MapperScan({"com.cs.simlab.persist.mapper", "com.cs.simlab.persist.hisread.mapper"})
 public class PersistConfig {
 
     @Bean

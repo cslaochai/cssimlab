@@ -3,6 +3,7 @@ package com.cs.simlab.biz.journey;
 import com.cs.simlab.common.util.SimRand;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.hisread.HisReadPort;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -30,6 +31,14 @@ public final class MasterDataService {
     private final BizSimProperties props;
     private final JsonHttp http;
     private final ScheduleSeeder seeder;
+
+    /**
+     * HIS 库只读端口（可空）：目录类数据（药品、检验/检查项目）直连 HIS 库一条 SQL 取全。
+     *
+     * <p>HIS 的 {@code selectList} 是按科室/数据范围过滤的下拉接口，拿它当「全量目录」用：
+     * 一页有上限、口径由接口自己拼，而且每个目录都要走一次登录态。库直读只看表，口径写在 SQL 里。
+     */
+    private volatile HisReadPort hisRead;
 
     private volatile List<SlotInfo> slots = new ArrayList<>();
     /** 当天当班看板：排班的分配口径，号源池只是它的原料。 */
@@ -61,6 +70,11 @@ public final class MasterDataService {
     /** 注入 HIS 花名册矩阵；为空时 seeder 自行退回 yml 兜底。 */
     public void setRosterDepts(List<BizSimProperties.Journey.Dept> depts) {
         seeder.setRosterDepts(depts);
+    }
+
+    /** 注入 HIS 库只读端口：药品/检验/检查目录改直读库，取不到再退回接口。 */
+    public void setHisRead(HisReadPort hisRead) {
+        this.hisRead = hisRead;
     }
 
     /**
@@ -503,6 +517,15 @@ public final class MasterDataService {
         }
         BizSimProperties.Journey cfg = props.getJourney();
         long wantId = cfg.getDrugId() == null ? 0 : cfg.getDrugId();
+        // 读走库：西药目录一条 SQL 取全，按配置 id 命中；库不可用再退回 selectList 接口
+        HisReadPort port = hisRead;
+        if (port != null) {
+            List<Drug> fromDb = catalogOf(port.drugs(1), wantId);
+            if (!fromDb.isEmpty()) {
+                drug = fromDb.get(0);
+                return drug;
+            }
+        }
         CallResult r = http.get("/system/drug/selectList?drugType=1", admin == null ? null : admin.token());
         if (r.bizCode() == 200 && r.data() != null && r.data().isArray() && r.data().size() > 0) {
             JsonNode hit = null;
@@ -553,6 +576,15 @@ public final class MasterDataService {
     }
 
     private List<Drug> loadCatalog(RoleSession admin, int drugType) {
+        // 读走库：drugType 1 西药 / 2 中成药，一条 SQL 取全量目录
+        HisReadPort port = hisRead;
+        if (port != null) {
+            List<Drug> fromDb = catalogOf(port.drugs(drugType), 0);
+            if (!fromDb.isEmpty()) {
+                log.info("药品目录就绪（库直读）：drugType={}，{} 味", drugType, fromDb.size());
+                return fromDb;
+            }
+        }
         CallResult r = http.get("/system/drug/selectList?drugType=" + drugType, admin == null ? null : admin.token());
         List<Drug> out = new ArrayList<>();
         if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
@@ -573,13 +605,31 @@ public final class MasterDataService {
         return out;
     }
 
+    /** 库里的药品行 → 业务用的 {@link Drug}；wantId > 0 时把它排到第一位（配置指定的那味药）。 */
+    private List<Drug> catalogOf(List<HisReadPort.DrugRow> rows, long wantId) {
+        List<Drug> out = new ArrayList<>(rows.size());
+        Drug wanted = null;
+        for (HisReadPort.DrugRow r : rows) {
+            Drug d = new Drug(r.id(), r.code(), r.name(), r.spec(), r.unit(), r.unit(), r.specialFlag());
+            if (wantId > 0 && r.id() == wantId) {
+                wanted = d;
+            }
+            out.add(d);
+        }
+        if (wanted != null) {
+            out.remove(wanted);
+            out.add(0, wanted);
+        }
+        return out;
+    }
+
     /** 检验项目全池（首次调用拉取，之后复用；接口失败返回空表，调用方退回单项目兜底）。 */
     public List<PriceItem> labPool(RoleSession admin) {
         List<PriceItem> pool = labPool;
         if (pool != null && !pool.isEmpty()) {
             return pool;
         }
-        pool = loadItemPool("/system/medical-item/laboratory/selectList", admin);
+        pool = loadItemPool("/system/medical-item/laboratory/selectList", admin, true);
         if (!pool.isEmpty()) {
             labPool = pool;
             log.info("检验项目池就绪：{} 项，单价 {}-{} 元", pool.size(),
@@ -594,7 +644,7 @@ public final class MasterDataService {
         if (pool != null && !pool.isEmpty()) {
             return pool;
         }
-        pool = loadItemPool("/system/medical-item/inspection/selectList", admin);
+        pool = loadItemPool("/system/medical-item/inspection/selectList", admin, false);
         if (!pool.isEmpty()) {
             inspectionPool = pool;
             log.info("检查项目池就绪：{} 项", pool.size());
@@ -602,7 +652,20 @@ public final class MasterDataService {
         return pool;
     }
 
-    private List<PriceItem> loadItemPool(String path, RoleSession admin) {
+    private List<PriceItem> loadItemPool(String path, RoleSession admin, boolean laboratory) {
+        // 读走库：检验/检查目录各一条 SQL 取全（按价格排序），接口只做兜底
+        HisReadPort port = hisRead;
+        if (port != null) {
+            List<HisReadPort.ItemRow> rows = laboratory ? port.laboratoryItems() : port.inspectionItems();
+            if (!rows.isEmpty()) {
+                List<PriceItem> fromDb = new ArrayList<>(rows.size());
+                for (HisReadPort.ItemRow r : rows) {
+                    fromDb.add(new PriceItem(r.id(), r.name(), r.code(), r.price()));
+                }
+                fromDb.sort(java.util.Comparator.comparing(PriceItem::price));
+                return fromDb;
+            }
+        }
         CallResult r = http.get(path, admin == null ? null : admin.token());
         List<PriceItem> out = new ArrayList<>();
         if (r.bizCode() != 200 || r.data() == null || !r.data().isArray()) {
@@ -628,12 +691,10 @@ public final class MasterDataService {
         }
         BizSimProperties.Journey cfg = props.getJourney();
         long wantId = cfg.getLaboratoryItemId() == null ? 0 : cfg.getLaboratoryItemId();
-        CallResult r = http.get("/system/medical-item/laboratory/selectList", admin == null ? null : admin.token());
-        JsonNode hit = matchById(r, wantId);
-        if (hit != null) {
-            labItem = new Item(hit.path("id").asLong());
-        } else if (wantId > 0) {
-            labItem = new Item(wantId);
+        // 复用已经拉到的项目池（库直读），不再为「只取一个 id」多问一次接口
+        long id = pickItemId(labPool(admin), wantId);
+        if (id > 0) {
+            labItem = new Item(id);
         }
         return labItem;
     }
@@ -644,30 +705,24 @@ public final class MasterDataService {
         }
         BizSimProperties.Journey cfg = props.getJourney();
         long wantId = cfg.getInspectionItemId() == null ? 0 : cfg.getInspectionItemId();
-        CallResult r = http.get("/system/medical-item/inspection/selectList", admin == null ? null : admin.token());
-        JsonNode hit = matchById(r, wantId);
-        if (hit != null) {
-            inspectionItem = new Item(hit.path("id").asLong());
-        } else if (wantId > 0) {
-            inspectionItem = new Item(wantId);
+        long id = pickItemId(inspectionPool(admin), wantId);
+        if (id > 0) {
+            inspectionItem = new Item(id);
         }
         return inspectionItem;
     }
 
-    /** 目录里按配置 id 匹配；没配 id 或没匹配上时取第一条。 */
-    private JsonNode matchById(CallResult r, long wantId) {
-        if (r.bizCode() != 200 || r.data() == null || !r.data().isArray() || r.data().size() == 0) {
-            return null;
-        }
+    /** 目录里按配置 id 匹配；没配 id 或没匹配上时取价格最低的一项（池已按价格排序）。 */
+    private long pickItemId(List<PriceItem> pool, long wantId) {
         if (wantId > 0) {
-            for (JsonNode n : r.data()) {
-                if (n.path("id").asLong() == wantId) {
-                    return n;
+            for (PriceItem p : pool) {
+                if (p.id() == wantId) {
+                    return wantId;
                 }
             }
-            return null;
+            return wantId;
         }
-        return r.data().get(0);
+        return pool.isEmpty() ? 0 : pool.get(0).id();
     }
 
     /**

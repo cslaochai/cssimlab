@@ -32,6 +32,9 @@ public final class PostDirectory {
     private final String username;
     private final String password;
 
+    /** HIS 库直读目录（可空）：有就省掉两段分页 + 按姓名对齐。 */
+    private final HisDbDirectory hisDb;
+
     /** admin 令牌：第一次要用的时候才登录，跟主流程的会话分开，互不影响。 */
     private String token;
     /**
@@ -56,10 +59,19 @@ public final class PostDirectory {
     private final Map<Long, Long> usersAt = new HashMap<>();
 
     public PostDirectory(JsonHttp http, AuthClient auth, String username, String password) {
+        this(http, auth, username, password, null);
+    }
+
+    /**
+     * @param hisDb HIS 库直读目录；给了就优先直读（一条 SQL 同时带姓名 + 账号 + 科室 + 角色），
+     *              没配库或库不可用时退回接口那套「员工表 + 账号表按姓名对齐」
+     */
+    public PostDirectory(JsonHttp http, AuthClient auth, String username, String password, HisDbDirectory hisDb) {
         this.http = http;
         this.auth = auth;
         this.username = username;
         this.password = password;
+        this.hisDb = hisDb;
     }
 
     /**
@@ -74,6 +86,14 @@ public final class PostDirectory {
             return null;
         }
         try {
+            if (hisDb != null && hisDb.available()) {
+                for (HisDbDirectory.Person p : hisDb.peopleOfRole(roleCode, deptId)) {
+                    String user = p.userName();
+                    if (user != null && !user.isBlank() && !user.equals(exclude)) {
+                        return user;
+                    }
+                }
+            }
             for (Emp emp : employees(roleCode, deptId)) {
                 String user = usersOf(emp.deptId).get(emp.name);
                 if (user != null && !user.isBlank() && !user.equals(exclude)) {

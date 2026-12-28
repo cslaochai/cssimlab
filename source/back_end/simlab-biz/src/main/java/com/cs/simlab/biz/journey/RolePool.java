@@ -158,7 +158,7 @@ public final class RolePool {
         UserDirectory dir = UserDirectory.load(http, auth, props.getUsername(), props.getPassword(), db);
         // 配置里的账号是快照：人调岗、离职之后就对不上了，登录失败时回 HIS 查一次当前在岗的人
         PostDirectory postDir = props.isDirectoryFill()
-                ? new PostDirectory(http, auth, props.getUsername(), props.getPassword()) : null;
+                ? new PostDirectory(http, auth, props.getUsername(), props.getPassword(), HisDbDirectory.from(props)) : null;
         pool.props = props;
         pool.http = http;
         pool.auth = auth;

@@ -89,6 +89,9 @@ public final class NurseRosterTopUpService {
     private final AuthClient auth;
     private final ObjectMapper mapper = new ObjectMapper();
 
+    /** HIS 库直读人员目录：查科室现有护士是「读」，一条 SQL 取全，不再分页问接口。 */
+    private final HisDbDirectory hisDb;
+
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile String phase = "idle";
     private volatile int deptsDone;
@@ -99,6 +102,7 @@ public final class NurseRosterTopUpService {
         this.props = props;
         this.http = http;
         this.auth = new AuthClient(http);
+        this.hisDb = HisDbDirectory.from(props);
     }
 
     // ───────────────────────── 对外入口 ─────────────────────────
@@ -276,6 +280,21 @@ public final class NurseRosterTopUpService {
 
     /** 列出科室现有在职护士（10014 有效岗位），顺带把现有姓名收进查重集合。 */
     private List<NurseRef> listNurses(String token, long deptId, Set<String> existingNames) {
+        if (hisDb != null && hisDb.available()) {
+            List<HisDbDirectory.Person> rows = hisDb.peopleOfRoles(List.of(ROLE_NURSE), deptId);
+            if (!rows.isEmpty()) {
+                List<NurseRef> out = new ArrayList<>();
+                Set<Long> seen = new LinkedHashSet<>();
+                for (HisDbDirectory.Person p : rows) {
+                    if (p.empId() <= 0 || !seen.add(p.empId())) {
+                        continue;
+                    }
+                    out.add(new NurseRef(p.empId(), p.empName(), p.empType(), true));
+                    existingNames.add(p.empName());
+                }
+                return out;
+            }
+        }
         CallResult r = http.get("/system/employee/listPage?deptId=" + deptId
                 + "&pageNum=1&pageSize=200&status=1&employmentStatus=1", token);
         requireOk(r, "查科室员工");

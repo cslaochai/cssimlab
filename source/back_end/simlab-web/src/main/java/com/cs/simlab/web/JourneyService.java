@@ -76,6 +76,9 @@ public class JourneyService {
     /** 留痕持久化：实例/环节落 hn_simlab；留痕库不可用时不影响仿真主流程。 */
     private SimPersistService persist;
 
+    /** HIS 库只读端口：目录类基础数据直读库（读走库、写走接口）。 */
+    private com.cs.simlab.biz.hisread.HisReadPort hisRead;
+
     private volatile RolePool pool;
     private volatile MasterDataService master;
     /** 医保局端参保开户：新患者建档前先在 CSMIS 落档案，否则个账刷不动。 */
@@ -168,6 +171,8 @@ public class JourneyService {
     private volatile com.cs.simlab.biz.journey.OpdAppointBook appointBook;
     private volatile java.time.LocalDate appointBookDay;
     private volatile Map<String, Object> appointBookStats = Map.of();
+    /** 重复预约号收口最近一次结果（看板只读）。 */
+    private volatile Map<String, Object> appointCleanupStats = Map.of();
 
     /** 预约到院台：把当天已约未到院的号接回门诊链路（预约 → 到院 → 缴费 → 签到 的那一环）。 */
     private volatile com.cs.simlab.biz.journey.AppointArrivalDesk arrivalDesk;
@@ -199,6 +204,15 @@ public class JourneyService {
     /** 装配层注入留痕服务（构造器不带持久化，保持业务引擎可脱离数据库单测）。 */
     public void setPersist(SimPersistService persist) {
         this.persist = persist;
+    }
+
+    /**
+     * 装配层注入 HIS 库只读端口：目录类基础数据（药品、检验/检查项目）直读库。
+     *
+     * <p>读走库、写走 HIS 接口：库只用来「看清事实」，新增/修改/删除仍然只能调接口。
+     */
+    public void setHisRead(com.cs.simlab.biz.hisread.HisReadPort hisRead) {
+        this.hisRead = hisRead;
     }
 
     /** 登录各岗位、刷号源。失败不抛出：看板会显示缺哪个岗位。 */
@@ -245,6 +259,8 @@ public class JourneyService {
         pool = rebuilt;
         master = new MasterDataService(props, http);
         master.setRosterDepts(rosterDepts);
+        // 药品/检验/检查目录直读 HIS 库（读走库），库不可用才退回 selectList 接口
+        master.setHisRead(hisRead);
         // 开班按科室用自己的排班员：科室排班员是 data_scope=3，跨科开班会被 HIS 判越权。
         master.setDeptScheduler(pool::schedulerFor);
         // 补排班按「科室 × 医生」逐条写，必须用不受科室范围限制的岗位（医务调配员 10045）。
@@ -280,6 +296,8 @@ public class JourneyService {
         dayEndSettle(false);
         // 未来几天的号是「提前约」出去的：这一步铺完，HIS 的预约看板才有数
         seedAppointBook();
+        // 一次性收口：清掉历史多轮铺号堆出来的同日重复预约号（开关默认关）
+        seedAppointCleanup();
         log.info("门诊链路就绪：岗位 {}，号源 {} 个", pool.snapshot(), master.slotCount());
     }
 
@@ -474,6 +492,23 @@ public class JourneyService {
         });
     }
 
+    /** 重复预约号收口（一次性脏数据治理，开关 appointCleanup 开启才跑）。 */
+    private void seedAppointCleanup() {
+        if (!props.getJourney().isAppointCleanup()) {
+            return;
+        }
+        com.cs.simlab.biz.journey.RoleSession registrar = pool.registrar();
+        int days = props.getJourney().getAppointDaysAhead();
+        Thread.ofVirtual().name("sim-appoint-cleanup").start(() -> {
+            try {
+                var service = new com.cs.simlab.biz.journey.AppointCleanupService(new JsonHttp(props.getBaseUrl()));
+                appointCleanupStats = service.cleanup(registrar, days);
+            } catch (Exception e) {
+                appointCleanupStats = Map.of("error", String.valueOf(e.getMessage()));
+                log.warn("重复预约号收口失败：{}", e.getMessage());
+            }
+        });
+    }
     /**
      * 开诊前收口：把昨天及以前没走完的挂号单结转到终态。
      *
@@ -2439,6 +2474,8 @@ public class JourneyService {
         m.put("opdBoard", master == null ? Map.of() : master.boardStats());
         // 门诊预约簿：未来几天已经约住多少号（HIS 的预约看板要靠它才有数）
         m.put("appointBook", appointBookStats);
+        // 重复预约号收口：最近一轮退掉多少多余号
+        m.put("appointCleanup", appointCleanupStats);
         // 预约到院台：当天约好的号里抽了多少人今天真来（没来的留给日终结转）
         m.put("arrivals", arrivalDesk == null ? Map.of() : arrivalDesk.snapshot());
         m.put("arrivalsLeft", arrivalDesk == null ? 0 : arrivalDesk.remaining());

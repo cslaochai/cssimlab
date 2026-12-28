@@ -945,6 +945,11 @@ public class BizSimProperties {
         /** 每个出诊单元预置几个预约号：6 × 200 个单元 ≈ 1200 个/天，与三甲预约占比同量级。 */
         private int appointPerUnit = 6;
         /**
+         * 启动时收口重复预约号：同一患者同一就诊日只留最早一张，多余号退号。
+         * 一次性脏数据治理档，默认关闭；清完存量后保持关闭。
+         */
+        private boolean appointCleanup = false;
+        /**
          * 预约到院率：约出去的号今天真来了几成。
          *
          * <p>预约簿只管「把未来几天的号约住」，到院这一环必须由当天链路接上：按这个比例从当天
@@ -1351,6 +1356,14 @@ public class BizSimProperties {
 
         public void setAppointPerUnit(int appointPerUnit) {
             this.appointPerUnit = appointPerUnit;
+        }
+
+        public boolean isAppointCleanup() {
+            return appointCleanup;
+        }
+
+        public void setAppointCleanup(boolean appointCleanup) {
+            this.appointCleanup = appointCleanup;
         }
 
         public double getArrivalRate() {

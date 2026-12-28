@@ -110,7 +110,33 @@ public class JsonHttp implements AutoCloseable {
         return send(b.build());
     }
 
+    /**
+     * 读 HIS 的库直读委托（全进程一个）。
+     *
+     * <p>仿真里 40 多个 service 各自 {@code new JsonHttp(...)}，逐个注入实例不现实，
+     * 所以放在类级：装配层注册一次，所有实例的 {@link #get} 都先问它。它只接管「有表可读」的路径，
+     * 认不出的路径原样走 HTTP。
+     */
+    private static volatile ReadDelegator readDelegator;
+
+    /** 注册库直读委托；传 null 恢复全部走接口。 */
+    public static void setReadDelegator(ReadDelegator delegator) {
+        readDelegator = delegator;
+    }
+
     public CallResult get(String path, String token) {
+        ReadDelegator delegator = readDelegator;
+        if (delegator != null) {
+            try {
+                CallResult fromDb = delegator.read(path, token);
+                if (fromDb != null) {
+                    return fromDb;
+                }
+            } catch (RuntimeException e) {
+                // 库读失败不阻断业务：退回接口读，口径与接口返回一致
+                log.warn("库直读 {} 失败，退回接口：{}", path, e.getMessage());
+            }
+        }
         HttpRequest.Builder b = request(path, token).GET();
         return send(b.build());
     }

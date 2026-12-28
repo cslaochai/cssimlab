@@ -96,7 +96,7 @@ public final class AppointArrivalDesk {
                 arrived.add(a);
             }
         }
-        Collections.shuffle(arrived, random);
+        Collections.sort(arrived, java.util.Comparator.comparing(AdoptedAppoint::slotTime));
         queue.clear();
         queue.addAll(arrived);
         loadedDay = today;
@@ -118,7 +118,47 @@ public final class AppointArrivalDesk {
 
     /** 领一张到院号；没有就返回 null，调用方退回现场挂号。 */
     public AdoptedAppoint poll() {
+        return poll(java.time.LocalDateTime.now());
+    }
+
+    /**
+     * 按时段领号：只有「号源时段已经到了」的患者才准到院。
+     *
+     * <p>以前是按到院率抽一批直接洗牌领走，11 点的号可能在 8 点半就敲门、8 点半的号排到下午，
+     * 预约时段在系统里毫无意义。现在队列按 slotStart 升序，到点才放人。
+     */
+    public AdoptedAppoint poll(java.time.LocalDateTime now) {
+        AdoptedAppoint head = queue.peekFirst();
+        if (head == null) {
+            return null;
+        }
+        java.time.LocalDateTime due = slotTime(head.slotTime());
+        if (due != null && due.isAfter(now)) {
+            return null;
+        }
         return queue.pollFirst();
+    }
+
+    /** 队头那一位的号源时段（看板展示「下一批几点到院」）。 */
+    public String nextDueSlot() {
+        AdoptedAppoint head = queue.peekFirst();
+        return head == null ? "" : head.slotTime();
+    }
+
+    private static java.time.LocalDateTime slotTime(String slotStart) {
+        if (slotStart == null || slotStart.isBlank()) {
+            return null;
+        }
+        try {
+            String s = slotStart.trim().replace('T', ' ');
+            if (s.length() == 16) {
+                s = s + ":00";
+            }
+            return java.time.LocalDateTime.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        } catch (Exception e) {
+            // 时段解析不了就当作已到点，别让整队卡死
+            return null;
+        }
     }
 
     private List<AdoptedAppoint> fetchToday(RoleSession reader, LocalDate day) {

@@ -382,6 +382,7 @@ public final class CheckupActor {
             return auditInspection(techs, tech2, recordId, pin);
         }
         CallResult checkIn = null;
+        CallResult started = null;
         RoleSession tech = null;
         if (techs != null) {
             for (RoleSession candidate : techs) {
@@ -392,6 +393,17 @@ public final class CheckupActor {
                 if (checkIn.bizCode() == 200) {
                     tech = candidate;
                     break;
+                }
+                if (String.valueOf(checkIn.message()).contains("仅已登记记录可以签到")) {
+                    // 预约台「到检即签到」已经把单子置成已签到/在检，签到口再签必被拒。
+                    // 用同一个技师做下一步「开始检查」，能开就是他的科室接得下来，不能开就换下一位。
+                    CallResult probeStart = http.post(
+                            "/medicaltech/inspection/start?recordId=" + recordId, candidate.token(), "{}");
+                    if (probeStart.bizCode() == 200) {
+                        tech = candidate;
+                        started = probeStart;
+                        break;
+                    }
                 }
             }
         }
@@ -406,7 +418,9 @@ public final class CheckupActor {
                     ? new Act(false, "INS_CHECKIN", "没有可用的检查技师岗位", 0, 0, 0, null)
                     : toAct("INS_CHECKIN", checkIn);
         }
-        CallResult started = http.post("/medicaltech/inspection/start?recordId=" + recordId, tech.token(), "{}");
+        if (started == null) {
+            started = http.post("/medicaltech/inspection/start?recordId=" + recordId, tech.token(), "{}");
+        }
         if (started.bizCode() != 200) {
             return toAct("INS_START", started);
         }

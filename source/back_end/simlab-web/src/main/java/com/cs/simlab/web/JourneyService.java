@@ -2442,6 +2442,8 @@ public class JourneyService {
         // 预约到院台：当天约好的号里抽了多少人今天真来（没来的留给日终结转）
         m.put("arrivals", arrivalDesk == null ? Map.of() : arrivalDesk.snapshot());
         m.put("arrivalsLeft", arrivalDesk == null ? 0 : arrivalDesk.remaining());
+        // 队头那一位的号源时段：到院按时段放人，看板据此说明「对的号还没到点」
+        m.put("arrivalsNextSlot", arrivalDesk == null ? "" : arrivalDesk.nextDueSlot());
         // 日终结转：昨天及以前的遗留收口了没有
         m.put("dayEndSettle", dayEndSettleStats);
         // 开诊就绪：哪个科今天真能挂号→签到→接诊，哪个科因为没分诊护士不放号

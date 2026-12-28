@@ -571,14 +571,14 @@ cs-sim:
     first-delay-seconds: 30       # 启动后首轮延迟（秒）
     user: qiqihang                # 检查技师（medtech:examAppoint:list/add/edit）
     password: "123456"            # 演示账号统一口令
-    book-batch-size: 8            # 单轮最多占号几张
-    window-days: 2                # 只约就诊日期在「今天 - N 天」内的申请
+    book-batch-size: 40           # 单轮最多占号几张（预约岗一天处理几百张，按批推）
+    window-days: 3                # 只约就诊日期在「今天 - N 天」内的申请（门诊检查一般当周完成）
     today-ratio: 0.6              # 优先排今天的比例（今日已预约/到检才有数）
-    arrive-batch-size: 5          # 单轮最多签到几张
+    arrive-batch-size: 40         # 单轮最多签到几张
     arrive-ahead-minutes: 30      # 时段开始前多少分钟内可以签到
     arrive-window-minutes: 180    # 时段开始后多少分钟内还能签到（超出留人工处理）
     # 检查报告相位：已出结果(4) 的放射检查单 → 写报告 → 审核 → 发布（只做执行科室在放射科的项目）
-    exec-batch-size: 4            # 单轮最多发几份放射报告（0 = 关掉这一相）
+    exec-batch-size: 40           # 单轮最多发几份放射报告（0 = 关掉这一相）
     sign-pin: "246810"            # 医师 CA 软签 PIN（报告医师签名 / 审核签名）
     list-user: admin             # 只读管理员：拉「已出结果」检查单（技师岗位数据范围只有本科室，会漏单）
     radiodoc: cenlinyue           # 放射科 诊断医师（书写报告并签报告医师名）
@@ -1920,3 +1920,4 @@ cs-sim:
     mq-result-topic: his/sim/lab/result
     mq-qos: 1
     device-id: SIM-LAB-01
+

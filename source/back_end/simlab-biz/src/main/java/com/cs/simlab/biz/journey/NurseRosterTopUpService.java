@@ -82,7 +82,7 @@ public final class NurseRosterTopUpService {
             "晶", "琳", "洁", "敏", "雪", "蓉", "薇", "彤", "璐", "瑶",
             "娜", "娟", "萍", "艳", "芳", "莉", "秀", "兰", "慧", "燕"};
     private static final String[] PHONE_PREFIX = {
-            "135", "136", "137", "138", "139", "150", "151", "152", "158", "159", "186", "187", "188"};
+            "140"};
 
     private final BizSimProperties props;
     private final JsonHttp http;

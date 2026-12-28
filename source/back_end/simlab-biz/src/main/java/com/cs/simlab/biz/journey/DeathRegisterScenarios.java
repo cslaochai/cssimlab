@@ -328,7 +328,7 @@ public final class DeathRegisterScenarios {
         b.put("bodyTransportTime", LocalDateTime.now().format(TS));
         b.put("relativeName", "仿真家属");
         b.put("relativeRelation", "子女");
-        b.put("relativePhone", "13800001234");
+        b.put("relativePhone", "14000000000");
         b.putArray("receivedCopies").add("1").add("4");
         b.put("receiveTime", LocalDateTime.now().format(TS));
         b.put("disputeFlag", 0);

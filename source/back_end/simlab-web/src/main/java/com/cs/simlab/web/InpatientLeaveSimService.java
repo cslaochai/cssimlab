@@ -331,7 +331,7 @@ public class InpatientLeaveSimService {
         body.put("destination", pick(DESTINATIONS));
         body.put("companionName", companionName);
         body.put("companionRelation", relation);
-        body.put("companionPhone", "138" + String.format("%08d", random.nextInt(100_000_000)));
+        body.put("companionPhone", "140" + String.format("%08d", random.nextInt(100_000_000)));
         body.put("expectedLeaveTime", now.format(TS));
         body.put("expectedReturnTime", now.plusMinutes(plannedMinutes).format(TS));
         body.put("remark", TAG);

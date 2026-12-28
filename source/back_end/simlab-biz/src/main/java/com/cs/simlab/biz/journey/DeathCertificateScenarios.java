@@ -295,7 +295,7 @@ public final class DeathCertificateScenarios {
         b.put("autopsyFlag", 0);
         b.put("relativeName", "仿真家属");
         b.put("relativeRelation", "子女");
-        b.put("relativePhone", "13800001234");
+        b.put("relativePhone", "14000000000");
         if (underlyingCode != null) {
             b.put("underlyingIcdCode", underlyingCode);
         }

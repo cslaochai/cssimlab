@@ -375,7 +375,7 @@ public class ExamAppointSimService {
         ObjectNode q = http.mapper().createObjectNode();
         q.put("recordStatus", RESULTED);
         q.put("pageNum", 1);
-        q.put("pageSize", Math.min(50, execBatchSize * 5));
+        q.put("pageSize", 100);
 
         CallResult r = call(INSPECTION_LIST_PATH, reader, q.toString());
         if (!ok(r)) {
@@ -398,8 +398,12 @@ public class ExamAppointSimService {
             if (recordId.isBlank()) {
                 continue;
             }
-            if (!deptName.contains("放射")) {
-                log.debug("检查预约仿真 跳过非放射检查单 {}（执行科室 {}）", recordId, deptName);
+            // 服务端的 recordStatus 过滤不总是生效（接口兼容读写两种口径），拿到的行自己再筛一遍
+            if (row.path("recordStatus").asInt(0) != RESULTED) {
+                continue;
+            }
+            if (!isRadiologyItem(deptName, itemName)) {
+                log.debug("检查预约仿真 跳过非放射项目 {}（{} / {}）", recordId, itemName, deptName);
                 continue;
             }
             try {
@@ -420,6 +424,30 @@ public class ExamAppointSimService {
             return null;
         }
         return data.isArray() ? data : data.path("records");
+    }
+
+    /**
+     * 是不是放射诊断工作站能出报告的项目（DR/CT/MR/钼靶/造影/透视/摄片）。
+     *
+     * <p>彩超、心电、骨密度、内镜这些项目在检查项目目录里也可能挂在放射科执行，
+     * 但报告由超声、心电工作站出，送放射诊断口必被拒——按项目名先挑出来，别每轮重撞。
+     */
+    private boolean isRadiologyItem(String deptName, String itemName) {
+        if (itemName.isBlank()) {
+            return false;
+        }
+        String n = itemName;
+        for (String keyword : List.of("彩超", "超声", "心电图", "骨密度", "内镜", "胃镜", "肠镜",
+                "肺功能", "脑电图", "肌电图", "眼底", "TCD", "动脉硬化", "PPD", "结核菌素")) {
+            if (n.contains(keyword)) {
+                return false;
+            }
+        }
+        if (n.contains("DR") || n.contains("CT") || n.contains("MR") || n.contains("片")
+                || n.contains("造影") || n.contains("钼靶") || n.contains("透视") || n.contains("摄片")) {
+            return true;
+        }
+        return deptName.contains("放射");
     }
 
     /** 一张放射单走完报告链：写报告（没有就提交）→ 审核（待审核才审）→ 发布。 */
@@ -457,6 +485,12 @@ public class ExamAppointSimService {
             rep.put("pin", signPin);
             CallResult submitted = call(RADIO_SUBMIT_PATH, doc, rep.toString());
             if (!ok(submitted)) {
+                if (String.valueOf(submitted.message()).contains("不是放射检查")) {
+                    // 彩超/心电/骨密度这类项目挂在放射科名下但由超声、心电工作站出报告，
+                    // 送进放射诊断口必被拒；这不是链路故障，交给对应工作站的仿真去写。
+                    log.debug("检查预约仿真 跳过非放射项目 {}（{}）", recordId, itemName);
+                    return false;
+                }
                 fail("写报告", recordId, submitted, execFailedTotal);
                 return false;
             }
@@ -475,8 +509,22 @@ public class ExamAppointSimService {
             review.put("pin", signPin);
             CallResult audited = call(RADIO_AUDIT_PATH, audit, review.toString());
             if (!ok(audited)) {
-                fail("审核报告", recordId, audited, execFailedTotal);
-                return false;
+                String msg = String.valueOf(audited.message());
+                if (msg.contains("自己书写")) {
+                    // 存量报告里有写报告人就是这位审核人的（早期链路两人混用），换另一位诊断医师审
+                    CallResult retry = call(RADIO_AUDIT_PATH, doc, review.toString());
+                    if (!ok(retry)) {
+                        fail("审核报告", recordId, retry, execFailedTotal);
+                        return false;
+                    }
+                } else if (msg.contains("已有审核医师签名")) {
+                    // 记录状态与签名不一致的存量单：签名已落，重签必被拒，不去重撞
+                    log.debug("检查预约仿真 报告已签名，跳过 {}（{}）", recordId, msg);
+                    return false;
+                } else {
+                    fail("审核报告", recordId, audited, execFailedTotal);
+                    return false;
+                }
             }
         }
 

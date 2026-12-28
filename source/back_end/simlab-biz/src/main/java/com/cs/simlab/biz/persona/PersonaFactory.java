@@ -259,11 +259,11 @@ public final class PersonaFactory {
             "职员", "工人", "教师", "公务员", "医护人员", "个体经营", "农民", "自由职业",
             "企业管理者", "工程师", "会计", "销售", "司机", "厨师", "保安", "服务员", "无业"};
 
-    private static final String[] PHONE_PREFIX = {
-            "130", "131", "132", "135", "136", "137", "138", "139", "145", "147",
-            "150", "151", "152", "153", "155", "156", "157", "158", "159", "166",
-            "176", "177", "178", "180", "181", "182", "183", "184", "185", "186",
-            "187", "188", "189", "191", "198", "199"};
+    /**
+     * 手机号统一用 140 段：工信部未向公众移动通信分配 140~144，扫出来是空号，
+     * 又能过 HIS 的 {@code ^1[3-9]\d{9}$} 校验。别再按真实运营商号段随机。
+     */
+    private static final String[] PHONE_PREFIX = {"140"};
 
     /** 各地患者占比：本院在长沙，本地为主，外省来就医的也不少。 */
     private static final List<Region>[] REGION_BUCKETS = castBuckets();
@@ -348,7 +348,9 @@ public final class PersonaFactory {
     private static Persona build(Random r, int gender, LocalDate birth, int fixedMarital) {
         Region region = region(r);
         String name = name(r, gender, birth.getYear());
-        String idCard = idCard(r, birth, gender, region.areaCode());
+        // 身份证前 6 位固定 999999：国家行政区划里没有这个编码，校验位仍按 GB 11643 算对，
+        // HIS 侧只校验格式+生日+校验位，能正常建档；区县再真实也不落进证件号。
+        String idCard = idCard(r, birth, gender, "999999");
         String phone = phone(r);
         int marital = fixedMarital >= 0 ? fixedMarital : maritalStatus(r, birth);
         String occupation = occupation(r, birth);
@@ -437,7 +439,7 @@ public final class PersonaFactory {
     }
 
     /**
-     * 造一个校验位正确的员工身份证号（在职年龄 25~60 岁，长沙岳麓区划）。
+     * 造一个校验位正确的员工身份证号（在职年龄 25~60 岁，区划用不存在的 999999）。
      *
      * <p>HIS 的员工建档接口把身份证号改成了必填（新增必填、编辑不许清空），
      * 造人脚本不带上证件号直接 400，所以人事/护士补员/医技建号三处统一走这里，
@@ -446,7 +448,7 @@ public final class PersonaFactory {
     public static String idCardForStaff(int gender) {
         Random r = SimRand.r();
         LocalDate birth = LocalDate.now().minusYears(25 + r.nextInt(36)).minusDays(r.nextInt(365));
-        return idCard(r, birth, gender == 0 ? 1 : gender, "430104");
+        return idCard(r, birth, gender == 0 ? 1 : gender, "999999");
     }
 
     /** 18 位：6 位区划 + 8 位生日 + 3 位顺序（第 17 位奇偶跟性别）+ 1 位校验。 */
@@ -519,9 +521,14 @@ public final class PersonaFactory {
         return list.get(r.nextInt(list.size()));
     }
 
-    /** 市区住到「路 + 号 + 小区 + 楼栋」，县城还会有一半落在乡镇村里。 */
+    /**
+     * 市区住到「路 + 号 + 小区 + 楼栋」，县城还会有一半落在乡镇村里。
+     *
+     * <p>行政区划一律写「示例省示例市示例区」——住址要和身份证的 999999 对得上，
+     * 也不能让地址自己指到真实区县；街号、小区、楼栋照旧随机，保证门牌看得出差异。
+     */
     private static String address(Random r, Region region) {
-        StringBuilder sb = new StringBuilder(region.fullName());
+        StringBuilder sb = new StringBuilder("示例省示例市示例区");
         boolean urban = region.county().endsWith("区");
         if (urban || r.nextInt(100) < 55) {
             sb.append(STREETS[r.nextInt(STREETS.length)]).append(r.nextInt(300) + 1).append("号");

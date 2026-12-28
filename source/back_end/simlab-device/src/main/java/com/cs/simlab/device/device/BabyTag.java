@@ -109,7 +109,8 @@ public class BabyTag extends DeviceRuntime {
     @Override
     protected void step() {
         // 抱婴外出/洗澡会短暂离开房间，超出病区就是越界；超过 OUT_MAX_MS 视为已回房（婴儿不会一直待在走廊）
-        if (chance(probPerTick(1.2, false, props.getEventScale()))) {
+        // 抱婴离开授权区是低频演示事件：约 6~7 小时一次，避免护士站被离区弹框反复打断。
+        if (chance(probPerTick(0.15, false, props.getEventScale()))) {
             if (!area.equals(room)) {
                 area = room;
                 rssi = -55 - rnd.nextInt(0, 10);

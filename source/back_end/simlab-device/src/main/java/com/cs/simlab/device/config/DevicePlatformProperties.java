@@ -125,7 +125,7 @@ public class DevicePlatformProperties {
     private double coldchainCompressorFaultPerDay = 0.5;
     private double infusionOcclusionPerHour = 1.5;
     private double infusionPowerLossPerDay = 1.0;
-    private double assetMovePerHour = 3;
+    private double assetMovePerHour = 0.08;
 
     /**
      * 扩展设备：按类型配数量与采样周期，键就是主题里的 deviceType（env / gas / bed /

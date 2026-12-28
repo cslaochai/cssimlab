@@ -112,7 +112,8 @@ cs-platform:
   coldchain-compressor-fault-per-day: 0.5
   infusion-occlusion-per-hour: 1.5
   infusion-power-loss-per-day: 1.0
-  asset-move-per-hour: 0.3
+  # 定位信标移动按“每台每小时”计；0.08 ≈ 12 小时才可能发生一次位置变化，避免离区弹框刷屏。
+  asset-move-per-hour: 0.08
 
   # 扩展设备：键 = 主题里的 deviceType，value = 数量 + 采样周期。
   # 想加场景就加一行，不用改代码；count 写 0 就是关掉该类设备。

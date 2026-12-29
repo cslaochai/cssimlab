@@ -153,6 +153,22 @@ public class BizSimProperties {
     /** 出院随访 → 满意度评价闭环：消化真实出院生成的随访任务，自动发放问卷并回收/推送/拒答。 */
     private FollowupSurvey followupSurvey = new FollowupSurvey();
 
+    /**
+     * 医疗废物：当日有手术/处置的科室登记 → 暂存间交接 → 处置公司处置。
+     *
+     * <p>医废不是临床数据，但也不是凭空造的——条例要求「科室按日按类别登记重量、交接双方签字」，
+     * 所以这条节拍按科室×日×类别补登记，动作全部落在手术室护士与供应室管理员的真账号上。
+     */
+    private Waste waste = new Waste();
+
+    /**
+     * 病理闭环：术中/切除标本登记 → 接收 → 取材制块 → 初诊 → 审核 → 发布。
+     *
+     * <p>建单来源只认当日已完成手术的标本（手术申请里送检标记），不凭空造份病理单；
+     * 报告人 ≠ 审核人这条业务铁律由两个同角色不同账号的会话保证。
+     */
+    private Pathology pathology = new Pathology();
+
     /** 病案域：归档核验 → 编码任务池 → 统计上报 → 急诊交班，病案室/统计员/急诊医生的岗位动作。 */
     private Archive archive = new Archive();
 
@@ -302,6 +318,22 @@ public class BizSimProperties {
 
     public void setFollowupSurvey(FollowupSurvey followupSurvey) {
         this.followupSurvey = followupSurvey;
+    }
+
+    public Waste getWaste() {
+        return waste;
+    }
+
+    public void setWaste(Waste waste) {
+        this.waste = waste;
+    }
+
+    public Pathology getPathology() {
+        return pathology;
+    }
+
+    public void setPathology(Pathology pathology) {
+        this.pathology = pathology;
     }
 
     public Archive getArchive() {
@@ -4034,6 +4066,119 @@ public class BizSimProperties {
         public void setTokenRefreshMinutes(int tokenRefreshMinutes) { this.tokenRefreshMinutes = tokenRefreshMinutes; }
         public double getLowScoreRatio() { return lowScoreRatio; }
         public void setLowScoreRatio(double lowScoreRatio) { this.lowScoreRatio = lowScoreRatio; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 医疗废物闭环：科室日终登记 → 暂存间交接 → 处置公司处置。
+     *
+     * <p>粒度按《医疗废物管理条例》的登记口径：产生科室 × 自然日 × 医废类别 × 重量（kg），
+     * 不是每台手术一条。科室来源取当日已完成手术的申请科室；没有手术的科室不硬造。
+     */
+    public static class Waste {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 首轮延后（秒）：先探岗位池，池子好立刻推一轮。 */
+        private int firstDelaySeconds = 60;
+        /** 巡检间隔（分钟）：一天里会多次补登记与推进状态。 */
+        private int tickMinutes = 30;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每轮最多补登记几个科室（控制接口次数）。 */
+        private int maxDeptPerRound = 6;
+        /** 收集到交接的最短间隔（分钟）：刚登记就交接不符合实际，要有一个暂存过程。 */
+        private int handoverAfterMinutes = 45;
+        /** 交接到处置的最短间隔（分钟）。 */
+        private int disposeAfterMinutes = 30;
+        /** 每轮最多推进多少条交接/处置。 */
+        private int maxAdvancePerRound = 20;
+        /** 每轮最多登记几条（含感染性与损伤性各一条）。 */
+        private int maxRegisterPerRound = 12;
+        /** 处置单位名称。 */
+        private String disposalCompany = "长沙医废处置中心";
+        /** 感染性医废单科室单日重量区间（kg）。 */
+        private double[] infectiousKg = {1.8, 6.5};
+        /** 损伤性医废单科室单日重量区间（kg）。 */
+        private double[] sharpKg = {0.3, 1.6};
+        /** 病理性医废单科室单日重量区间（kg）：术中切下组织的日汇总。 */
+        private double[] pathologicKg = {0.2, 1.2};
+        /** 单步失败后的冷却（分钟）。 */
+        private int cooldownMinutes = 30;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxDeptPerRound() { return maxDeptPerRound; }
+        public void setMaxDeptPerRound(int maxDeptPerRound) { this.maxDeptPerRound = maxDeptPerRound; }
+        public int getHandoverAfterMinutes() { return handoverAfterMinutes; }
+        public void setHandoverAfterMinutes(int handoverAfterMinutes) { this.handoverAfterMinutes = handoverAfterMinutes; }
+        public int getDisposeAfterMinutes() { return disposeAfterMinutes; }
+        public void setDisposeAfterMinutes(int disposeAfterMinutes) { this.disposeAfterMinutes = disposeAfterMinutes; }
+        public int getMaxAdvancePerRound() { return maxAdvancePerRound; }
+        public void setMaxAdvancePerRound(int maxAdvancePerRound) { this.maxAdvancePerRound = maxAdvancePerRound; }
+        public int getMaxRegisterPerRound() { return maxRegisterPerRound; }
+        public void setMaxRegisterPerRound(int maxRegisterPerRound) { this.maxRegisterPerRound = maxRegisterPerRound; }
+        public String getDisposalCompany() { return disposalCompany; }
+        public void setDisposalCompany(String disposalCompany) { this.disposalCompany = disposalCompany; }
+        public double[] getInfectiousKg() { return infectiousKg; }
+        public void setInfectiousKg(double[] infectiousKg) { this.infectiousKg = infectiousKg; }
+        public double[] getSharpKg() { return sharpKg; }
+        public void setSharpKg(double[] sharpKg) { this.sharpKg = sharpKg; }
+        public double[] getPathologicKg() { return pathologicKg; }
+        public void setPathologicKg(double[] pathologicKg) { this.pathologicKg = pathologicKg; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 病理闭环：术中或切除标本 → 接收 → 取材/制块/切片 → 初诊 → 审核 → 发布。
+     *
+     * <p>病理单不是随便造的：只有当日已完成手术、且该患者当日还没有病理单时才登记一张常规石蜡单，
+     * 取材部位取术式名。之后每轮每单只推进一步，让「已登记 → 已接收 → 已取材 → 已切片 →
+     * 已出报告 → 已审核 → 已发布」这条路在页面上真能看见。
+     */
+    public static class Pathology {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 首轮延后（秒）。 */
+        private int firstDelaySeconds = 90;
+        /** 巡检间隔（分钟）：病理是小时级业务，演示里压到 5 分钟一档。 */
+        private int tickMinutes = 5;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每轮最多推进几张单（含新建）。 */
+        private int maxPerRound = 6;
+        /** 收口最近几天没走完的在办单（重启/停机留下的半截单）。 */
+        private int backfillDays = 3;
+        /** 单张单子某一步失败后的冷却（分钟）。 */
+        private int cooldownMinutes = 20;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxPerRound() { return maxPerRound; }
+        public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
+        public int getBackfillDays() { return backfillDays; }
+        public void setBackfillDays(int backfillDays) { this.backfillDays = backfillDays; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }

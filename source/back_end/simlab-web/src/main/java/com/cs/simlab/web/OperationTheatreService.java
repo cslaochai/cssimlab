@@ -253,6 +253,14 @@ public class OperationTheatreService {
     private final Set<Long> closedCases = ConcurrentHashMap.newKeySet();
     /** 计划结束超过这么多分钟还没收台的台次，按实际时间收台（结束时间不写回计划点）。 */
     private static final long OVERTIME_FORCE_MINUTES = 20;
+    /**
+     * 超计划结束这么多分钟以上，判为「仿真自己停摆」而不是手术真做长了：按计划结束时间补录。
+     *
+     * <p>没有这条兜底时，巡检一旦被挡（清点明细读不到、权限、HIS 拒单），台次会一路挂到深夜，
+     * 恢复后第一轮就把 now 当结束时间写进 HIS——病案首页和麻醉记录里会出现 4~11 小时的台次，
+     * 比屏上多挂一会儿更难解释。真做长的（超 20~80 分钟）仍按实际时间收。
+     */
+    private static final long OVERTIME_STALL_MINUTES = 80;
     /** 逾期台次巡检节流：10 分钟一次，别每个节拍都去翻历史单。 */
     private volatile long overdueSweepAt = 0L;
     /** 团队轮转游标：今天的台次在几个外科科室之间轮着来，而不是先把一个科的患者排光。 */
@@ -1688,9 +1696,17 @@ public class OperationTheatreService {
                         if (now.isAfter(plannedEnd.plusMinutes(OVERTIME_FORCE_MINUTES))) {
                             // 超时台按实际时间收台：屏上挂的「术中·超时」就是这台真的做长了，
                             // 结束时间不能又写回计划点，否则 HIS 里看不出超时。
-                            end = now;
-                            log.info("台次超时 {} 分钟，按实际时间收台 applyId={}",
-                                    java.time.Duration.between(plannedEnd, now).toMinutes(), applyId);
+                            if (now.isAfter(plannedEnd.plusMinutes(OVERTIME_STALL_MINUTES))) {
+                                // 超到这个程度不是「做长了」，是仿真自己停摆（巡检/清点/权限把收台挡住了），
+                                // 再把 now 写进去就是一台 4~11 小时的手术，病案和麻醉时长全跟着失真。
+                                // 这种台按计划结束时间补录，日志留证，别污染 HIS 的手术时长。
+                                log.warn("台次超时 {} 分钟（≥{} 分钟，判为仿真停摆），按计划结束时间补录 applyId={}",
+                                        java.time.Duration.between(plannedEnd, now).toMinutes(), OVERTIME_STALL_MINUTES, applyId);
+                            } else {
+                                end = now;
+                                log.info("台次超时 {} 分钟，按实际时间收台 applyId={}",
+                                        java.time.Duration.between(plannedEnd, now).toMinutes(), applyId);
+                            }
                         }
                         if (finishCase(token, applyId, start == null ? plannedStart : start, end, r)) finishedNow++;
                     }

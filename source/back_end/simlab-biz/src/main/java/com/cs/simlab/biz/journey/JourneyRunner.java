@@ -977,7 +977,8 @@ public final class JourneyRunner {
             long itemId = 0;
             for (JsonNode item : itemResult.data()) {
                 if (plan.itemCode().equals(item.path("itemCode").asText())) {
-                    itemId = item.path("id").asLong(0);
+                    // 下拉出参的主键叫 itemId（不是 id），写过 id 会让口腔处置单全部「未配置」跳过
+                    itemId = item.path("itemId").asLong(0);
                     break;
                 }
             }

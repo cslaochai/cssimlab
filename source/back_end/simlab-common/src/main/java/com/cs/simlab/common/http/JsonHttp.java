@@ -58,8 +58,12 @@ public class JsonHttp implements AutoCloseable {
     private static final FailureGuard HOST_GUARD = new FailureGuard("HIS");
     private static final String HOST_KEY = "his-host";
 
-    /** 单请求上限：HIS 正常接口 2 秒内返回，15 秒已经是 7 倍冗余，再长只会拖死整条链路的调度窗口。 */
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
+    /**
+     * 单请求上限。普通读接口 2 秒内就回，但「报告审核 / 定稿签发」这类带 CA 签名 + PDF 落盘的接口
+     * 实测要 15~25 秒（签名域另起 REQUIRES_NEW 事务、PDF 走文件落盘），15 秒会把已经签成功的审核判超时，
+     * 于是同一单被反复重投。放宽到 90 秒：超时只用于掐掉真正挂死的请求，不再误伤签名链路。
+     */
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(90);
 
     static {
         // 客户端要比服务端先放弃空闲连接。属性只在首次建池前生效，这里抢在 SHARED_CLIENT 之前设。
@@ -81,11 +85,34 @@ public class JsonHttp implements AutoCloseable {
     }
 
     public CallResult post(String path, String token, String body) {
+        CallResult fromDb = readFromDb(path, token, body);
+        if (fromDb != null) {
+            return fromDb;
+        }
         HttpRequest.Builder b = request(path, token)
                 // 不带 charset：有个别接口按 application/json 精确匹配媒体类型，带参数会 415
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body == null ? "{}" : body, StandardCharsets.UTF_8));
         return send(b.build());
+    }
+
+    /**
+     * POST 形态的读取（HIS 复杂查询）：先问库直读委托，不接管才真发请求。
+     *
+     * <p>写路径不认领，所以这里放行是安全的：委托只认「读接口」的路径，认不出的原样走 HTTP。
+     */
+    private CallResult readFromDb(String path, String token, String body) {
+        ReadDelegator delegator = readDelegator;
+        if (delegator == null) {
+            return null;
+        }
+        try {
+            return delegator.readPost(path, token, body);
+        } catch (RuntimeException e) {
+            // 库读失败不阻断业务：退回接口读，口径与接口返回一致
+            log.warn("库直读(POST) {} 失败，退回接口：{}", path, e.getMessage());
+            return null;
+        }
     }
 
     /**

@@ -584,6 +584,7 @@ cs-sim:
     list-user: admin             # 只读管理员：拉「已出结果」检查单（技师岗位数据范围只有本科室，会漏单）
     radiodoc: cenlinyue           # 放射科 诊断医师（书写报告并签报告医师名）
     radioaudit: lizhizheng        # 放射科 诊断医师（审核，须与写报告的不是同一人）
+    radiofinal: fanghuizhen       # 放射科 主任医师（终审签发，须与报告医师、初审都不是同一人）
     # 检查站审核人按执行科室配：报告只能由本科室技师/医师审，放射诊断医师审不了超声心电的记录
     # （数据范围按岗位科室收口，跨科室直接 500「不在当前岗位的数据范围内」）
     station-audit: "放射科:lizhizheng,超声医学科:guyajuan,功能科:heyahan,内镜中心:shibozhe"

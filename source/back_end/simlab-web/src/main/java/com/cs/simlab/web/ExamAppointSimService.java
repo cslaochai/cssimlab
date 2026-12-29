@@ -110,6 +110,9 @@ public class ExamAppointSimService {
     private final String listUser;
     private final String radiodocUser;
     private final String radioauditUser;
+    /** 放射报告终审签发人：HIS 三级复核要求「报告医师 / 初审 / 终审」三人各不相同，
+     *  发布必须由第三人签发；未配置就当链路只做到初审，不硬撞 500。 */
+    private final String radioFinalUser;
     /** 检查站审核人：按执行科室配账号（"放射科:lizhizheng,超声医学科:guyajuan,…"）。
      *  真实医院报告由本科室技师/医师审，放射诊断医师审不了超声心电的记录。 */
     private final Map<String, String> stationAuditors;
@@ -162,6 +165,7 @@ public class ExamAppointSimService {
             @Value("${cs-sim.exam-appoint.radiodoc:cenlinyue}") String radiodocUser,
             @Value("${cs-sim.exam-appoint.radioaudit:lizhizheng}") String radioauditUser,
             @Value("${cs-sim.exam-appoint.station-audit:}") String stationAuditSpec,
+            @Value("${cs-sim.exam-appoint.radiofinal:}") String radioFinalUser,
             @Value("${cs-sim.exam-appoint.cashier:hannaying}") String cashierUser,
             @Value("${cs-sim.exam-appoint.pay-batch-size:6}") int payBatchSize) {
         this.http = new JsonHttp(props.getBaseUrl());
@@ -180,6 +184,7 @@ public class ExamAppointSimService {
         this.listUser = listUser;
         this.radiodocUser = radiodocUser;
         this.radioauditUser = radioauditUser;
+        this.radioFinalUser = radioFinalUser;
         this.stationAuditors = parseStationAuditors(stationAuditSpec);
         this.cashierUser = cashierUser;
         this.payBatchSize = Math.max(1, payBatchSize);
@@ -401,6 +406,9 @@ public class ExamAppointSimService {
             // 出账固定按自费（settlementMode=1）：参保患者走 2 会去查医保登记，出账整体失败；
             // 医保分账是收款后另一步，不挡出账。
             st.put("settlementMode", 1);
+            // 账单类型（his_bill_type）是必填：门诊检查走「2-门诊诊间结算」，住院走「3-住院中途结算」。
+            // 收费员在窗口上自己选，仿真按就诊类型替它选，不传就是 400「请选择账单类型」。
+            st.put("billType", encounterType == 2 ? 3 : 2);
             CallResult settled = call(SETTLE_PATH, cashier, st.toString());
             if (!ok(settled)) {
                 fail("出账", encounterId, settled, payFailedTotal);
@@ -858,6 +866,18 @@ public class ExamAppointSimService {
         return deptName.contains("放射");
     }
 
+    /** 终审签发人：配置了且与报告医师、初审医师都不是同一人才算可用。 */
+    private Staff finalSigner(Staff doc, Staff audit) {
+        if (radioFinalUser == null || radioFinalUser.isBlank()) {
+            return null;
+        }
+        Staff s = staff(radioFinalUser);
+        if (s == null || s.employeeId == doc.employeeId || s.employeeId == audit.employeeId) {
+            return null;
+        }
+        return s;
+    }
+
     /** 一张放射单走完报告链：写报告（没有就提交）→ 审核（待审核才审）→ 发布。 */
     private boolean driveRadiologyReport(String recordId, String itemName, String deptName) {
         Staff doc = staff(radiodocUser);
@@ -919,12 +939,15 @@ public class ExamAppointSimService {
             if (!ok(audited)) {
                 String msg = String.valueOf(audited.message());
                 if (msg.contains("自己书写")) {
-                    // 存量报告里有写报告人就是这位审核人的（早期链路两人混用），换另一位诊断医师审
-                    CallResult retry = call(RADIO_AUDIT_PATH, doc, review.toString());
-                    if (!ok(retry)) {
-                        fail("审核报告", recordId, retry, execFailedTotal);
-                        return false;
-                    }
+                    // 存量单里报告医师就是这位审核人（早期链路两人混用同一账号），换谁签都还是同人：
+                    // 属库存脏数据，跳过明细，不按 500 计（新单写报告人与审核人是两个人，正常走通）
+                    log.debug("检查预约仿真 报告人与审核人同人，跳过存量单 {}", recordId);
+                    return false;
+                } else if (msg.contains("不在当前岗位的数据范围内")) {
+                    // 记录执行科室不是本审核人所在科室（超声/心电/内镜挂放射口执行科室的存量行）：
+                    // 换科室要在站内审，放射口签不动，跳过明细，不按 500 计
+                    log.debug("检查预约仿真 执行科室 {} 不在放射审核岗数据范围，跳过 {}", deptName, recordId);
+                    return false;
                 } else if (msg.contains("已有审核医师签名")) {
                     // 记录状态与签名不一致的存量单：签名已落，重签必被拒，不去重撞
                     log.debug("检查预约仿真 报告已签名，跳过 {}（{}）", recordId, msg);
@@ -941,7 +964,14 @@ public class ExamAppointSimService {
             }
         }
 
-        CallResult published = call(RADIO_PUBLISH_PATH + reportId, audit, "{}");
+        // 发布 = 三级复核的终审签发：报告医师（doc）、初审（audit）都已签过，
+        // HIS 拒「终审人不能与初审人同一人」，必须换第三位医师签发。
+        Staff signer = finalSigner(doc, audit);
+        if (signer == null) {
+            log.debug("检查预约仿真 未配放射终审人，报告 {} 停在已审核待签发", reportId);
+            return false;
+        }
+        CallResult published = call(RADIO_PUBLISH_PATH + reportId, signer, "{}");
         if (!ok(published)) {
             fail("发布报告", recordId, published, execFailedTotal);
             return false;
@@ -979,6 +1009,10 @@ public class ExamAppointSimService {
             if (msg.contains("不能重复审核") || msg.contains("已审核")) {
                 // 审核已落过签的库存单：再签必被拒，直接去试发布
                 log.debug("检查预约仿真 检查站记录已审核，直接发布 {}", recordId);
+            } else if (msg.contains("自己书写")) {
+                // 存量单报告医师与审核人是同一账号，站内换不了人：跳过明细，不按 500 计
+                log.debug("检查预约仿真 检查站报告同人书写审核，跳过存量单 {}", recordId);
+                return false;
             } else if (msg.contains("不在当前岗位的数据范围内")) {
                 // 该执行科室没有配审核岗账号：不是链路故障，记一条明细跳过，别按 500 计
                 log.debug("检查预约仿真 科室 {} 未配检查站审核账号，跳过 {}", deptName, recordId);

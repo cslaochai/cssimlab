@@ -169,6 +169,21 @@ public class BizSimProperties {
      */
     private Pathology pathology = new Pathology();
 
+    /**
+     * 血液净化闭环：在透患者按处方排班 → 上机（称重/通路核查）→ 下机（称重/超滤量）。
+     *
+     * <p>只对已建档且「在透」的患者排班，靠有效处方出时长与干体重；不新造透析患者档案。
+     */
+    private Dialysis dialysis = new Dialysis();
+
+    /**
+     * 输血闭环：用血审批 → 配血 → 发血 → 双人核对开始输注 → 输注结束。
+     *
+     * <p>不代医师开申请（开单要写指征、备血量、既往输血史，属临床决定），只把 HIS 里
+     * 已存在、还没走完的申请按真岗位账号往下推。
+     */
+    private Transfusion transfusion = new Transfusion();
+
     /** 病案域：归档核验 → 编码任务池 → 统计上报 → 急诊交班，病案室/统计员/急诊医生的岗位动作。 */
     private Archive archive = new Archive();
 
@@ -330,6 +345,14 @@ public class BizSimProperties {
 
     public Pathology getPathology() {
         return pathology;
+    }
+
+    public Dialysis getDialysis() {
+        return dialysis;
+    }
+
+    public Transfusion getTransfusion() {
+        return transfusion;
     }
 
     public void setPathology(Pathology pathology) {
@@ -4179,6 +4202,87 @@ public class BizSimProperties {
         public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
         public int getBackfillDays() { return backfillDays; }
         public void setBackfillDays(int backfillDays) { this.backfillDays = backfillDays; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 血液净化：排班 → 上机 → 下机。
+     *
+     * <p>真实透析一次 4 小时（上午/下午/夜间三班），演示要能在一个下午走完一轮，
+     * 所以「上机后多久允许下机」做成配置（{@code finish-after-minutes}），默认压到 12 分钟；
+     * 其它参数仍是真口径（三班时段、机位同时段唯一、超滤量＝透前－透后体重）。
+     */
+    public static class Dialysis {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 首轮延后（秒）。 */
+        private int firstDelaySeconds = 120;
+        /** 巡检间隔（分钟）。 */
+        private int tickMinutes = 5;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每轮最多推进几张治疗单（含排班）。 */
+        private int maxPerRound = 4;
+        /** 上机后多少分钟允许下机（演示压缩用，真实 4 小时）。 */
+        private int finishAfterMinutes = 12;
+        /** 单张单子某一步失败后的冷却（分钟）。 */
+        private int cooldownMinutes = 20;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxPerRound() { return maxPerRound; }
+        public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
+        public int getFinishAfterMinutes() { return finishAfterMinutes; }
+        public void setFinishAfterMinutes(int finishAfterMinutes) { this.finishAfterMinutes = finishAfterMinutes; }
+        public int getCooldownMinutes() { return cooldownMinutes; }
+        public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
+    }
+
+    /**
+     * 输血闭环：审批 → 配血 → 发血 → 开始输注 → 结束。
+     *
+     * <p>一次真实输血从申请到结束要走几个小时（审批、备血、双人核对、输注观察），
+     * 演示压到每轮推一步、每单一步之间冷却几分钟；审批与配血仍是真规则（职称档、同型、效期、双人核对）。
+     */
+    public static class Transfusion {
+        /** 总开关。 */
+        private boolean enabled = true;
+        /** 开机自动巡检。 */
+        private boolean auto = true;
+        /** 首轮延后（秒）。 */
+        private int firstDelaySeconds = 150;
+        /** 巡检间隔（分钟）。 */
+        private int tickMinutes = 5;
+        /** 岗位池未就绪时的追问间隔（秒）。 */
+        private int poolPollSeconds = 20;
+        /** 每轮每个岗位最多推进几张单。 */
+        private int maxPerRound = 3;
+        /** 同一张单同一步失败后的冷却（分钟）。 */
+        private int cooldownMinutes = 10;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isAuto() { return auto; }
+        public void setAuto(boolean auto) { this.auto = auto; }
+        public int getFirstDelaySeconds() { return firstDelaySeconds; }
+        public void setFirstDelaySeconds(int firstDelaySeconds) { this.firstDelaySeconds = firstDelaySeconds; }
+        public int getTickMinutes() { return tickMinutes; }
+        public void setTickMinutes(int tickMinutes) { this.tickMinutes = tickMinutes; }
+        public int getPoolPollSeconds() { return poolPollSeconds; }
+        public void setPoolPollSeconds(int poolPollSeconds) { this.poolPollSeconds = poolPollSeconds; }
+        public int getMaxPerRound() { return maxPerRound; }
+        public void setMaxPerRound(int maxPerRound) { this.maxPerRound = maxPerRound; }
         public int getCooldownMinutes() { return cooldownMinutes; }
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
     }

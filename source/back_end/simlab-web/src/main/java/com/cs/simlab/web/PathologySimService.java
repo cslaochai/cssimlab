@@ -317,20 +317,10 @@ public class PathologySimService {
         switch (status) {
             case 1 -> call(cfg, doc, row, "/medicaltech/pathology/receive", "接收",
                     b -> b.put("orderId", id));
-            case 2 -> call(cfg, doc, row, "/medicaltech/pathology/process", "取材",
-                    b -> {
-                        b.put("orderId", id);
-                        b.put("targetStatus", 3);
-                    });
-            case 3 -> {
-                int blocks = row.path("blockCount").asInt(0);
-                if (blocks > 0) {
-                    call(cfg, doc, row, "/medicaltech/pathology/process", "切片",
-                            b -> {
-                                b.put("orderId", id);
-                                b.put("targetStatus", 4);
-                            });
-                } else {
+            case 2 -> {
+                // 主单「已接收」只说明标本到位；要推「已取材」必须先生成蜡块并把蜡块本身取到材
+                JsonNode block = firstBlock(doc, id, row);
+                if (block == null) {
                     call(cfg, doc, row, "/medicaltech/pathology/blockUpsert", "登记蜡块",
                             b -> {
                                 b.put("orderId", id);
@@ -339,6 +329,32 @@ public class PathologySimService {
                                 b.put("blockCount", 1);
                                 b.put("sliceCount", 0);
                             });
+                } else if (block.path("status").asInt(0) == 1) {
+                    callBlockAction(cfg, doc, row, block, 1, "蜡块取材");
+                } else {
+                    call(cfg, doc, row, "/medicaltech/pathology/process", "主单取材",
+                            b -> {
+                                b.put("orderId", id);
+                                b.put("targetStatus", 3);
+                            });
+                }
+            }
+            case 3 -> {
+                JsonNode block = firstBlock(doc, id, row);
+                int bs = block == null ? 0 : block.path("status").asInt(0);
+                if (bs == 2) {
+                    callBlockAction(cfg, doc, row, block, 2, "蜡块包埋");
+                } else if (bs == 3) {
+                    callBlockAction(cfg, doc, row, block, 3, "蜡块切片");
+                } else if (bs == 4) {
+                    call(cfg, doc, row, "/medicaltech/pathology/process", "主单制片",
+                            b -> {
+                                b.put("orderId", id);
+                                b.put("targetStatus", 4);
+                            });
+                } else {
+                    addFailure(doc.realName(), "病理推进 " + row.path("orderNo").asText(""),
+                            "蜡块状态异常（" + bs + "），等下一轮");
                 }
             }
             case 4 -> call(cfg, doc, row, "/medicaltech/pathology/report", "初诊", b -> {
@@ -366,6 +382,33 @@ public class PathologySimService {
             default -> {
             }
         }
+    }
+
+    /** 取病理单下的第一个蜡块（列表 VO 只给数量，蜡块状态要读详情）。 */
+    private JsonNode firstBlock(RoleSession session, long orderId, JsonNode row) {
+        CallResult res = http.get("/medicaltech/pathology/getDetailById?orderId=" + orderId, session.token());
+        if (res.bizCode() != 200) {
+            addFailure(session.realName(), "查蜡块 " + row.path("orderNo").asText(""),
+                    res.bizCode() + " " + res.message());
+            return null;
+        }
+        for (JsonNode b : res.data().path("blocks")) {
+            return b;
+        }
+        return null;
+    }
+
+    private void callBlockAction(BizSimProperties.Pathology cfg, RoleSession session, JsonNode row,
+                                 JsonNode block, int action, String actionName) {
+        long blockId = block.path("id").asLong(0);
+        if (blockId <= 0) {
+            addFailure(session.realName(), actionName, "蜡块ID缺失");
+            return;
+        }
+        call(cfg, session, row, "/medicaltech/pathology/blockAction", actionName, b -> {
+            b.put("blockId", blockId);
+            b.put("action", action);
+        });
     }
 
     private void call(BizSimProperties.Pathology cfg, RoleSession session, JsonNode row, String path,

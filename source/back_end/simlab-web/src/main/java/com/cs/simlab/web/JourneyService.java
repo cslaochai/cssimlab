@@ -186,6 +186,11 @@ public class JourneyService {
     /** 开机核对门诊护理周表的结果（今日出诊科室 / 本周已满 / 补排了几个科几天）。 */
     private volatile Map<String, Object> opdNurseStats = Map.of();
 
+    /** 员工签到仿真（仿真侧打卡器）：读当天已发布上班班次，用员工本人账号打签到/签退。 */
+    private volatile com.cs.simlab.biz.journey.StaffAttendanceSim attendanceSim;
+    /** 最近一轮打卡仿真结果（观察台只读）。 */
+    private volatile Map<String, Object> attendanceStats = Map.of();
+
     /** 上次装配链路的时间；HIS 未就绪时用它给重建降温，避免每个请求都全量重登。 */
     private volatile long lastInitAt;
 
@@ -2069,6 +2074,38 @@ public class JourneyService {
     }
 
     /**
+     * 员工签到仿真：读当天已发布上班班次，按班次起止时刻用员工本人账号调 HIS 自助打卡
+     * （{@code /system/staffAttendance/myCheckIn|myCheckOut}）——打卡是「人来上班」的物理动作，
+     * 演示环境没有考勤机，由仿真代替员工在顶栏点那一下；顶栏胶囊与「今日在岗」的到岗时间都由此而来。
+     */
+    public Map<String, Object> sweepStaffAttendance() {
+        com.cs.simlab.biz.journey.StaffAttendanceSim sim = this.attendanceSim;
+        if (sim == null) {
+            sim = new com.cs.simlab.biz.journey.StaffAttendanceSim(props, http, auth);
+            this.attendanceSim = sim;
+        }
+        try {
+            com.cs.simlab.biz.journey.StaffAttendanceSim.Report report = sim.tick();
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scanned", report.scanned());
+            m.put("due", report.due());
+            m.put("checkedIn", report.checkedIn());
+            m.put("checkedOut", report.checkedOut());
+            m.put("backfilled", report.backfilled());
+            m.put("skippedNoAccount", report.skippedNoAccount());
+            m.put("failed", report.failed());
+            if (report.note() != null) {
+                m.put("note", report.note());
+            }
+            attendanceStats = m;
+            return m;
+        } catch (Exception e) {
+            log.warn("员工签到仿真失败：{}", e.getMessage());
+            return Map.of("error", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
      * 门诊就诊超时接管：把叫号后长时间停在「就诊中」、活跃接诊循环已不在的残留单，
      * 用经治医生本人 token 补科室对口病历强结诊（不开处方、不产生药费），放通队列。
      * 与 {@link #sweepDraftOverdue()} 的区别：后者处理已有病历草稿的催办，这里处理没建病历的中断单。
@@ -2497,6 +2534,7 @@ public class JourneyService {
         m.put("draftWatch", lastDraftWatch);
         m.put("criticalValueWatch", lastCriticalValueWatch);
         m.put("deviceAlarmWatch", lastDeviceAlarmWatch);
+        m.put("staffAttendance", attendanceStats);
         return m;
     }
 

@@ -51,14 +51,29 @@ cs-sim:
       username: wanghuijun     # 放射科 检查技师（体检 DR/CT 派到放射科，得由放射技师接单）
     - role: inspection2
       username: qiqihang       # 放射科 检查技师（第二位：检查报告录入与审核必须两个人）
-    # 心电/超声工作站只有「医技人员(10017)」能签到采集，放射科原本没有这个岗位：
-    # 体检派下来的心电、彩超、骨密度就没人接。这个岗位由 /api/sim/checkup/bootstrap 建档发证。
+    # 心电工作站的签到采集只授给「医技人员(10017)」，而常规心电图的执行科室是功能科（不是放射科）：
+    # 数据范围是本科室，放射科的 10017 接功能科的单必被拒（「该数据所属科室不在当前岗位的数据范围内」）。
     - role: ecginsp
-      username: fanghuizhen    # 放射科 医技人员（心电工作站签到与波形采集）
+      username: heyahan        # 功能科 医技人员（心电工作站签到与波形采集）
+    # 心电的测量/报告与审核发布归「检查诊断医师(10063)」：功能科没有医师岗，
+    # 这两位的账号由 /api/sim/checkup/bootstrap 建档并发 CA 证书；写报告与审核必须两个人。
+    - role: ecgdoc
+      username: luopeilin      # 功能科 检查诊断医师（心电测量与报告书写）
+    - role: ecgaudit
+      username: shaowenjing    # 功能科 检查诊断医师（心电报告审核发布，与写报告的不是同一人）
     - role: radiodoc
       username: cenlinyue      # 放射科 诊断医师（书写检查报告）
     - role: radioaudit
       username: lizhizheng     # 放射科 诊断医师（审核报告）
+    # 放射报告是三级签署：书写 ≠ 初审 ≠ 终审签发，终审那一步单独一个人
+    - role: radiopub
+      username: zhuqinghao     # 放射科 诊断医师（终审签发，须持 CA 证书）
+    # 彩超报告在「检查站」里签，审核人必须是超声医学科自己的诊断医师（10060），
+    # 放射科的人签彩超会被判数据范围越界。
+    - role: usdoc
+      username: xuexing        # 超声医学科 超声诊断医师（彩超报告书写）
+    - role: usaudit
+      username: jinweilan      # 超声医学科 超声诊断医师（彩超报告审核发布）
     - role: scheduler
       username: wangyongbang   # 心血管内科 科室排班员（排班新增/提交要这个角色）
     - role: outpatient

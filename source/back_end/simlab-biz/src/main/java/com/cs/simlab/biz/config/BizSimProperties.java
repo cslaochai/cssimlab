@@ -901,6 +901,11 @@ public class BizSimProperties {
         private int scheduleDoctorsPerDeptMin = 2;
         /** 每个科室每天出诊医生数上限。 */
         private int scheduleDoctorsPerDeptMax = 4;
+        /**
+         * 一轮滚动补窗最多处理多少个「科室-日期」：补窗是写操作，一轮别把整个窗口一次刷完
+         * （42 个科室 × 14 天 = 588 个组合，每轮做一小块，几分钟后自然补齐）。
+         */
+        private int scheduleTopUpMaxPerRound = 60;
         /** 处方用药：必须是药房有库存的普通药品（避开抗菌药，那个要处方权）。 */
         private Long drugId = -1L;
         /** 药名全称：药房库存查询只按药名过滤，没有按 drugId 查的口子，名字空着会查到别的药的批次。 */
@@ -960,6 +965,13 @@ public class BizSimProperties {
         private int opdQuotaFloor = 10;
         /** 每个出诊单元当天最多按多少号做目标（不会超过 HIS 给这个班次的号源）。 */
         private int opdQuotaCeil = 20;
+        /**
+         * 配额到顶后的硬上限：超出患者最多再吃到号源的这一比例。
+         *
+         * <p>0.9 = 留 10% 空号，不再像以前那样顶到 100% 约满；目标使用率按科室热度档
+         * （大科 70~90% / 普通 50~70% / 低频 20~40%）在 {@code DeptHeat} 区间内随机。
+         */
+        private double heatHardRatio = 0.9;
         /**
          * 按当天排班的目标号量自动配并发。
          *
@@ -1107,6 +1119,27 @@ public class BizSimProperties {
         /** 同一份草稿办理失败后的冷却（分钟）：别每轮都撞同一个报错。 */
         private int draftWatchCooldownMinutes = 30;
 
+        /**
+         * 员工签到仿真（仿真侧打卡器）：每轮读当天已发布的「上班」班次，到点用员工本人账号调 HIS
+         * 自助打卡接口（/system/staffAttendance/myCheckIn|myCheckOut）。
+         *
+         * <p>演示环境没有考勤机，打卡这个物理动作由仿真代替员工刷；HIS 界面不放开卡按钮，
+         * 「今日在岗」的到岗时间、出勤台账里的实到人数都是 HIS 真链路落的数据，HIS 侧不内置任何自动造数。
+         */
+        private boolean attendanceWatch = true;
+        /** 打卡巡检间隔（分钟）：早班集中到岗时一轮打不完，下一轮接着打。 */
+        private int attendanceWatchMinutes = 3;
+        /** 提前多少分钟允许签到（真人到岗的提前量）。 */
+        private int attendanceCheckInLeadMinutes = 10;
+        /** 一轮最多打几张卡：每个员工一次登录，是这里最贵的一步，别一次把全院打成雪崩。 */
+        private int attendanceWatchMaxPerTick = 40;
+        /**
+         * 漏卡补登：有排班记录就该有人到岗——当天班次已经过点（仿真当天启动晚、中间停了半天）
+         * 又没签到记录的，补一次「签到 + 立即签退」，把出勤台账上的「未回填」清掉。
+         * 只补当天；昨天的夜班只补签退，不补签到（补签会把到岗记到昨天，等于改写历史）。
+         */
+        private boolean attendanceBackfillMissed = true;
+
         /** 就诊超时接管开关：叫号后超过阈值仍挂「就诊中」的中断单，由仿真补科室对口病历强结诊。 */
         private boolean staleConsultWatch = true;
         /** 就诊超时阈值（分钟）：必须大于问诊 dwell 上限（20 分钟），避免抢正常刚看完的单。 */
@@ -1131,6 +1164,11 @@ public class BizSimProperties {
         private int criticalValueWatchMaxPerSweep = 5;
         /** 同一条危急值办理失败后的冷却（分钟）。 */
         private int criticalValueWatchCooldownMinutes = 30;
+        /**
+         * 检验结果里的危急值占比（0~1，0 = 不产生）：录结果时命中「检验明细配了危急值阈值」的项目，
+         * 按此概率把结果写成越过阈值，由 HIS 自己判定并登记危急值。
+         */
+        private double labCriticalRate = 0.2;
 
         /**
          * 设备告警处理（设备告警中心人工闭环）：每轮把 HIS 里待处理（handledFlag=0）的设备告警捞出来，
@@ -1285,6 +1323,14 @@ public class BizSimProperties {
             this.scheduleDoctorsPerDeptMax = scheduleDoctorsPerDeptMax;
         }
 
+        public int getScheduleTopUpMaxPerRound() {
+            return scheduleTopUpMaxPerRound;
+        }
+
+        public void setScheduleTopUpMaxPerRound(int scheduleTopUpMaxPerRound) {
+            this.scheduleTopUpMaxPerRound = scheduleTopUpMaxPerRound;
+        }
+
         public int getPaceMinSeconds() {
             return paceMinSeconds;
         }
@@ -1339,6 +1385,14 @@ public class BizSimProperties {
 
         public void setOpdQuotaCeil(int opdQuotaCeil) {
             this.opdQuotaCeil = opdQuotaCeil;
+        }
+
+        public double getHeatHardRatio() {
+            return heatHardRatio;
+        }
+
+        public void setHeatHardRatio(double heatHardRatio) {
+            this.heatHardRatio = heatHardRatio;
         }
 
         public boolean isAutoMatchLoad() {
@@ -1631,6 +1685,24 @@ public class BizSimProperties {
 
         public void setDraftWatchCooldownMinutes(int draftWatchCooldownMinutes) { this.draftWatchCooldownMinutes = draftWatchCooldownMinutes; }
 
+        public boolean isAttendanceWatch() { return attendanceWatch; }
+
+        public void setAttendanceWatch(boolean attendanceWatch) { this.attendanceWatch = attendanceWatch; }
+
+        public int getAttendanceWatchMinutes() { return attendanceWatchMinutes; }
+
+        public void setAttendanceWatchMinutes(int attendanceWatchMinutes) { this.attendanceWatchMinutes = attendanceWatchMinutes; }
+
+        public int getAttendanceCheckInLeadMinutes() { return attendanceCheckInLeadMinutes; }
+
+        public void setAttendanceCheckInLeadMinutes(int attendanceCheckInLeadMinutes) { this.attendanceCheckInLeadMinutes = attendanceCheckInLeadMinutes; }
+
+        public int getAttendanceWatchMaxPerTick() { return attendanceWatchMaxPerTick; }
+
+        public void setAttendanceWatchMaxPerTick(int attendanceWatchMaxPerTick) { this.attendanceWatchMaxPerTick = attendanceWatchMaxPerTick; }
+        public boolean isAttendanceBackfillMissed() { return attendanceBackfillMissed; }
+        public void setAttendanceBackfillMissed(boolean attendanceBackfillMissed) { this.attendanceBackfillMissed = attendanceBackfillMissed; }
+
         public boolean isStaleConsultWatch() { return staleConsultWatch; }
 
         public void setStaleConsultWatch(boolean staleConsultWatch) { this.staleConsultWatch = staleConsultWatch; }
@@ -1670,6 +1742,10 @@ public class BizSimProperties {
         public int getCriticalValueWatchCooldownMinutes() { return criticalValueWatchCooldownMinutes; }
 
         public void setCriticalValueWatchCooldownMinutes(int criticalValueWatchCooldownMinutes) { this.criticalValueWatchCooldownMinutes = criticalValueWatchCooldownMinutes; }
+
+        public double getLabCriticalRate() { return labCriticalRate; }
+
+        public void setLabCriticalRate(double labCriticalRate) { this.labCriticalRate = labCriticalRate; }
 
         public boolean isDeviceAlarmWatch() { return deviceAlarmWatch; }
 
@@ -3110,6 +3186,20 @@ public class BizSimProperties {
         private int deathPerDayMax = 3;
         /** 拿到当天死亡名额后，真正落在这位到点出院患者身上的概率：不是每个出院的人都死。 */
         private double deathChance = 0.6;
+        /**
+         * 单病区床位占用上限（0~1）：病区占用率到这个比例就不再往该病区收人。
+         *
+         * <p>真病区不会常年 100% 满床（满床意味着加床/走廊床，调度上要报警），日常在 70%~80% 之间
+         * 留出周转与急诊收治的余地。按 0.8 收口：占用到 80% 的病区停止新收，让全院平均落在 70~80%。
+         */
+        private double wardOccupancyCeiling = 0.8;
+        /**
+         * 单病区目标占用下限（0~1）：占用低于这个比例的病区算「欠收」，新收优先补这些病区，
+         * 补齐到 70%~80% 区间后再往高占用病区摊。
+         */
+        private double wardOccupancyTarget = 0.7;
+        /** 单轮最多给几位「HIS 在院、但入院护理评估缺失」的纳管患者补录入院评估（五类量表）。 */
+        private int assessBackfillPerRound = 20;
 
         public int getDeathPerDayMin() { return deathPerDayMin; }
         public void setDeathPerDayMin(int deathPerDayMin) { this.deathPerDayMin = deathPerDayMin; }
@@ -3145,6 +3235,12 @@ public class BizSimProperties {
         public void setCooldownMinutes(int cooldownMinutes) { this.cooldownMinutes = cooldownMinutes; }
         public int getMaxNotFoundRounds() { return maxNotFoundRounds; }
         public void setMaxNotFoundRounds(int maxNotFoundRounds) { this.maxNotFoundRounds = maxNotFoundRounds; }
+        public double getWardOccupancyCeiling() { return wardOccupancyCeiling; }
+        public void setWardOccupancyCeiling(double v) { this.wardOccupancyCeiling = v; }
+        public double getWardOccupancyTarget() { return wardOccupancyTarget; }
+        public void setWardOccupancyTarget(double v) { this.wardOccupancyTarget = v; }
+        public int getAssessBackfillPerRound() { return assessBackfillPerRound; }
+        public void setAssessBackfillPerRound(int v) { this.assessBackfillPerRound = v; }
     }
 
     /**

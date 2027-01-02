@@ -54,6 +54,9 @@ public final class JourneyRunner {
     /** 直连 HIS 库的只读资料口（在岗人员、患者历史病历）：写一律走接口。 */
     private final HisDbDirectory hisDb;
 
+    /** 检验危急值的产生侧：按 HIS 字典阈值概率性录出越界结果，让 HIS 自己判定登记。 */
+    private final LabCriticalPlanner criticalPlanner;
+
     /** 药房在架可用药品集合，5 分钟复用一次，避免每开一张方都翻一遍库存。 */
     private volatile Set<Long> stockedDrugIds;
     private volatile long stockedDrugIdsAt;
@@ -82,6 +85,7 @@ public final class JourneyRunner {
         this.qrPayer = new ChaipayPayer(props, http, metrics);
         this.hisDb = HisDbDirectory.from(props);
         this.random = new java.util.Random(props.getSeed() == 0 ? System.nanoTime() : props.getSeed() ^ 0x51A7C3E9L);
+        this.criticalPlanner = LabCriticalPlanner.from(props, this.random);
     }
 
     /** 一步的执行记录，端到端调试时直接打在响应里。 */
@@ -1473,10 +1477,23 @@ public final class JourneyRunner {
                     itemName = it.path("itemName").asText("");
                 }
                 row.put("laboratoryItemName", itemName);
-                row.put("resultValue", "阴性");
-                row.put("resultUnit", it.path("unit").asText(""));
-                row.put("referenceRange", it.path("referenceRange").asText("阴性"));
-                row.put("abnormalFlag", 0);
+                // 该明细配了危急值阈值且这次抽样命中，就录越界结果，让 HIS 判定并登记危急值；
+                // 否则照旧录阴性。仿真不写危值台账，只负责造出一个真的越界结果。
+                LabCriticalPlanner.Plan critical = criticalPlanner == null ? null
+                        : criticalPlanner.plan(it.path("laboratoryItemCode").asText(""), itemName);
+                if (critical != null) {
+                    row.put("resultValue", critical.resultValue());
+                    row.put("resultUnit", critical.resultUnit().isBlank()
+                            ? it.path("unit").asText("") : critical.resultUnit());
+                    row.put("referenceRange", critical.referenceRange().isBlank()
+                            ? it.path("referenceRange").asText("") : critical.referenceRange());
+                    row.put("abnormalFlag", critical.abnormalFlag());
+                } else {
+                    row.put("resultValue", "阴性");
+                    row.put("resultUnit", it.path("unit").asText(""));
+                    row.put("referenceRange", it.path("referenceRange").asText("阴性"));
+                    row.put("abnormalFlag", 0);
+                }
             }
         } else {
             ObjectNode row = items.addObject();

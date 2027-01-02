@@ -45,6 +45,9 @@ public final class MasterDataService {
     private volatile OpdDayBoard board;
     /** 排班窗口（今日起 N 天）是否已铺过：装配后只铺一次，补号轮次不再重复查排班。 */
     private volatile boolean windowSeeded;
+    /** 滚动补窗的节流时间戳：缺口判断是一条只读 SQL，一分钟看一次足够。 */
+    private volatile long lastWindowTopUpAt;
+    private static final long WINDOW_TOP_UP_INTERVAL_MS = 60_000L;
     private volatile Drug drug;
     /** 西药目录 / 中成药目录：开方按真实目录随机取，不再全院共用一味维生素C。 */
     private volatile List<Drug> westernCatalog;
@@ -115,8 +118,19 @@ public final class MasterDataService {
         if (!windowSeeded) {
             windowSeeded = true;
             seeder.loadRooms(visible);
+            // 启动只铺近 7 天（够开诊用、启动不至于卡十几分钟），窗口剩下的日子交给滚动补窗分批补。
             seeder.ensureWindowSchedule(scheduler, outpatient, visible, today,
-                    Math.max(1, cfg.getScheduleDaysAhead()));
+                    Math.min(7, Math.max(1, cfg.getScheduleDaysAhead())));
+        }
+        // 窗口是滚动的：启动铺一次之后，每分钟按缺口补一批（窗口尾巴空了、某科只剩 0~1 人出诊）。
+        // 缺口判断是一条只读 SQL，没有缺口就零写请求，不会把 HIS 写爆。
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastWindowTopUpAt > WINDOW_TOP_UP_INTERVAL_MS) {
+            lastWindowTopUpAt = nowMs;
+            seeder.topUpWindow(scheduler, outpatient, visible, today,
+                    Math.max(1, cfg.getScheduleDaysAhead()),
+                    Math.max(2, cfg.getScheduleDoctorsPerDeptMin()),
+                    Math.max(1, cfg.getScheduleTopUpMaxPerRound()));
         }
         List<ScheduleSeeder.Plan> plans = seeder.plans();
         java.util.LinkedHashMap<Long, String> deptNames = new java.util.LinkedHashMap<>();
@@ -162,7 +176,8 @@ public final class MasterDataService {
         byDept.values().forEach(all::addAll);
         slots = all;
         board = OpdDayBoard.of(today, new ArrayList<>(units.values()),
-                cfg.getOpdFillPercent(), cfg.getOpdQuotaFloor(), cfg.getOpdQuotaCeil());
+                cfg.getOpdFillPercent(), cfg.getOpdQuotaFloor(), cfg.getOpdQuotaCeil(),
+                cfg.getHeatHardRatio());
         board.logSummary();
         log.info("号源池就绪：{} 个，覆盖科室 {} 个", total, deptNames.size());
     }

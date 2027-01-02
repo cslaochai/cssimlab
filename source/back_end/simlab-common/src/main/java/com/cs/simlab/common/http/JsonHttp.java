@@ -63,7 +63,7 @@ public class JsonHttp implements AutoCloseable {
      * 实测要 15~25 秒（签名域另起 REQUIRES_NEW 事务、PDF 走文件落盘），15 秒会把已经签成功的审核判超时，
      * 于是同一单被反复重投。放宽到 90 秒：超时只用于掐掉真正挂死的请求，不再误伤签名链路。
      */
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(90);
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
     static {
         // 客户端要比服务端先放弃空闲连接。属性只在首次建池前生效，这里抢在 SHARED_CLIENT 之前设。
@@ -168,8 +168,17 @@ public class JsonHttp implements AutoCloseable {
         return send(b.build());
     }
 
-    private HttpRequest.Builder request(String path, String token) {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(REQUEST_TIMEOUT).header("Accept", "application/json");
+    /**
+     * DELETE：走真实接口撤一条业务记录（排班撤班等）。
+     *
+     * <p>不做库直读委派——删是写操作，{@link ReadDelegator} 只接 read。
+     */
+    public CallResult delete(String path, String token) {
+        HttpRequest.Builder b = request(path, token).DELETE();
+        return send(b.build());
+    }
+
+    private HttpRequest.Builder request(String path, String token) {        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(REQUEST_TIMEOUT).header("Accept", "application/json");
         if (token != null && !token.isBlank()) {
             b.header("Authorization", "Bearer " + token);
         }

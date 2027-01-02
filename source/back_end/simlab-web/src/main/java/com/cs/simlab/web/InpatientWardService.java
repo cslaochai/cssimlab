@@ -92,6 +92,8 @@ public class InpatientWardService {
      * 等人工明确诊断。按 admissionId 记，进程内有效；重启后最多再撞一次就重新入列。
      */
     private final Set<Long> diagnosisBlocked = ConcurrentHashMap.newKeySet();
+    /** 本轮已经补过入院护理评估的纳管患者数（按配置每轮限额，别一轮把 HIS 打满）。 */
+    private int assessBackfilledThisSweep = 0;
     private volatile String chargedDay = "";
     private final AtomicInteger chargePageCursor = new AtomicInteger(1);
     /** 最近一轮床日计费汇总。 */
@@ -123,6 +125,10 @@ public class InpatientWardService {
 
         List<SimRunInstance> running = persist == null ? List.of() : persist.listRunning(BIZ);
         List<Map<String, Object>> actions = new ArrayList<>();
+        // 单病区占床上限每轮下发：把病区压在 70%~80%，不靠全局 600 人的帽子把全院塞满
+        actor.setWardOccupancyCeiling(cfg.getWardOccupancyCeiling());
+        actor.setWardOccupancyTarget(cfg.getWardOccupancyTarget());
+        assessBackfilledThisSweep = 0;
 
         // 0. 纳管：HIS 里在院、但状态机没有在途实例的仿真患者（进程重启遗留/历史存量）——
         //    以 HIS 入院单为准补一个 BILLED 实例并回填计划住院日/出院时刻，之后跟其他人一样按计划出院。
@@ -131,16 +137,22 @@ public class InpatientWardService {
         }
 
         // 1. 准入新收：在途未超上限，本轮按配额收人。
+        //    单个病区收不动（没医生/没护士/没空床）不能让整轮停摆——连续失败 5 次才收手。
         int admitBudget = Math.max(0, cfg.getNewAdmitPerRound());
         if (running.size() < cfg.getMaxInWard()) {
-            for (int i = 0; i < admitBudget && running.size() + i < cfg.getMaxInWard(); i++) {
+            int consecutiveFails = 0;
+            for (int i = 0; i < admitBudget && running.size() < cfg.getMaxInWard(); i++) {
                 InpatientWardActor.AdmitOutcome outcome = actor.admitNew();
                 if (!outcome.ok()) {
                     failed.increment();
                     actions.add(action("入院", "", "", false, outcome.failReason(), null, null));
                     log.debug("住院新收未成功：{}", outcome.failReason());
-                    break;
+                    if (++consecutiveFails >= 5) {
+                        break;
+                    }
+                    continue;
                 }
+                consecutiveFails = 0;
                 WardContext ctx = outcome.ctx();
                 Long instanceId = persistContext(ctx, InpatientWardActor.STAGE_ADMITTED, "待开立医嘱", false);
                 if (instanceId != null) {
@@ -825,6 +837,22 @@ public class InpatientWardService {
                     actions.add(action("纳管", ctx.patientName, ctx.bedNo, true,
                             "在院患者纳管（入院 " + ctx.admitTime + "，计划住院 " + ctx.plannedLosDays + " 天）",
                             null, null));
+                    // 纳管的是「已经住进来几天」的存量，入院护理评估常在这之前就漏了：
+                    // 按入院时刻补录五类量表（HIS 侧已有评估则跳过），补不上也不耽误继续走出院
+                    if (assessBackfilledThisSweep < cfg.getAssessBackfillPerRound()) {
+                        try {
+                            InpatientWardActor.StageResult ar = actor.backfillAdmissionAssessments(ctx);
+                            if (ar.ok()) {
+                                assessBackfilledThisSweep++;
+                                actions.add(action("纳管补评估", ctx.patientName, ctx.bedNo, true,
+                                        ar.message(), null, null));
+                            } else {
+                                log.debug("纳管补评估未成功 admissionId={}：{}", admissionId, ar.message());
+                            }
+                        } catch (Exception e) {
+                            log.debug("纳管补评估异常 admissionId={}：{}", admissionId, e.getMessage());
+                        }
+                    }
                 } catch (Exception e) {
                     log.warn("纳管住院 {} 失败：{}", admissionId, e.getMessage());
                 }

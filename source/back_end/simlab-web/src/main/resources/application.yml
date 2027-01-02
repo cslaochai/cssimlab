@@ -330,8 +330,11 @@ cs-sim:
   inpatient-ward:
     enabled: true                 # 打开后按轮次自动收人推进（在院上限 3、每轮新收 1，慢慢消化）
     watch-minutes: 2              # 状态机巡检间隔（分钟）
-    max-in-ward: 600              # 同时在院仿真患者上限（1900 张床的三甲，仿真只压一部分当样本）
-    new-admit-per-round: 8        # 每轮最多新收几位（入院时间按计划住院日回填，错峰分布在最近 1~45 天）
+    max-in-ward: 1450             # 同时在院仿真患者上限（全院 2028 床，按 70%~80% 占用取 1450，约 71.5%）
+    ward-occupancy-ceiling: 0.8   # 单病区占床上限：占用到 80% 的病区不再新收，病区日常占用留在 70%~80%
+    ward-occupancy-target: 0.7    # 单病区目标占用下限：占用低于 70% 的病区算欠收，新收优先补这些病区
+    assess-backfill-per-round: 20 # 纳管的存量患者每轮最多补几人入院护理评估（HIS 有五类量表为准，已有则跳过）
+    new-admit-per-round: 60       # 每轮最多新收几位（入院时间按计划住院日回填，错峰分布在最近 1~45 天）
     min-stage-gap-minutes: 2      # 相邻阶段最小间隔（仿真压缩口径）
     discharge-after-hours: 192    # 旧上下文兜底：无计划出院时刻时按入院满 192 小时出院（新患者按科室/临床路径随机住院日）
     discharge-prep-lead-hours: 12 # 计划出院前 12 小时走出院预审 → 出院评估签名 → 出院记录，到点结算出院
@@ -1085,12 +1088,14 @@ cs-sim:
     # ── 门诊当班看板：先看今天谁出诊，再按班次把患者分下去 ───────────────────────
     # 原来取号是「随机挑一个离现在两小时内的号段」，下午班的医生上午一个号都挂不到，
     # 收班后也补不回来，看板上大量医生「有班没号」。现在按下面的配额分配到每个出诊单元。
-    # 每个出诊单元（医生×班次）当天按号源用几成：20 个号 → 16 个
+    # 兜底目标使用率（%）；实际按科室热度档随机：大科 70~90%、普通 50~70%、低频 20~40%
     opd-fill-percent: 80
     # 每个出诊单元至少挂出去几个号：医生不会整天挂零（用户要求「最少 10 个」）
     opd-quota-floor: 10
     # 每个出诊单元最多按多少号做目标（不超过 HIS 给这个班次的号源）
     opd-quota-ceil: 20
+    # 配额到顶后的硬上限：留 10% 空号，不再顶到 100% 约满
+    heat-hard-ratio: 0.9
     # 按当天目标号量自动配并发：200 个出诊单元 × 16 个号 = 3200 号 ÷ 每循环 24 条/天 ≈ 134 个循环
     auto-match-load: true
     per-worker-daily: 12          # 单个循环真实节奏下一天能走完的患者数（问诊提到 10-20 分钟后，全程约 35-45 分钟）
@@ -1105,7 +1110,7 @@ cs-sim:
     # 排班永远是「开了没人约」。开启后每天在后台给未来几天的出诊单元各约几个（regist_source=4）。
     appoint-book: true
     appoint-days-ahead: 3         # 约到第几天（受排班窗口约束，没开班的日期自然约不到）
-    appoint-per-unit: 6           # 每个出诊单元约几个：6 × 200 个单元 ≈ 1200 个/天
+    appoint-per-unit: 6           # 热门科每单元约几个；普通科七成、低频科四成按热度打折
     # 一次性脏数据治理：开机收口同日重复预约号（每组留最早一张，多余退号）；清完存量后改回 false
     appoint-cleanup: false
     # 约出去的号今天真来几成：按这个比例把当天 regist_status=1 的预约号接回链路
@@ -1142,6 +1147,14 @@ cs-sim:
     regist-fee: "5.00"
     diagnosis-fee: "10.00"
     low-water-source: 10
+    # 门诊排班窗口：今天起往后铺几天的门诊诊次。真实门诊提前一周放号，
+    # 演示看板要看得到「未来一周每天每科都有医生」，所以取 14 天；窗口由巡检滚动补齐。
+    schedule-days-ahead: 14
+    # 每科每天出诊医生数上下限：真实门诊一个科一天 2~4 位医师分上午/下午出诊
+    schedule-doctors-per-dept-min: 2
+    schedule-doctors-per-dept-max: 4
+    # 一轮滚动补窗最多处理几个「科室-日期」（写操作，分批补，别一次把窗口刷完）
+    schedule-top-up-max-per-round: 60
     # 门诊量节奏：相邻两位患者间隔（秒），单并发时按上午密、午后疏排
     pace-min-seconds: 180
     pace-max-seconds: 600
@@ -1186,6 +1199,14 @@ cs-sim:
     draft-watch-minutes: 5
     draft-watch-max-per-sweep: 5      # 一轮最多办 5 份，积压慢慢消化，别一次清空刷屏
     draft-watch-cooldown-minutes: 30  # 同一份失败后冷却 30 分钟，避免每轮撞同一个报错
+    # 员工签到仿真（仿真侧打卡器）：演示环境没有考勤机，由仿真读当天已发布的上班班次，
+    # 到点用员工本人账号调 HIS 自助打卡接口；HIS 界面不放开卡按钮，签到/签退、迟到早退、
+    # 出勤台账实到人数都由 HIS 自己落，仿真只负责「人来了」这个物理动作。
+    attendance-watch: true
+    attendance-watch-minutes: 3           # 每 3 分钟巡一轮，早班集中到岗时一轮打不完下轮接着打
+    attendance-check-in-lead-minutes: 10  # 班次开始前 10 分钟内可以签到（真人提前到岗）
+    attendance-watch-max-per-tick: 40     # 一轮最多 40 张卡：每人一次登录，别一次把全院打成雪崩
+    attendance-backfill-missed: true      # 有排班就该有人到：当天班次已过点又没记录的补签到+补签退
     # 就诊超时强结诊：叫号后超过 stale-consult-minutes 仍挂「就诊中」的中断单（worker 重启/熔断残留），
     # 由经治医生本人补一份科室对口病历强结诊，不开处方、不产生药费；医生正被活跃接诊循环占用时自动跳过。
     stale-consult-watch: true
@@ -1200,6 +1221,9 @@ cs-sim:
     critical-value-watch-minutes: 5
     critical-value-watch-max-per-sweep: 5
     critical-value-watch-cooldown-minutes: 30
+    # 危急值产生侧：录检验结果时，命中「检验明细配了危急值阈值」的项目按此概率写成越界值，
+    # 判定与登记仍由 HIS 按字典阈值做（仿真不写危值台账）。0 = 不产生。
+    lab-critical-rate: 0.2
     # 设备告警处理：HIS 设备告警中心里待处理的告警由池内设备科岗位账号（asset）真实调
     # /iot/event/handle 接口确认处理/忽略，处理人按登录人落账（HIS 侧不再自动归档）。
     device-alarm-watch: true

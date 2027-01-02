@@ -1,6 +1,7 @@
 package com.cs.simlab.biz.journey;
 
 import com.cs.simlab.biz.config.BizSimProperties;
+import com.cs.simlab.biz.persona.DeptHeat;
 import com.cs.simlab.common.http.CallResult;
 import com.cs.simlab.common.http.JsonHttp;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -90,13 +91,15 @@ public final class OpdAppointBook {
                 if (dept == null || dept.getId() == null || dept.getId() <= 0) {
                     continue;
                 }
+                // 预约号量按科室热度打折：热门科满额，普通科七成，低频科四成
+                int unitQuota = Math.max(1, (int) Math.round(perUnit * DeptHeat.of(dept.getName()).bookFactor()));
                 for (JsonNode row : schedules(read, dept.getId(), day)) {
                     long scheduleId = row.path("id").asLong(0);
                     if (scheduleId <= 0 || row.path("availableSource").asInt(0) <= 0) {
                         continue;
                     }
                     units.incrementAndGet();
-                    int want = Math.min(perUnit, row.path("availableSource").asInt(0));
+                    int want = Math.min(unitQuota, row.path("availableSource").asInt(0));
                     int done = bookSchedule(registrar, scheduleId, row, day, want, perDayLimit, skipped, failed);
                     if (done > 0) {
                         unitsTouched.incrementAndGet();

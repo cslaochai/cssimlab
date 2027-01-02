@@ -423,8 +423,49 @@ public final class ScheduleSeeder {
                 from, from.plusDays(Math.max(1, days) - 1), opened, planned);
     }
 
-    /** 只补指定科室的班：号源低水位是按科室判断的，不要每次都把全院重排一遍。 */
-    public synchronized void ensureTodaySchedule(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
+    /**
+     * 滚动补窗：窗口内「出诊医生数不足 minPerDept」的科室-日期按天补齐。
+     *
+     * <p>为什么不能只在启动时铺一次：窗口是「今天 + N 天」，只在启动铺一次的话，
+     * 跑过几天窗口尾巴就空了（历史现象：未来第 7 天起门诊诊次全为 0，挂号页没有可约日期）。
+     * 这里用一条只读 SQL 找缺口，只补缺的科室-日期；没有缺口时零写请求。
+     */
+    public synchronized int topUpWindow(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
+                                        LocalDate from, int days, int minPerDept, int maxDeptDays) {
+        if (hisDb == null || !hisDb.available()) {
+            return 0;
+        }
+        int days_ = Math.max(1, days);
+        int min = Math.max(1, minPerDept);
+        int budget = Math.max(1, maxDeptDays);
+        Map<String, Integer> have = new java.util.HashMap<>();
+        for (HisDbDirectory.ClinicDayStat s : hisDb.clinicDayStats(from, from.plusDays(days_ - 1))) {
+            have.put(s.date() + "#" + s.deptId(), s.clinicDoctors());
+        }
+        int deptDays = 0;
+        int filled = 0;
+        for (int i = 0; i < days_ && deptDays < budget; i++) {
+            LocalDate date = from.plusDays(i);
+            for (Map.Entry<Long, List<Duty>> e : dutiesByDept(date).entrySet()) {
+                if (deptDays >= budget) {
+                    break;
+                }
+                if (have.getOrDefault(date + "#" + e.getKey(), 0) >= min) {
+                    continue;
+                }
+                deptDays++;
+                if (seedDeptDay(scheduler, outpatient, reader, date, e.getKey(), e.getValue()) > 0) {
+                    filled++;
+                }
+            }
+        }
+        if (deptDays > 0) {
+            log.info("门诊窗口补诊：处理 {} 个科室-日期，{} 个补出诊次", deptDays, filled);
+        }
+        return filled;
+    }
+
+    /** 只补指定科室的班：号源低水位是按科室判断的，不要每次都把全院重排一遍。 */    public synchronized void ensureTodaySchedule(RoleSession scheduler, RoleSession outpatient, RoleSession reader,
                                                  LocalDate date, long deptId) {
         int opened = seedDeptDay(scheduler, outpatient, reader, date, deptId,
                 dutiesByDept(date).getOrDefault(deptId, List.of()));
@@ -450,6 +491,9 @@ public final class ScheduleSeeder {
         }
         // 这个人这一天在出勤事实里已经被谁占了：门诊读不到总值班，但总值班会拦门诊
         List<RoleSession> readers = gateReaders(reader, deptId, scheduler);
+        // 门诊优先：病区坐班先把人整天占住，门诊永远排不进来（每科 0~1 人出诊、看板空白）。
+        // 真实医院一个医生一天只有一条班——出门诊那天不排病区白班，所以先把覆盖门诊诊次的坐班撤掉。
+        int released = releaseWardShifts(scheduler, date, deptId, duties, rows, occupied);
         RosterGate.Day busy = gate.day(readers, deptId, date);
         int opened = 0;
         int blocked = 0;
@@ -529,6 +573,83 @@ public final class ScheduleSeeder {
     private static String name(List<Duty> duties, long deptId) {
         return duties.isEmpty() || duties.get(0).plan().deptName() == null
                 ? String.valueOf(deptId) : duties.get(0).plan().deptName();
+    }
+
+    /** 一个科室一天最多让位几条病区坐班：等于出诊单元数，别一次把整科白班撤空。 */
+    private static final int MAX_RELEASE_PER_DEPT_DAY = 3;
+
+    /**
+     * 病区坐班让位门诊：撤掉「整段坐班白班」，把这些行从当天已有排班里剔除。
+     *
+     * <p>为什么要撤：一个医生一天在 HIS 只能有一条覆盖全天的班。库里有一批历史坐班数据
+     * （全院 08:00-17:30 / 08:00-18:00，每人一条，覆盖 70 个科室 1894 人），同一人再排门诊就被判
+     * 「时段重叠」，整科零出诊、看板空白。真实排班员是「排的时候就不重叠」：这人今天出门诊，
+     * 病区白班改派别人。这批冲突行只能先清掉，否则门诊一条也排不进来。
+     *
+     * <p>只管两种坐班白班（08:00-17:30、08:00-18:00）。轮班制的时段（急诊 08:00-16:00、
+     * 11:00-19:00、16:00-23:00、16:00-00:00、18:00-08:00、00:00-08:00、24 小时班）一律不动——
+     * 那是值守，不是坐班，不能为了让谁上午出个门诊就把人家全天班撤了。
+     * 急诊序列科室（{@code dept_type} 含急诊）整科不让位：急诊白班是值守，缺人就是缺人，
+     * 门诊少一位医生也不能从这里抽人。
+     */
+    private int releaseWardShifts(RoleSession scheduler, LocalDate date, long deptId, List<Duty> duties,
+                                  List<Existing> rows, List<Existing> occupied) {
+        if (hisDb == null || !hisDb.available() || duties.isEmpty()) {
+            return 0;
+        }
+        if (hisDb.erDeptIds().contains(deptId)) {
+            return 0;
+        }
+        List<HisDbDirectory.DoctorShift> all = hisDb.doctorShifts(date, deptId);
+        if (all.isEmpty()) {
+            return 0;
+        }
+        int released = 0;
+        for (Duty d : duties) {
+            if (released >= MAX_RELEASE_PER_DEPT_DAY) {
+                break;
+            }
+            for (HisDbDirectory.DoctorShift s : all) {
+                if (s.empId() != d.plan().doctorId() || s.clinicFlag() != 0 || s.dutyStatus() != 1
+                        || (s.publishStatus() != 1 && s.publishStatus() != 2 && s.publishStatus() != 4)) {
+                    continue;
+                }
+                if (!wardDeskShift(s.startTime(), s.endTime())) {
+                    continue;
+                }
+                if (deleteAsWriters(deptId, writers(deptId, scheduler), s.id())) {
+                    released++;
+                    long id = s.id();
+                    rows.removeIf(r -> r.id() == id);
+                    occupied.removeIf(r -> r.id() == id);
+                    log.info("{} {} {}/{} 出门诊，撤掉当天坐班白班（{}~{}）",
+                            date, d.plan().deptName(), d.plan().doctorName(), s.empName(),
+                            s.startTime(), s.endTime());
+                    break;
+                }
+            }
+        }
+        return released;
+    }
+
+    /** 是不是「坐班白班」：08:00 起、17:30 或 18:00 止。轮班制时段不在此列。 */
+    private static boolean wardDeskShift(String start, String end) {
+        if (start == null || end == null) {
+            return false;
+        }
+        return "08:00".equals(start.trim()) && ("17:30".equals(end.trim()) || "18:00".equals(end.trim()));
+    }
+
+    /** 撤班：DELETE 走真实接口，按候选账号依次试（权限口径与写班一致）。 */
+    private boolean deleteAsWriters(long deptId, List<RoleSession> writers, long scheduleId) {
+        for (RoleSession w : writers) {
+            CallResult r = http.delete("/schedule/deleteById?id=" + scheduleId, w.token());
+            if (r.bizCode() == 200) {
+                return true;
+            }
+            log.debug("撤班 {} 被拒（{}）：{} {}", scheduleId, w.realName(), r.bizCode(), r.message());
+        }
+        return false;
     }
 
     /**

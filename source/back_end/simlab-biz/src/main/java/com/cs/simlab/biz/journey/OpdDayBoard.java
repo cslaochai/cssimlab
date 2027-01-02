@@ -1,5 +1,6 @@
 package com.cs.simlab.biz.journey;
 
+import com.cs.simlab.biz.persona.DeptHeat;
 import com.cs.simlab.biz.persona.DeptProfile;
 import com.cs.simlab.common.util.SimRand;
 import org.slf4j.Logger;
@@ -90,15 +91,18 @@ public final class OpdDayBoard {
         final int endMin;
         final int cap;
         final int quota;
+        /** 配额到顶后的硬上限：留空号，不再顶到 100% 号源。 */
+        final int hardCap;
         final List<Seat> seats;
         final AtomicInteger booked = new AtomicInteger();
 
-        Cell(Unit unit, int startMin, int endMin, int cap, int quota, List<Seat> seats) {
+        Cell(Unit unit, int startMin, int endMin, int cap, int quota, int hardCap, List<Seat> seats) {
             this.unit = unit;
             this.startMin = startMin;
             this.endMin = endMin;
             this.cap = cap;
             this.quota = quota;
+            this.hardCap = hardCap;
             this.seats = seats;
         }
     }
@@ -126,12 +130,14 @@ public final class OpdDayBoard {
     /**
      * 按当天排班建看板。
      *
-     * @param fillPercent 每个班次的目标使用率（%）：80 表示 20 个号挂 16 个
+     * @param fillPercent 兜底目标使用率（%）；实际按科室热度档在 {@code DeptHeat} 区间内随机
      * @param floor       每个班次至少挂出去的号数（医生别整天挂零）
      * @param ceiling     每个班次最多按多少号做目标（不会超过 HIS 的号源上限）
+     * @param hardRatio   配额到顶后的硬上限系数（0.9 = 留 10% 空号，不再顶到 100% 约满）
      */
-    public static OpdDayBoard of(LocalDate date, List<Unit> units, int fillPercent, int floor, int ceiling) {
-        int fill = Math.max(1, Math.min(100, fillPercent));
+    public static OpdDayBoard of(LocalDate date, List<Unit> units, int fillPercent, int floor, int ceiling,
+                                 double hardRatio) {
+        double ratio = Math.max(0.0, Math.min(1.0, hardRatio));
         int lo = Math.max(1, floor);
         int hi = Math.max(lo, Math.min(ceiling, SHIFT_SOURCE_MAX));
         Map<Long, Cell> built = new LinkedHashMap<>();
@@ -158,8 +164,12 @@ public final class OpdDayBoard {
                     cap = SHIFT_SOURCE_MAX;
                 }
             }
+            // 目标使用率按科室热度档随机：大科 70~90%、普通 50~70%、低频 20~40%
+            int percent = DeptHeat.of(u.deptName()).randomPercent(SimRand.r());
             int quota = Math.max(1, Math.min(cap, Math.max(lo, Math.min(hi,
-                    (int) Math.round(cap * fill / 100.0)))));
+                    (int) Math.round(cap * percent / 100.0)))));
+            // 硬上限不低于配额、不超过号源的 hardRatio：留给少量超时号，其余空着不约满
+            int hardCap = Math.max(quota, Math.min(cap, (int) Math.round(cap * ratio)));
             List<Seat> seats = new ArrayList<>();
             if (segs.isEmpty()) {
                 seats.add(new Seat(0, u.startTime(), start, cap, used));
@@ -169,7 +179,7 @@ public final class OpdDayBoard {
                             Math.max(1, s.totalSource()), s.usedSource()));
                 }
             }
-            Cell cell = new Cell(u, start, end, cap, quota, seats);
+            Cell cell = new Cell(u, start, end, cap, quota, hardCap, seats);
             cell.booked.set(Math.max(0, Math.min(used, cap)));
             built.put(u.scheduleId(), cell);
         }
@@ -252,7 +262,7 @@ public final class OpdDayBoard {
             if (gender > 0 && !DeptProfile.of(c.unit.deptName()).acceptsGender(gender)) {
                 continue;
             }
-            int target = softQuota ? c.quota : c.cap;
+            int target = softQuota ? c.quota : c.hardCap;
             int deficit = target - c.booked.get();
             if (deficit <= 0 || !hasSeat(c, excluded)) {
                 continue;
@@ -266,7 +276,7 @@ public final class OpdDayBoard {
         }
         long r = Math.floorMod(SimRand.r().nextLong(), total);
         for (Cell c : candidates) {
-            int target = softQuota ? c.quota : c.cap;
+            int target = softQuota ? c.quota : c.hardCap;
             long w = (long) (target - c.booked.get()) * phaseFactor(c, now);
             r -= w;
             if (r < 0) {

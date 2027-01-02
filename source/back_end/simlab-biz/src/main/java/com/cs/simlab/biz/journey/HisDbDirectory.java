@@ -15,6 +15,7 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -366,6 +367,200 @@ public final class HisDbDirectory {
         } catch (Exception e) {
             return LocalTime.of(8, 0);
         }
+    }
+
+    /**
+     * 一条「应到」的班：谁、什么班、几点该到/该走、以及这条出勤记录现在有没有签到/签退。
+     *
+     * <p>专门给打卡仿真用：HIS 不内置自动造数，打卡这一环由仿真用员工本人账号点自助打卡，
+     * 但「今天谁该上班、全班次窗口」必须先看清——那是排班事实，只读直连取，写仍走 HIS 接口。
+     */
+    public record AttendPlan(long empId, String empName, String userName, int orgType, long orgId,
+                             String orgName, long shiftId, int staffType, LocalDate date,
+                             LocalDateTime startAt, LocalDateTime endAt,
+                             LocalDateTime checkIn, LocalDateTime checkOut) {
+        public boolean hasAccount() {
+            return userName != null && !userName.isBlank();
+        }
+    }
+
+    /**
+     * 今天已发布（2-已发布/4-已变更）的「上班」班次，附带该班次已有的签到/签退时刻。
+     *
+     * <p>夜班跨零点的那条按排班日期归属：昨天 20:00–今天 08:00 的班，今天仍要能签退，
+     * 所以会把 {@code cross_day=1} 的昨日班一起带出来。
+     */
+    public List<AttendPlan> attendancePlans(LocalDate date) {
+        List<AttendPlan> out = new ArrayList<>();
+        if (!available() || date == null) {
+            return out;
+        }
+        String sql = """
+                SELECT s.employee_id, s.employee_name, s.org_type, s.org_id, s.org_name,
+                       s.shift_id, s.staff_type, s.schedule_date, s.start_time, s.end_time,
+                       u.user_name, a.check_in, a.check_out
+                FROM biz_schedule s
+                LEFT JOIN biz_shift sc ON sc.id = s.shift_id
+                LEFT JOIN sys_user u ON u.emp_id = s.employee_id AND u.del_flag = 0 AND u.status = 1
+                LEFT JOIN biz_staff_attendance a ON a.del_flag = 0 AND a.employee_id = s.employee_id
+                     AND a.schedule_date = s.schedule_date AND a.org_type = s.org_type
+                     AND a.org_id = s.org_id AND a.shift_id = s.shift_id
+                WHERE s.del_flag = 0 AND s.duty_status = 1 AND s.publish_status IN (2, 4)
+                  AND s.start_time IS NOT NULL AND s.start_time <> ''
+                  AND s.end_time IS NOT NULL AND s.end_time <> ''
+                  AND (s.schedule_date = ? OR (s.schedule_date = ? AND COALESCE(sc.cross_day, 0) = 1))
+                ORDER BY s.start_time, s.employee_id
+                """;
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, date.toString());
+            ps.setString(2, date.minusDays(1).toString());
+            ps.setMaxRows(MAX_ROWS * 2);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    LocalDate day = LocalDate.parse(rs.getString("schedule_date").substring(0, 10));
+                    LocalTime start = parseT(rs.getString("start_time"));
+                    LocalTime end = parseT(rs.getString("end_time"));
+                    LocalDateTime startAt = LocalDateTime.of(day, start);
+                    LocalDateTime endAt = LocalDateTime.of(day, end);
+                    if (!end.isAfter(start)) {
+                        endAt = endAt.plusDays(1);
+                    }
+                    out.add(new AttendPlan(
+                            rs.getLong("employee_id"),
+                            rs.getString("employee_name"),
+                            rs.getString("user_name"),
+                            rs.getInt("org_type"),
+                            rs.getLong("org_id"),
+                            rs.getString("org_name"),
+                            rs.getLong("shift_id"),
+                            rs.getInt("staff_type"),
+                            day, startAt, endAt,
+                            toDateTime(rs.getTimestamp("check_in")),
+                            toDateTime(rs.getTimestamp("check_out"))));
+                }
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 取当天应到班次失败：{}", e.getMessage());
+        }
+        return out;
+    }
+
+    private static LocalDateTime toDateTime(java.sql.Timestamp ts) {
+        return ts == null ? null : ts.toLocalDateTime();
+    }
+
+    /**
+     * 某科室某天的医师排班行（只读）：给门诊开班判断「谁被病区坐班整天占着」。
+     *
+     * <p>为什么要看这一层：门诊排班与病区坐班是同一张排班表，一个医生一天只有一条班。
+     * 病区坐班（clinic_flag=0，08:00-18:00）先把人整天占住，门诊再排就被判「时段重叠」，
+     * 结果是每科只剩零星一个医生出诊、甚至整科零出诊——排班页看着「医生都在上班」，
+     * 挂号看板却一个可约的号都没有。
+     */
+    public record DoctorShift(long id, long empId, String empName, String startTime, String endTime,
+                              int clinicFlag, int publishStatus, int dutyStatus) {
+    }
+
+    public List<DoctorShift> doctorShifts(LocalDate date, long deptId) {
+        List<DoctorShift> out = new ArrayList<>();
+        if (!available() || date == null || deptId <= 0) {
+            return out;
+        }
+        String sql = """
+                SELECT id, employee_id, employee_name, start_time, end_time,
+                       clinic_flag, publish_status, duty_status
+                FROM biz_schedule
+                WHERE del_flag = 0 AND schedule_date = ? AND dept_id = ? AND staff_type = 1
+                ORDER BY employee_id, start_time
+                """;
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, date.toString());
+            ps.setLong(2, deptId);
+            ps.setMaxRows(MAX_ROWS);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new DoctorShift(rs.getLong("id"), rs.getLong("employee_id"),
+                            rs.getString("employee_name"), rs.getString("start_time"),
+                            rs.getString("end_time"), rs.getInt("clinic_flag"),
+                            rs.getInt("publish_status"), rs.getInt("duty_status")));
+                }
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 取科室当天医师排班失败：{}", e.getMessage());
+        }
+        return out;
+    }
+
+    /** 某天某科室已开出的门诊出诊医生数（clinic_flag=1、已发布）。 */
+    public record ClinicDayStat(LocalDate date, long deptId, int clinicDoctors) {
+    }
+
+    /** 急诊序列科室（sys_department.dept_type 含 6）：急诊内科/急诊外科/急诊儿科等。缓存一次。 */
+    private volatile Set<Long> erDeptIds;
+
+    /**
+     * 急诊序列科室集合：这些科室的白班是值守，不能为了门诊出诊让位。
+     *
+     * <p>读 {@code sys_department.dept_type} 里的 6（急诊），不写死科室 id——
+     * 新增急诊科室时这里自动跟着走。库不可用时返回空集（宁可不让位，也不误撤急诊班）。
+     */
+    public Set<Long> erDeptIds() {
+        Set<Long> cached = erDeptIds;
+        if (cached != null) {
+            return cached;
+        }
+        Set<Long> out = new HashSet<>();
+        if (!available()) {
+            return Set.of();
+        }
+        String sql = """
+                SELECT id FROM sys_department
+                WHERE del_flag = 0 AND status = 1 AND FIND_IN_SET('6', dept_type)
+                """;
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.add(rs.getLong("id"));
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 取急诊科室失败：{}", e.getMessage());
+            return Set.of();
+        }
+        erDeptIds = out;
+        return out;
+    }
+    public List<ClinicDayStat> clinicDayStats(LocalDate from, LocalDate to) {
+        List<ClinicDayStat> out = new ArrayList<>();
+        if (!available() || from == null || to == null) {
+            return out;
+        }
+        String sql = """
+                SELECT schedule_date, dept_id, COUNT(DISTINCT employee_id) docs
+                FROM biz_schedule
+                WHERE del_flag = 0 AND staff_type = 1 AND clinic_flag = 1
+                  AND duty_status = 1 AND publish_status IN (2, 4)
+                  AND schedule_date BETWEEN ? AND ?
+                GROUP BY schedule_date, dept_id
+                """;
+        try (Connection conn = connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, from.toString());
+            ps.setString(2, to.toString());
+            ps.setMaxRows(MAX_ROWS);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new ClinicDayStat(
+                            LocalDate.parse(rs.getString("schedule_date").substring(0, 10)),
+                            rs.getLong("dept_id"), rs.getInt("docs")));
+                }
+            }
+        } catch (SQLException e) {
+            log.warn("直读 HIS 统计门诊出诊医生失败：{}", e.getMessage());
+        }
+        return out;
     }
 
     /**

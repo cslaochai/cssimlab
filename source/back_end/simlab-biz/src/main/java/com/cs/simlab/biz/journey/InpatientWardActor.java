@@ -71,6 +71,17 @@ public final class InpatientWardActor {
     private final MssInsuranceClient insurance;
     /** 出院结算收款：医保结算后自付差额走 chaipay 扫码，失败再回退现金。 */
     private final ChaipayPayer qrPayer;
+    /**
+     * 单病区床位占用上限（0~1）：占用到这个比例的病区不再新收。
+     * 由巡检入口每轮下发，改配置不用重启。
+     */
+    private volatile double wardOccupancyCeiling = 0.8;
+
+    /**
+     * 单病区目标占用下限（0~1）：占用低于这个比例算欠收病区，新收优先补这些病区。
+     * 同样由巡检入口每轮下发。
+     */
+    private volatile double wardOccupancyTarget = 0.7;
 
     public InpatientWardActor(JsonHttp http, RolePool pool, CertSeeder certSeeder,
                               String signPin, MssInsuranceClient insurance, BizSimProperties props) {
@@ -80,6 +91,20 @@ public final class InpatientWardActor {
         this.signPin = com.cs.simlab.biz.config.SimSignPin.of(signPin);
         this.insurance = insurance;
         this.qrPayer = new ChaipayPayer(props, http, null);
+    }
+
+    /** 下发单病区占床上限：0.8 表示病区占用到 80% 就不再往这个病区收人。 */
+    public void setWardOccupancyCeiling(double ceiling) {
+        if (ceiling > 0 && ceiling <= 1) {
+            this.wardOccupancyCeiling = ceiling;
+        }
+    }
+
+    /** 下发单病区目标占用下限：低于该比例的病区优先补人，补齐到「目标线~上限」区间。 */
+    public void setWardOccupancyTarget(double target) {
+        if (target > 0 && target <= 1) {
+            this.wardOccupancyTarget = target;
+        }
     }
 
     // ── 上下文快照 ──────────────────────────────────────────
@@ -524,8 +549,31 @@ public final class InpatientWardActor {
         return StageResult.pass(STAGE_ASSESSED, "入院评估完成 " + ok + " 张量表", extra);
     }
 
-    /** 首班护理文书：入院即时三测 + 白班护理记录。后续时点由在院巡视阶段补。 */
-    public StageResult nursingFirstShift(WardContext ctx) {
+    /**
+     * 入院护理评估补录：HIS 在院、但入院评估一张都没有的患者（历史存量、进程重启后被纳管的），
+     * 按入院时刻补录五类量表。HIS 里已有任意一张量表的不重复补，避免把复评刷成造数。
+     */
+    public StageResult backfillAdmissionAssessments(WardContext ctx) {
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.one("cashier");
+        }
+        if (reader == null) {
+            return StageResult.fail(STAGE_ASSESSED, "缺全院只读岗位，无法确认评估现状", null);
+        }
+        CallResult latest = http.get("/patient/inpatient/nursing/assessment/latestByType?admissionId="
+                + ctx.admissionId, reader.token());
+        if (latest.bizCode() != 200) {
+            // 读不到现状就不写：宁可不补，也不能把已有评估重刷一遍
+            return StageResult.fail(STAGE_ASSESSED, "回读护理评估失败：" + latest.message(), null);
+        }
+        if (latest.data().isArray() && !latest.data().isEmpty()) {
+            return StageResult.pass(STAGE_ASSESSED, "HIS 已有入院评估，无需补录", null);
+        }
+        return assess(ctx);
+    }
+
+    /** 首班护理文书：入院即时三测 + 白班护理记录。后续时点由在院巡视阶段补。 */    public StageResult nursingFirstShift(WardContext ctx) {
         // 病区经办护士按本科室取：随机取到的别科护士进不了本科病区的护理接口，
         // 池里没有本科室护理会话时 wardNurseFor 会按 nurse-roster / 人员目录补登一个
         RoleSession nurse = pool.wardNurseFor(ctx.deptId);
@@ -1280,6 +1328,31 @@ public final class InpatientWardActor {
      * 列表受科室数据范围约束，查不到时返回 NOT_FOUND，由状态机按连续失败次数兜底，不单次判死。
      */
     public HisState fetchHisState(WardContext ctx) {
+        // 先按住院单 ID 精确回读详情：在院列表受「本科室数据范围 + 单页 200 条」双重约束，
+        // 全院在院人数一过 200（或患者已转科）就永远匹配不到，状态机会把在院的患者误判成「失联」
+        // 并连续 3 轮兜底收尾——人还躺在病区，仿真这边却以为他消失了，床也永远不释放。
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.one("cashier");
+        }
+        if (reader != null) {
+            CallResult d = http.get("/patient/inpatient/detail?admissionId=" + ctx.admissionId, reader.token());
+            if (d.bizCode() == 200) {
+                JsonNode info = d.data().path("admission");
+                if (info.isObject() && info.path("admissionId").asLong(0) > 0) {
+                    long curDept = parseLong(info.path("deptId").asText("0"));
+                    if (curDept > 0 && curDept != ctx.deptId) {
+                        adoptDept(ctx, curDept,
+                                parseLong(info.path("wardId").asText("0")),
+                                info.path("wardName").asText(ctx.wardName),
+                                parseLong(info.path("bedId").asText("0")),
+                                info.path("bedNo").asText(ctx.bedNo),
+                                info.path("deptName").asText(ctx.deptName));
+                    }
+                    return info.path("admitStatus").asInt(1) == 0 ? HisState.DISCHARGED : HisState.IN_HOSPITAL;
+                }
+            }
+        }
         // 必须用该住院所在科室的护士：住院列表按「本科室」数据范围过滤，轮转取到的别科护士
         // 只会看到本科室的单子，回读永远是「未查到住院单」。
         RoleSession nurse = pool.wardNurseFor(ctx.deptId);
@@ -1555,6 +1628,32 @@ public final class InpatientWardActor {
         }
         List<JsonNode> wards = new java.util.ArrayList<>();
         r.data().forEach(wards::add);
+        // 病区床位占用到上限的就不再往里收：真医院病区常年满床是加床/走廊床，属于调度红线，
+        // 日常占用留在 70%~80%，剩下的床位留给急诊与周转。全院都到上限就本轮不新收。
+        // 分配顺序分两档：先补占用低于目标线下限（默认 70%）的欠收病区，欠收病区补完了，
+        // 再在「目标线~上限」之间的病区里按空床加权摊，避免一开始就全压在少数几个大科里。
+        List<JsonNode> underTarget = new java.util.ArrayList<>();
+        List<JsonNode> underCeiling = new java.util.ArrayList<>();
+        for (JsonNode w : wards) {
+            int totalBeds = w.path("totalBeds").asInt(0);
+            int occupiedBeds = w.path("occupiedBeds").asInt(0);
+            if (totalBeds <= 0) {
+                continue;
+            }
+            double occupancy = (double) occupiedBeds / totalBeds;
+            if (occupancy >= wardOccupancyCeiling) {
+                continue;
+            }
+            if (occupancy < wardOccupancyTarget) {
+                underTarget.add(w);
+            } else {
+                underCeiling.add(w);
+            }
+        }
+        wards = underTarget.isEmpty() ? underCeiling : underTarget;
+        if (wards.isEmpty()) {
+            return null;
+        }
         // 撞到没医生/没护士的科室就换下一个，最多试完手里的病区
         for (int i = 0; i < 20 && !wards.isEmpty(); i++) {
             JsonNode ward = WardPicker.pick(wards, 0);
@@ -1607,6 +1706,13 @@ public final class InpatientWardActor {
     }
 
     private RoleSession doctorOf(WardContext ctx) {
+        // HIS 的出院评估/出院登记只认「本人主管或所在医疗组成员」：上下文里的入院医师常常只是开单的
+        // 门诊/急诊医师，拿他签名一律被驳「只能处理本人主管或所在医疗组的在院患者」。
+        // 所以先按 HIS 的管床关系找主诊组长（2）→ 主管（1），用这个人的会话办出院。
+        RoleSession attending = attendingDoctorOf(ctx);
+        if (attending != null) {
+            return attending;
+        }
         // 上下文里的主管医师本人优先（出院评估、病案签名 HIS 只认主管医生或科主任）
         RoleSession mine = null;
         if (ctx.doctorId > 0) {
@@ -1636,6 +1742,49 @@ public final class InpatientWardActor {
         // 都拿不到合格住院医师时别返回 null：缺手脚比拿错手更糟——上层会直接判「缺医生岗位」，
         // 连 HIS 的具体驳回理由都看不到。原样返回上下文医师，失败原因交给各步骤如实留痕
         return mine != null ? mine : ward;
+    }
+
+    /**
+     * 按 HIS 管床关系取该住院的主管/主诊组长会话：出院评估、出院登记、病案签名都只认这两种人。
+     * 主诊组长（2）优先——组长对组内成员有代签权；没有组长再退主管（1）。读不到关系返回 null，
+     * 由调用方按原口径兜底，不在这里硬判失败。
+     */
+    private RoleSession attendingDoctorOf(WardContext ctx) {
+        RoleSession reader = pool.one("admin");
+        if (reader == null) {
+            reader = pool.one("cashier");
+        }
+        if (reader == null) {
+            return null;
+        }
+        CallResult r = http.get("/patient/inpatient/attending/list?admissionId=" + ctx.admissionId + "&status=1",
+                reader.token());
+        if (r.bizCode() != 200 || !r.data().isArray()) {
+            return null;
+        }
+        long chiefEmp = 0;
+        long primaryEmp = 0;
+        for (JsonNode n : r.data()) {
+            long emp = parseLong(n.path("employeeId").asText("0"));
+            if (emp <= 0) {
+                continue;
+            }
+            int type = n.path("relationType").asInt(0);
+            if (type == 2 && chiefEmp == 0) {
+                chiefEmp = emp;
+            } else if (type == 1 && primaryEmp == 0) {
+                primaryEmp = emp;
+            }
+        }
+        long pick = chiefEmp > 0 ? chiefEmp : primaryEmp;
+        if (pick <= 0) {
+            return null;
+        }
+        RoleSession s = pool.doctorByEmployeeId(pick);
+        if (!ipdDoctor(s)) {
+            s = pool.loginDoctorByEmployeeId(pick);
+        }
+        return ipdDoctor(s) ? s : null;
     }
 
     /** 住院写动作只认持 ipd:record:edit / ipd:order:add 的医师岗：医师 10013、科主任 10037。 */

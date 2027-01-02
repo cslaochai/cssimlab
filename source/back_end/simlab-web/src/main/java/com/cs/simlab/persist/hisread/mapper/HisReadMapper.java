@@ -74,6 +74,55 @@ public interface HisReadMapper {
             """)
     List<Map<String, Object>> wards();
 
+    /**
+     * 管床关系清单：与 {@code GET /patient/inpatient/attending/list} 同形。
+     *
+     * <p>relation_type：1 主管、2 主诊组长、3 协作。出院评估、出院登记、病案签名只认主管或所在医疗组成员，
+     * 仿真按这张表找该用谁的会话，属于纯事实查询，直连库读。
+     */
+    @Select("""
+            <script>
+            SELECT id,
+                   admission_id AS admissionId,
+                   patient_id AS patientId,
+                   patient_name AS patientName,
+                   employee_id AS employeeId,
+                   employee_name AS employeeName,
+                   dept_id AS deptId,
+                   dept_name AS deptName,
+                   ward_id AS wardId,
+                   bed_id AS bedId,
+                   relation_type AS relationType,
+                   status,
+                   DATE_FORMAT(effective_time, '%Y-%m-%d %H:%i:%s') AS effectiveTime
+            FROM hn_biz_his.biz_attending_relation
+            WHERE del_flag = 0
+            <if test="admissionId != null"> AND admission_id = #{admissionId}</if>
+            <if test="status != null"> AND status = #{status}</if>
+            ORDER BY relation_type, id
+            </script>
+            """)
+    List<Map<String, Object>> attendingRelations(@Param("admissionId") Long admissionId,
+                                                 @Param("status") Integer status);
+
+    /** 护理评估按类型各取最新一条：与 {@code GET /patient/inpatient/nursing/assessment/latestByType} 同形。 */
+    @Select("""
+            SELECT a.assess_type AS assessType,
+                   a.total_score AS totalScore,
+                   a.risk_level AS riskLevel,
+                   DATE_FORMAT(a.assess_time, '%Y-%m-%d %H:%i:%s') AS assessTime,
+                   a.assess_nurse_name AS assessNurseName
+            FROM hn_biz_his.biz_nursing_assessment a
+                     JOIN (SELECT assess_type, MAX(assess_time) AS mt
+                           FROM hn_biz_his.biz_nursing_assessment
+                           WHERE admission_id = #{admissionId} AND del_flag = 0
+                           GROUP BY assess_type) t
+                          ON t.assess_type = a.assess_type AND t.mt = a.assess_time
+            WHERE a.admission_id = #{admissionId} AND a.del_flag = 0
+            ORDER BY a.assess_type
+            """)
+    List<Map<String, Object>> latestAssessments(@Param("admissionId") Long admissionId);
+
     /** 床位清单：与 {@code GET /patient/inpatient/bed/list} 同形（可按病区/科室/状态过滤）。 */
     @Select("""
             <script>

@@ -492,16 +492,27 @@ public class CheckupService {
         RoleSession tech2 = pool.one("inspection2");
         ensureTech2Cert(pool, tech2);
         RoleSession ecgTech = pool.one("ecginsp");
+        RoleSession ecgDoc = pool.one("ecgdoc");
+        RoleSession ecgAudit = pool.one("ecgaudit");
         RoleSession radiodoc = pool.one("radiodoc");
         RoleSession radioaudit = pool.one("radioaudit");
+        RoleSession radiopub = pool.one("radiopub");
+        // 心电的写与审必须两个人：写报告的人不能审自己的报告，两个别名指到同一个人时换一位
+        if (ecgDoc != null && ecgAudit != null && ecgDoc.employeeId() == ecgAudit.employeeId()) {
+            RoleSession other = pool.one("ecgdoc");
+            if (other != null && other.employeeId() != ecgDoc.employeeId()) {
+                ecgAudit = other;
+            }
+        }
+        CheckupActor.Crew crew = new CheckupActor.Crew(techs, tech2, ecgTech, ecgDoc, ecgAudit,
+                radiodoc, radioaudit, radiopub, pool::inspectionAuditorFor);
         for (Map.Entry<Long, Integer> e : insOrders.entrySet()) {
-            if (e.getValue() >= INS_AUDITED || techs.isEmpty() || radiodoc == null || radioaudit == null) {
+            if (e.getValue() >= INS_AUDITED || techs.isEmpty()) {
                 allAudited = false;
                 continue;
             }
             String itemName = insNames.getOrDefault(e.getKey(), "常规检查");
-            Act a = actor.runInspection(techs, tech2, ecgTech, radiodoc.token(), radioaudit.token(),
-                    e.getKey(), itemName, pin);
+            Act a = actor.runInspection(crew, e.getKey(), itemName, pin);
             actions.add(actRow(a, patientName, recordId,
                     a.ok() ? "检查出报告：" + itemName + " / " + patientName : "检查执行失败：" + a.message()));
             if (!a.ok()) {
@@ -721,7 +732,9 @@ public class CheckupService {
         RolePool pool = journey.pool();
         if (pool != null) {
             Map<String, Object> roles = new LinkedHashMap<>();
-            for (String role : List.of("checkup", "checkupdoc", "checkupaudit", "lab", "inspection", "radiodoc", "radioaudit")) {
+            for (String role : List.of("checkup", "checkupdoc", "checkupaudit", "lab",
+                    "inspection", "inspection2", "ecginsp", "ecgdoc", "ecgaudit",
+                    "radiodoc", "radioaudit", "usdoc", "usaudit", "insaudit")) {
                 roles.put(role, pool.all(role).stream().map(s -> s.realName() + "@" + s.deptId()).toList());
             }
             m.put("roles", roles);

@@ -294,14 +294,23 @@ public final class CheckupActor {
     }
 
     /**
-     * 读检查单当前状态（0 = 读不到，按需要重跑处理）。
+     * 检查单现状：状态 + 执行科室。
+     *
+     * <p>执行科室决定「该由哪个科的诊断医师签」——心电/骨密度在功能科、彩超在超声医学科、
+     * DR/CT 在放射科，各自的数据范围只管本科室，拿错科的人签字必被 403。
+     */
+    private record Probe(int status, long deptId) {
+    }
+
+    /**
+     * 读检查单当前状态与执行科室（0 = 读不到，按需要重跑处理）。
      *
      * <p>详情也要过科室数据范围：超声技师读不了放射科的单，所以逐个技师问，
      * 谁读得到就用谁读到的那份。
      */
-    private int inspectionStatus(List<RoleSession> techs, long recordId) {
+    private Probe probe(List<RoleSession> techs, long recordId) {
         if (techs == null) {
-            return 0;
+            return new Probe(0, 0);
         }
         for (RoleSession tech : techs) {
             if (tech == null) {
@@ -309,28 +318,50 @@ public final class CheckupActor {
             }
             CallResult d = http.get("/medicaltech/inspection/getDetailById?recordId=" + recordId, tech.token());
             if (d.bizCode() == 200) {
-                return d.data().path("record").path("recordStatus").asInt(0);
+                JsonNode rec = d.data().path("record");
+                return new Probe(rec.path("recordStatus").asInt(0), rec.path("inspectionDeptId").asLong(0));
             }
         }
-        return 0;
+        return new Probe(0, 0);
+    }
+
+    /** 候选签字人去重入列：同一个人（同工号）不重复试，免得同一句 403 打两遍。 */
+    private static void addAuditor(List<RoleSession> list, RoleSession s) {
+        if (s == null) {
+            return;
+        }
+        for (RoleSession x : list) {
+            if (x == s || (x.employeeId() > 0 && x.employeeId() == s.employeeId())) {
+                return;
+            }
+        }
+        list.add(s);
+    }
+
+    /** 这条报错换了人也救不回来（报告已审完/已发布/单据没了），不必再试下一个候选。 */
+    private static boolean auditSettled(String message) {
+        String m = message == null ? "" : message;
+        return m.contains("已审核") || m.contains("已发布") || m.contains("已作废") || m.contains("不存在");
     }
 
     /**
-     * 只做审核这一步：报告已经出结果，缺的是第二位技师的签字。
-     * 审核人必须与报告医师不同人（HIS 硬拦），所以先试第二技师，被说「自己审自己」就换人。
+     * 只做审核这一步：报告已经出结果，缺的是一个能签这张单的诊断医师。
+     *
+     * <p>HIS 两道硬拦：① 审核人要过执行科室的数据范围（功能科的单只有功能科的人签得动）；
+     * ② 审核人不能是写报告的人。两个条件都不是「换个人也没用」的那种失败，
+     * 所以候选顺序是「本科室诊断医师 → 第二技师 → 各技师 → 放射诊断医师」，谁签得动就用谁。
      */
-    private Act auditInspection(List<RoleSession> techs, RoleSession tech2, long recordId, String pin) {
-        java.util.List<RoleSession> candidates = new java.util.ArrayList<>();
-        if (tech2 != null) {
-            candidates.add(tech2);
-        }
-        if (techs != null) {
-            for (RoleSession s : techs) {
-                if (s != null && !candidates.contains(s)) {
-                    candidates.add(s);
-                }
+    private Act auditInspection(Crew crew, long deptId, long recordId, String pin) {
+        List<RoleSession> candidates = new ArrayList<>();
+        addAuditor(candidates, crew.auditorFor() == null ? null : crew.auditorFor().apply(deptId));
+        addAuditor(candidates, crew.tech2());
+        if (crew.techs() != null) {
+            for (RoleSession s : crew.techs()) {
+                addAuditor(candidates, s);
             }
         }
+        addAuditor(candidates, crew.radiodoc());
+        addAuditor(candidates, crew.radioaudit());
         CallResult last = null;
         for (RoleSession candidate : candidates) {
             ObjectNode audit = OM.createObjectNode();
@@ -340,7 +371,7 @@ public final class CheckupActor {
             if (last.bizCode() == 200) {
                 return toAct("INS_AUDIT", last);
             }
-            if (!String.valueOf(last.message()).contains("自己")) {
+            if (auditSettled(String.valueOf(last.message()))) {
                 break;
             }
         }
@@ -350,36 +381,56 @@ public final class CheckupActor {
     }
 
     /**
+     * 跑一张检查单要用的整套会话。
+     *
+     * @param techs      检查技师（逐个试，谁接得下来就是谁执行）
+     * @param tech2      第二位检查技师（非放射项目由技师签字时用）
+     * @param ecgTech    心电工作站采集岗（医技人员，功能科）
+     * @param ecgDoc     心电诊断医师（写测量与报告）
+     * @param ecgAudit   心电诊断医师（审核发布，须与写报告的不是同一人）
+     * @param radiodoc   放射诊断医师（写放射报告）
+     * @param radioaudit 放射诊断医师（初审放射报告）
+     * @param radiopub   放射诊断医师（终审签发，三级签署里必须是第三个人）
+     * @param auditorFor 按执行科室取「能签这一科检查报告」的诊断医师（科室 → 会话）
+     */
+    public record Crew(List<RoleSession> techs, RoleSession tech2, RoleSession ecgTech,
+                       RoleSession ecgDoc, RoleSession ecgAudit,
+                       RoleSession radiodoc, RoleSession radioaudit, RoleSession radiopub,
+                       java.util.function.LongFunction<RoleSession> auditorFor) {
+    }
+
+    /**
      * 一张体检检查单跑完：报到 → 开检 → 拍片完成 → 诊断医师写报告 → 审核 → 发布。
      *
-     * <p>技师只负责「拍片」，报告必须由放射诊断医师书写、另一位医师审核，
+     * <p>技师只负责「拍片」，报告必须由该科室的诊断医师书写、另一位医师审核，
      * 所以这里要三套会话（技师 / 写报告 / 审报告）。
      *
-     * <p>体检下发的检查单按项目目录落到执行科室（放射科/超声医学科/核医学科…），
-     * 而技师岗位的数据范围是本科室：拿超声的技师去接放射科的单，HIS 会以
+     * <p>体检下发的检查单按项目目录落到执行科室（放射科/超声医学科/功能科…），
+     * 而各岗位的数据范围都是本科室：拿超声的技师去接放射科的单，HIS 会以
      * 「该数据所属科室不在当前岗位的数据范围内」拒掉。报到这一步没有副作用，
      * 所以在候选技师里逐个试，谁接得下来就用谁。
      */
-    public Act runInspection(List<RoleSession> techs, RoleSession tech2, RoleSession ecgTech,
-                             String radiodocToken, String radioauditToken,
-                             long recordId, String itemName, String pin) {
+    public Act runInspection(Crew crew, long recordId, String itemName, String pin) {
+        List<RoleSession> techs = crew.techs();
         // 已经出过结果的单不能再走签到/开始/录入：检查站的签到与「开始」是无条件改状态的，
         // 每轮巡一遍就会把「已出结果」踩回「检查中」，之后永远审核不了。这里先看一眼状态。
-        RoleSession probed = techs == null || techs.isEmpty() ? null : techs.get(0);
-        int st = probed == null ? 0 : inspectionStatus(techs, recordId);
+        Probe probed = techs == null || techs.isEmpty() ? new Probe(0, 0) : probe(techs, recordId);
+        int st = probed.status();
         if (st >= 5) {
             return new Act(true, "INS_AUDITED", "检查报告此前已审核（状态 " + st + "）", 200, 200, 0, null);
         }
         if (st == 4) {
-            // 已出结果的单只差审核：心电在心电工作站审，其余（超声/骨密度）走检查站的双人审核
+            // 已出结果的单只差审核：心电在心电工作站闭环，其余（彩超/骨密度/眼底照相/PPD）
+            // 走检查站，由本科室持审核码的诊断医师签。
             if (isEcgItem(itemName)) {
-                if (ecgTech == null) {
-                    return new Act(true, "INS_MANUAL", "心电项目暂无医技岗，改由体检医生录结果",
+                if (crew.ecgTech() == null || crew.ecgDoc() == null || crew.ecgAudit() == null) {
+                    return new Act(true, "INS_MANUAL", "心电诊断岗未就绪，改由体检医生录结果",
                             200, 200, 0, null);
                 }
-                return runEcg(ecgTech.token(), radiodocToken, radioauditToken, recordId, itemName, pin);
+                return runEcg(crew.ecgTech().token(), crew.ecgDoc().token(), crew.ecgAudit().token(),
+                        recordId, itemName, pin);
             }
-            return auditInspection(techs, tech2, recordId, pin);
+            return auditInspection(crew, probed.deptId(), recordId, pin);
         }
         CallResult checkIn = null;
         CallResult started = null;
@@ -449,11 +500,12 @@ public final class CheckupActor {
                 if (executed.bizCode() != 200) {
                     String msg2 = String.valueOf(executed.message());
                     if (msg2.contains("心电工作站")) {
-                        if (ecgTech == null) {
-                            return new Act(true, "INS_MANUAL", "心电项目暂无医技岗，改由体检医生录结果",
+                        if (crew.ecgTech() == null || crew.ecgDoc() == null || crew.ecgAudit() == null) {
+                            return new Act(true, "INS_MANUAL", "心电诊断岗未就绪，改由体检医生录结果",
                                     200, 200, 0, null);
                         }
-                        return runEcg(ecgTech.token(), radiodocToken, radioauditToken, recordId, itemName, pin);
+                        return runEcg(crew.ecgTech().token(), crew.ecgDoc().token(), crew.ecgAudit().token(),
+                                recordId, itemName, pin);
                     }
                     // 上一轮已经把结果和签名写进去了（这类单子状态会停在检查中），
                     // 再录一次会撞「重复签名」；当已录入处理，接着走审核，不要每轮重撞。
@@ -461,15 +513,18 @@ public final class CheckupActor {
                         return toAct("INS_EXECUTE", executed);
                     }
                 }
-                RoleSession auditor = tech2 != null && !tech2.realName().equals(tech.realName()) ? tech2 : tech;
-                ObjectNode audit = OM.createObjectNode();
-                audit.put("recordId", recordId);
-                audit.put("pin", pin);
-                CallResult audited = http.post("/medicaltech/inspection/audit", auditor.token(), audit.toString());
-                return toAct("INS_AUDIT", audited);
+                // 审核人也得是「本科室且有审核码」的诊断医师：用写报告的那个人审会被判「自己审自己」，
+                // 用别的科室的人审会被判「数据范围」。按执行科室取人，再用技师候选兜底。
+                return auditInspection(crew, probed.deptId(), recordId, pin);
             }
             return toAct("INS_FINISH", finished);
         }
+
+        if (crew.radiodoc() == null || crew.radioaudit() == null) {
+            return new Act(false, "INS_REPORT", "放射诊断岗未就绪，报告写不了", 0, 0, 0, null);
+        }
+        String radiodocToken = crew.radiodoc().token();
+        String radioauditToken = crew.radioaudit().token();
 
         ObjectNode rep = OM.createObjectNode();
         rep.put("recordId", recordId);
@@ -503,8 +558,11 @@ public final class CheckupActor {
         if (reviewed.bizCode() != 200) {
             return toAct("INS_AUDIT", reviewed);
         }
-        CallResult published = http.post("/medicaltech/radiology/report/publish?reportId=" + reportId,
-                radioauditToken, "{}");
+        // 终审签发是第三个人（写成/初审/终审三人互不兼任），且要本人 CA 软签 PIN
+        RoleSession publisher = crew.radiopub() != null ? crew.radiopub() : crew.radioaudit();
+        CallResult published = http.post("/medicaltech/radiology/report/publish?reportId=" + reportId
+                + "&pin=" + java.net.URLEncoder.encode(pin, java.nio.charset.StandardCharsets.UTF_8),
+                publisher.token(), "{}");
         return toAct("INS_PUBLISH", published);
     }
 
@@ -524,17 +582,26 @@ public final class CheckupActor {
             return toAct("ECG_CHECKIN", checked);
         }
 
+        // 波形按设备推送格式落库：HIS 只认 /ecg/collectWave（recordId + 心电类型 + waveData JSON），
+        // 采集完成即把检查置成「已出结果」——心电的「拍片」就是这一步。
+        int hr = 60 + random.nextInt(28);
         ObjectNode wave = OM.createObjectNode();
         wave.put("recordId", recordId);
-        wave.put("rhythmCode", 1);   // 1 窦性心律：体检人群里最常见的正常节律
-        CallResult collected = http.post("/medicaltech/ecg/simulateWave", collectToken, wave.toString());
+        wave.put("ecgType", 1);      // 1 常规静息心电图（his_ecg_type）
+        wave.put("deviceNo", "SIM-ECG-01");
+        wave.put("waveData", ecgWaveJson(hr));
+        CallResult collected = http.post("/medicaltech/ecg/collectWave", collectToken, wave.toString());
         if (collected.bizCode() != 200) {
-            return toAct("ECG_WAVE", collected);
+            String waveMsg = String.valueOf(collected.message());
+            // 已经采集过、只差报告的单：波形在库里，跳过采集直接去写报告
+            if (!waveMsg.contains("不能重新采集") && !waveMsg.contains("还没签到")) {
+                return toAct("ECG_WAVE", collected);
+            }
         }
 
         ObjectNode measure = OM.createObjectNode();
         measure.put("recordId", recordId);
-        measure.put("hr", 60 + random.nextInt(28));
+        measure.put("hr", hr);
         measure.put("prMs", 140 + random.nextInt(40));
         measure.put("qrsMs", 80 + random.nextInt(24));
         measure.put("qtMs", 360 + random.nextInt(40));
@@ -596,15 +663,67 @@ public final class CheckupActor {
         if (audited.bizCode() != 200 && !String.valueOf(audited.message()).contains("已审核")) {
             return toAct("ECG_AUDIT", audited);
         }
-        CallResult published = http.post("/medicaltech/ecg/publish?reportId=" + reportId, auditToken, "{}");
+        // 终审签发归报告医师本人（HIS 只拦「终审 ≠ 初审」，报告人自己签自己的报告是正常口径），
+        // 这一步要本人 CA 软签 PIN，缺 PIN 会以「请输入签名 PIN」拒掉。
+        String pinQuery = java.net.URLEncoder.encode(pin, java.nio.charset.StandardCharsets.UTF_8);
+        CallResult published = http.post("/medicaltech/ecg/publish?reportId=" + reportId + "&pin=" + pinQuery,
+                docToken, "{}");
         if (published.bizCode() != 200 && String.valueOf(published.message()).contains("已发布")) {
             return new Act(true, "ECG_PUBLISH", "心电报告此前已发布", 200, 200, 0, null);
+        }
+        // 报告医师已被判「终审不能与初审同人」时退回给审核人签发，两个都签不动才算失败
+        if (published.bizCode() != 200 && String.valueOf(published.message()).contains("终审")) {
+            published = http.post("/medicaltech/ecg/publish?reportId=" + reportId + "&pin=" + pinQuery,
+                    auditToken, "{}");
         }
         return toAct("ECG_PUBLISH", published);
     }
 
-    // ── 结果值生成 ──────────────────────────────────────────
+    /**
+     * 造一份 12 导联静息心电图波形（HIS 的设备推送格式，前端 EcgWavePanel 直接用这份 JSON 画纸）。
+     *
+     * <p>形状：{@code {sampleRate, paperSpeedMmPerS, gainMmPerMv, leads:[{name,samples:[mV…]}], rhythm:{name,samples}}}
+     * 每搏按「P 波 → QRS 复合波 → T 波」三段高斯叠加，节律条取 II 导联长程。
+     * 这是仿真造数（仿真归 cssimlab），HIS 侧只按设备推送落库，不解析波形内容。
+     */
+    private String ecgWaveJson(int hr) {
+        int sampleRate = 250;
+        double rr = 60.0 / Math.max(hr, 40);
+        String[] names = {"I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"};
+        ObjectNode root = OM.createObjectNode();
+        root.put("sampleRate", sampleRate);
+        root.put("paperSpeedMmPerS", 25);
+        root.put("gainMmPerMv", 10);
+        com.fasterxml.jackson.databind.node.ArrayNode leads = root.putArray("leads");
+        for (int k = 0; k < names.length; k++) {
+            // 肢体/加压/胸导联幅度取不同系数，波形不至于十二格一模一样
+            double amp = k < 3 ? 1.0 : (k < 6 ? -0.55 : (k >= 9 ? 1.2 : 0.65));
+            ObjectNode lead = leads.addObject();
+            lead.put("name", names[k]);
+            appendSamples(lead.putArray("samples"), rr, amp, sampleRate, 3);
+        }
+        ObjectNode rhythm = root.putObject("rhythm");
+        rhythm.put("name", "II");
+        appendSamples(rhythm.putArray("samples"), rr, 1.0, sampleRate, 6);
+        return root.toString();
+    }
 
+    private static void appendSamples(com.fasterxml.jackson.databind.node.ArrayNode samples,
+                                      double rr, double amp, int sampleRate, int beats) {
+        int n = (int) Math.round(rr * beats * sampleRate);
+        for (int i = 0; i < n; i++) {
+            double t = i / (double) sampleRate;
+            double p = t % rr;
+            double mv = 0.10 * amp * Math.exp(-Math.pow((p - 0.16) / 0.022, 2))   // P
+                    - 0.08 * amp * Math.exp(-Math.pow((p - 0.240) / 0.008, 2))   // Q
+                    + 1.00 * amp * Math.exp(-Math.pow((p - 0.262) / 0.007, 2))   // R
+                    - 0.18 * amp * Math.exp(-Math.pow((p - 0.288) / 0.010, 2))   // S
+                    + 0.28 * amp * Math.exp(-Math.pow((p - 0.400) / 0.045, 2));  // T
+            samples.add(Math.round(mv * 1000) / 1000.0);
+        }
+    }
+
+    // ── 结果值生成 ──────────────────────────────────────────
     /**
      * 按参考范围造一个像样的结果值。
      *
@@ -684,58 +803,78 @@ public final class CheckupActor {
         return String.format("%.2f", value);
     }
 
+    /**
+     * 检查所见/结论的规则表。按「从具体到笼统」的顺序匹配项目名，清单一律不收
+     * {@code DR}/{@code CT}/{@code 超声}/{@code 彩超} 这种只说明检查手段、不说明部位的词——
+     * 否则「头颅CT平扫」会拿到胸部的描述，「子宫附件彩超」会写成肝胆胰脾。
+     */
+    private record Finding(String[] keys, String finding, String conclusion) {
+    }
+
+    private static final List<Finding> FINDING_RULES = List.of(
+            new Finding(new String[]{"心电"}, "窦性心律，心率 72 次/分，各导联未见明显 ST-T 改变", "窦性心律，未见异常"),
+            new Finding(new String[]{"脑电"}, "背景活动以 α 节律为主，各导联未见异常放电", "脑电图未见明显异常"),
+            new Finding(new String[]{"肺功能"}, "用力肺活量占预计值 88%，FEV1/FVC 82%，通气功能正常", "肺功能正常"),
+            new Finding(new String[]{"骨密度"}, "骨量正常，T 值 -0.6", "骨量正常"),
+            new Finding(new String[]{"经颅多普勒", "TCD"}, "双侧大脑中动脉血流速度正常，频谱形态未见异常", "脑血流未见明显异常"),
+            new Finding(new String[]{"眼底", "眼压", "裂隙灯"}, "双眼视盘边界清，视网膜未见出血及渗出", "眼底未见明显异常"),
+            new Finding(new String[]{"视力"}, "左 5.0 / 右 5.0", "视力正常"),
+            new Finding(new String[]{"甲状腺"}, "甲状腺形态大小正常，实质回声均匀，未见明显结节", "甲状腺未见明显异常"),
+            new Finding(new String[]{"乳腺", "钼靶"}, "双侧乳腺腺体回声均匀，未见明显占位", "乳腺未见明显异常"),
+            new Finding(new String[]{"颈动脉", "颈部", "头颈部"},
+                    "双侧颈动脉内中膜不厚，管腔内未见明显斑块", "颈部血管未见明显异常"),
+            new Finding(new String[]{"心脏", "心动图", "冠脉"},
+                    "各房室腔大小正常，室壁运动协调，各瓣膜启闭良好", "心脏未见明显异常"),
+            new Finding(new String[]{"子宫", "附件", "盆腔", "妇科", "阴式", "输卵管"},
+                    "子宫形态大小正常，双侧附件区未见明显异常回声", "子宫附件未见明显异常"),
+            new Finding(new String[]{"肝胆", "肝", "胆", "胰", "脾", "腹部", "上腹"},
+                    "肝、胆、胰、脾、双肾形态大小正常，未见明显异常回声", "腹部未见明显异常"),
+            new Finding(new String[]{"膀胱", "前列腺", "泌尿", "输尿管", "肾盂", "MRU", "尿路", "睾丸", "附睾"},
+                    "双肾、输尿管、膀胱形态正常，未见明显异常回声", "泌尿系未见明显异常"),
+            new Finding(new String[]{"下肢", "静脉", "动脉硬化", "血管"},
+                    "双侧下肢血管走行自然，管腔内未见明显异常回声", "下肢血管未见明显异常"),
+            new Finding(new String[]{"颈椎"}, "颈椎生理曲度存在，椎体骨质未见异常", "颈椎未见明显异常"),
+            new Finding(new String[]{"腰椎"}, "腰椎生理曲度存在，椎体骨质未见异常", "腰椎未见明显异常"),
+            new Finding(new String[]{"脊柱", "胸椎", "骶髂"}, "脊柱序列连续，椎体骨质未见异常", "脊柱未见明显异常"),
+            new Finding(new String[]{"骨盆", "关节", "四肢", "膝"},
+                    "骨质结构完整，关节间隙正常，未见明显骨质异常", "骨关节未见明显异常"),
+            new Finding(new String[]{"头颅", "颅脑", "脑"}, "脑实质内未见异常信号，脑室系统无扩大，中线结构居中", "颅脑未见明显异常"),
+            new Finding(new String[]{"颌面", "鼻窦", "上颌", "鼻咽", "鼻骨", "喉"},
+                    "颌面部骨质结构完整，双侧上颌窦黏膜未见增厚", "颌面部未见明显异常"),
+            new Finding(new String[]{"胸部", "胸片", "肺", "胸腔"},
+                    "双肺野清晰，肺纹理走行自然，未见明显实质性病变；心影大小形态正常，纵隔居中",
+                    "胸部未见明显异常"),
+            new Finding(new String[]{"食管", "钡餐", "钡灌肠", "消化道"},
+                    "食管及胃肠道充盈良好，黏膜走行自然，未见明显充盈缺损", "消化道未见明显异常"),
+            new Finding(new String[]{"骨扫描", "核素", "显像"}, "全身骨骼放射性分布均匀，未见异常浓聚灶", "骨显像未见明显异常"),
+            new Finding(new String[]{"结核菌素", "PPD"}, "硬结直径 0 mm，局部无红肿", "结核菌素试验阴性"),
+            new Finding(new String[]{"身高"}, "168 cm", "—"),
+            new Finding(new String[]{"体重"}, "63 kg", "—"),
+            new Finding(new String[]{"血压"}, "118/76 mmHg", "正常血压"),
+            new Finding(new String[]{"内科", "外科", "耳鼻", "口腔"}, "未见明显异常", "未见明显异常"));
+
+    private static Finding findRule(String itemName) {
+        String n = itemName == null ? "" : itemName.toUpperCase();
+        for (Finding f : FINDING_RULES) {
+            for (String k : f.keys()) {
+                if (n.contains(k)) {
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
     /** 检查项目的影像/心电描述。 */
     public static String findingOf(String itemName) {
-        String n = itemName == null ? "" : itemName;
-        if (n.contains("心电")) {
-            return "窦性心律，心率 72 次/分，各导联未见明显 ST-T 改变";
-        }
-        if (n.contains("胸") || n.contains("DR") || n.contains("CT")) {
-            return "双肺野清晰，肺纹理走行自然，未见明显实质性病变；心影大小形态正常，纵隔居中";
-        }
-        if (n.contains("腹") || n.contains("超声") || n.contains("B超") || n.contains("彩超")) {
-            return "肝、胆、胰、脾、双肾形态大小正常，未见明显异常回声";
-        }
-        if (n.contains("甲状腺")) {
-            return "甲状腺形态大小正常，实质回声均匀，未见明显结节";
-        }
-        if (n.contains("骨密度")) {
-            return "骨量正常，T 值 -0.6";
-        }
-        if (n.contains("身高")) {
-            return "168 cm";
-        }
-        if (n.contains("体重")) {
-            return "63 kg";
-        }
-        if (n.contains("血压")) {
-            return "118/76 mmHg";
-        }
-        if (n.contains("视力")) {
-            return "左 5.0 / 右 5.0";
-        }
-        if (n.contains("内科") || n.contains("外科") || n.contains("耳鼻") || n.contains("口腔") || n.contains("眼科")) {
-            return "未见明显异常";
-        }
-        return "未见明显异常";
+        Finding f = findRule(itemName);
+        return f == null ? "未见明显异常" : f.finding();
     }
 
     /** 检查结论：和描述分开写，报告页「结论」那一行才不会空着。 */
     public static String conclusionOf(String itemName) {
-        String n = itemName == null ? "" : itemName;
-        if (n.contains("心电")) {
-            return "窦性心律，未见异常";
-        }
-        if (n.contains("胸") || n.contains("DR") || n.contains("CT")) {
-            return "胸部未见明显异常";
-        }
-        if (n.contains("腹") || n.contains("超声") || n.contains("B超") || n.contains("彩超")) {
-            return "腹部超声未见明显异常";
-        }
-        if (n.contains("甲状腺")) {
-            return "甲状腺未见明显异常";
-        }
-        return "未见明显异常";
+        Finding f = findRule(itemName);
+        return f == null ? "未见明显异常" : f.conclusion();
     }
 
     /** 防疫/传染病项目：与 HIS 侧 CheckupPublicHealthSupport 同一份关键词，阳性会拦签发。 */

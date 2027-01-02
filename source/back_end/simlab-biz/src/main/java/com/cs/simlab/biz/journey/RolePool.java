@@ -88,6 +88,19 @@ public final class RolePool {
             Map.entry("erdoctor", "10019"),
             Map.entry("radiodoc", "10030"),
             Map.entry("radioaudit", "10030"),
+            // 放射报告终审签发（第三个人，不能是书写或初审的人）
+            Map.entry("radiopub", "10030"),
+            // 检查诊断医师（10063）：功能科（心电/骨密度/TCD）、眼科（眼底照相）、呼吸内科（PPD）的
+            // 通用检查报告书写与审核都落在这个岗位——「检查站」的 audit 码按执行科室配人，
+            // 一、二级科室不再各自建一个诊断岗。
+            Map.entry("insdoc", "10063"),
+            Map.entry("insaudit", "10063"),
+            // 心电工作站：采集归功能科医技人员(10017)，测量/报告/审核归检查诊断医师(10063)
+            Map.entry("ecgdoc", "10063"),
+            Map.entry("ecgaudit", "10063"),
+            // 超声诊断医师（10060）：彩超报告走通用检查站，签字的必须是超声医学科自己的诊断医师
+            Map.entry("usdoc", "10060"),
+            Map.entry("usaudit", "10060"),
             Map.entry("outpatient", "10035"),
             // 公卫医师（10032，全院数据范围）：出院随访任务的开始/完成（inpatient:followup:edit），
             // 完成随访时 HIS 自动发放满意度问卷
@@ -114,6 +127,12 @@ public final class RolePool {
     private final Map<Long, RoleSession> triageByDept = new LinkedHashMap<>();
     /** 科室 → 本科室排班员会话；排班员是 data_scope=3，只能给本科室开班。 */
     private final Map<Long, RoleSession> schedulerByDept = new LinkedHashMap<>();
+    /** 科室 → 本科室检查诊断医师会话（检查报告签字用）。 */
+    private final Map<Long, RoleSession> insAuditorByDept = new LinkedHashMap<>();
+    /** 补不上检查诊断医师的科室：同一科室只提示一次，别每张单都去撞登录。 */
+    private final java.util.Set<Long> insAuditorMissed = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** 检查报告签字医师的角色码优先级：通用检查诊断医师 → 超声诊断医师 → 放射诊断医师。 */
+    private static final List<String> INSPECTION_DOCTOR_ROLE_CODES = List.of("10063", "10060", "10030");
     /** 科室 → 本科室护理会话（护士/护士长），登记入院、写病案首页这些要用。 */
     private final Map<Long, RoleSession> wardNurseByDept = new LinkedHashMap<>();
     /** 科室 → 按需补登的本科室医师会话（慢特病申请等低频医生动作）。 */
@@ -409,6 +428,47 @@ public final class RolePool {
             }
         }
         return new RoleSession(role, switched.token(), roleCode, targetDept, empId, name);
+    }
+
+    /**
+     * 按执行科室取「签得动这一科检查报告」的诊断医师。
+     *
+     * <p>HIS 的检查审核有两道硬拦：① 审核人要过执行科室的数据范围；② 审核人不能是写报告的人。
+     * 所以签字人不能全院随便挑一个医技/医师：功能科的单只有功能科的诊断医师签得动，
+     * 彩超只有超声医学科签得动。按科室问在岗目录，依次试「检查诊断医师(10063) →
+     * 超声诊断医师(10060) → 放射诊断医师(10030)」，都没有就返回 null（由调用方记缺岗位）。
+     *
+     * <p>补登结果与「补不上」的结论都缓存：一张检查单一轮巡一次，不能每张单都重新登录。
+     */
+    public synchronized RoleSession inspectionAuditorFor(long deptId) {
+        if (deptId <= 0 || props == null || auth == null) {
+            return null;
+        }
+        RoleSession cached = insAuditorByDept.get(deptId);
+        if (cached != null) {
+            return cached;
+        }
+        if (insAuditorMissed.contains(deptId)) {
+            return null;
+        }
+        for (String roleCode : INSPECTION_DOCTOR_ROLE_CODES) {
+            String user = resolveActive(roleCode, deptId, null);
+            if (user == null || user.isBlank()) {
+                continue;
+            }
+            try {
+                RoleSession s = loginWithFallback(user, props.getPassword(), "insaudit", roleCode, deptId);
+                byRole.computeIfAbsent("insaudit", k -> new ArrayList<>()).add(s);
+                insAuditorByDept.put(deptId, s);
+                log.info("检查报告签字医师已就绪：{}（科室 {}，角色 {}）", s.realName(), deptId, roleCode);
+                return s;
+            } catch (Exception e) {
+                log.warn("科室 {} 的检查诊断医师 {} 登录/切岗失败：{}", deptId, user, e.getMessage());
+            }
+        }
+        insAuditorMissed.add(deptId);
+        log.warn("科室 {} 没有可签检查报告的诊断医师（10063/10060/10030 均无在岗），该科检查单会停在「已出结果」", deptId);
+        return null;
     }
 
     public List<RoleSession> all(String role) {

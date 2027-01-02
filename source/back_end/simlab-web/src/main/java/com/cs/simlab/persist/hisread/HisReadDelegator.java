@@ -416,6 +416,20 @@ public class HisReadDelegator implements ReadDelegator {
                 data.set("operations", rowsArray(mapper.inpatientOperations(admissionId)));
                 return okObject(data);
             }
+            case "/patient/inpatient/attending/list": {
+                Long admissionId = longParam(query, "admissionId");
+                if (admissionId == null) {
+                    return null;
+                }
+                return ok(mapper.attendingRelations(admissionId, intParam(query, "status")));
+            }
+            case "/patient/inpatient/nursing/assessment/latestByType": {
+                Long admissionId = longParam(query, "admissionId");
+                if (admissionId == null) {
+                    return null;
+                }
+                return ok(mapper.latestAssessments(admissionId));
+            }
             case "/system/ward/selectList":
                 return ok(mapper.wardSelectList());
             case "/system/department/getById": {
